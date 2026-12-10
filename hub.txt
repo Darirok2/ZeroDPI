@@ -1,3 +1,1 @@
-# Official ZeroDPI Hub URL
-# Replace this URL once your EU VPS hub is deployed (e.g. http://YOUR_VPS_IP or https://hub.yourdomain.example)
-http://127.0.0.1:8080
+https://zerodpi.space

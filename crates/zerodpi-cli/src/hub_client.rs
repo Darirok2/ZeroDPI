@@ -15,7 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use zerodpi_core::{AppConfig, AuditLogger, CacheStore, detect_isp_key};
+use zerodpi_core::{
+    AppConfig, AuditLogger, CacheStore, DomainStatus, ProbeProtocol, ScanReport, detect_isp_key,
+};
 use zerodpi_engine::{
     OFFICIAL_HUB_PUBKEY_HEX, StrategyGenome, solve_pow_nonce, verify_hub_signature,
 };
@@ -61,11 +63,48 @@ struct HubSubmitBody<'a> {
     pow_nonce: u64,
 }
 
-pub fn resolve_hub_url(override_url: Option<&str>) -> String {
-    if let Some(u) = override_url
-        && !u.trim().is_empty()
-    {
-        return u.trim().trim_end_matches('/').to_string();
+#[derive(Debug, Serialize)]
+struct HubDiagnosticDomain<'a> {
+    host: &'a str,
+    status: &'a str,
+    tls12: String,
+    tls13: String,
+    h2_64kb: String,
+    quic: String,
+    udp_voice: String,
+    median_latency_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct HubDiagnosticBody<'a> {
+    source: &'a str,
+    asn: &'a str,
+    isp_name: &'a str,
+    region: &'a str,
+    zerodpi_version: &'a str,
+    active_strategy_name: &'a str,
+    active_strategy_hash: &'a str,
+    fitness: f64,
+    success_ratio: f64,
+    median_latency_ms: u64,
+    domains: Vec<HubDiagnosticDomain<'a>>,
+    needs_tunnel: &'a [String],
+    pow_challenge: &'a str,
+    pow_nonce: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HubDiagnosticResp {
+    url_path: String,
+}
+
+pub fn resolve_hub_url_with_cfg(override_url: Option<&str>, cfg_url: Option<&str>) -> String {
+    for opt in [override_url, cfg_url] {
+        if let Some(u) = opt
+            && !u.trim().is_empty()
+        {
+            return u.trim().trim_end_matches('/').to_string();
+        }
     }
     let mut candidates = vec![Path::new("hub.txt").to_path_buf()];
     if let Ok(exe) = std::env::current_exe()
@@ -97,7 +136,7 @@ pub async fn run_hub_top(
     db_path: &Path,
     audit: &AuditLogger,
 ) -> Result<()> {
-    let base = resolve_hub_url(hub_url_opt);
+    let base = resolve_hub_url_with_cfg(hub_url_opt, app_cfg.hub.url.as_deref());
     let asn = match asn_override {
         Some(a) => a.trim().to_string(),
         None => {
@@ -192,7 +231,7 @@ pub async fn run_hub_submit(
     app_cfg: &AppConfig,
     audit: &AuditLogger,
 ) -> Result<()> {
-    let base = resolve_hub_url(hub_url_opt);
+    let base = resolve_hub_url_with_cfg(hub_url_opt, app_cfg.hub.url.as_deref());
     let share_code = genome
         .to_share_code()
         .map_err(|e| anyhow::anyhow!("share encode failed: {e}"))?;
@@ -242,10 +281,275 @@ pub async fn run_hub_submit(
     Ok(())
 }
 
+pub async fn upload_scan_diagnostic(
+    report: &ScanReport,
+    source: &str,
+    active_strategy_name: &str,
+    active_strategy_hash: &str,
+    app_cfg: &AppConfig,
+) -> Result<String> {
+    let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
+    let detected = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+    let (asn, isp_name) = match detected.split_once('_') {
+        Some((a, b)) => (a.to_string(), b.replace('_', " ")),
+        None => ("AS00000".to_string(), detected),
+    };
+
+    let mut lats: Vec<u64> = report
+        .domains
+        .iter()
+        .map(|d| d.median_latency_ms)
+        .filter(|&v| v > 0)
+        .collect();
+    lats.sort_unstable();
+    let median_latency_ms = if lats.is_empty() {
+        0
+    } else {
+        lats[lats.len() / 2]
+    };
+
+    let domains: Vec<HubDiagnosticDomain<'_>> = report
+        .domains
+        .iter()
+        .map(|d| {
+            let find_p = |proto: ProbeProtocol| {
+                d.probes.iter().find(|p| p.protocol == proto)
+            };
+            let tls12 = find_p(ProbeProtocol::Tls12)
+                .map(|p| p.verdict.badge().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let tls13 = find_p(ProbeProtocol::Tls13)
+                .map(|p| p.verdict.badge().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let h2_64kb = find_p(ProbeProtocol::Http2Bulk)
+                .map(|p| format!("{}({}B)", p.verdict.badge(), p.median_bytes_read))
+                .unwrap_or_else(|| "-".to_string());
+            let quic = find_p(ProbeProtocol::Quic)
+                .map(|p| p.verdict.badge().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let udp_voice = find_p(ProbeProtocol::DiscordUdp)
+                .map(|p| p.verdict.badge().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            HubDiagnosticDomain {
+                host: &d.host,
+                status: d.status.label(),
+                tls12,
+                tls13,
+                h2_64kb,
+                quic,
+                udp_voice,
+                median_latency_ms: d.median_latency_ms,
+            }
+        })
+        .collect();
+
+    let (st_ch, _, ch_body) =
+        hub_http_with_timeout(&format!("{base}/api/challenge"), "GET", None, Duration::from_secs(3))
+            .await?;
+    if st_ch != 200 {
+        bail!("Hub challenge returned HTTP {st_ch}");
+    }
+    let ch: HubChallenge = serde_json::from_slice(&ch_body)?;
+    let nonce = solve_pow_nonce(&ch.challenge, ch.difficulty_bits);
+
+    let payload = HubDiagnosticBody {
+        source,
+        asn: &asn,
+        isp_name: &isp_name,
+        region: "",
+        zerodpi_version: env!("CARGO_PKG_VERSION"),
+        active_strategy_name,
+        active_strategy_hash,
+        fitness: report.fitness,
+        success_ratio: report.raw_success_ratio,
+        median_latency_ms,
+        domains,
+        needs_tunnel: &report.needs_tunnel,
+        pow_challenge: &ch.challenge,
+        pow_nonce: nonce,
+    };
+    let body_bytes = serde_json::to_vec(&payload)?;
+    let (st, _, resp_body) = hub_http_with_timeout(
+        &format!("{base}/api/diagnostics"),
+        "POST",
+        Some(&body_bytes),
+        Duration::from_secs(4),
+    )
+    .await?;
+    if st != 201 {
+        bail!("Hub diagnostics returned HTTP {st}: {}", String::from_utf8_lossy(&resp_body));
+    }
+    let ok: HubDiagnosticResp = serde_json::from_slice(&resp_body)?;
+    Ok(format!("{base}{}", ok.url_path))
+}
+
+pub async fn maybe_auto_report_scan(
+    report: &ScanReport,
+    source: &str,
+    active_strategy_name: &str,
+    active_strategy_hash: &str,
+    app_cfg: &AppConfig,
+    no_hub_report: bool,
+    quiet: bool,
+    audit: &AuditLogger,
+) {
+    if !app_cfg.hub.auto_report || no_hub_report || report.domains.is_empty() {
+        return;
+    }
+    match upload_scan_diagnostic(
+        report,
+        source,
+        active_strategy_name,
+        active_strategy_hash,
+        app_cfg,
+    )
+    .await
+    {
+        Ok(url) => {
+            audit.info("hub_auto", &format!("diagnostic_uploaded src={source} url={url}"));
+            if !quiet {
+                println!(
+                    "[Hub] Отчёт диагностики: {url} (отключить: [9] в меню или --no-hub-report)"
+                );
+            }
+        }
+        Err(err) => {
+            audit.warn("hub_auto", &format!("diagnostic_skipped err={err:#}"));
+            if !quiet {
+                println!("[Hub] Автоотчёт пропущен (нет связи с хабом)");
+            }
+        }
+    }
+}
+
+pub async fn maybe_auto_report_evolution_winner(
+    genome: &StrategyGenome,
+    report: Option<&ScanReport>,
+    fitness: f64,
+    app_cfg: &AppConfig,
+    no_hub_report: bool,
+    quiet: bool,
+    audit: &AuditLogger,
+) {
+    if !app_cfg.hub.auto_report || no_hub_report {
+        return;
+    }
+    let hash_full = genome.canonical_hash();
+    if fitness >= 0.70 {
+        let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
+        let detected = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+        let (asn, isp_name) = match detected.split_once('_') {
+            Some((a, b)) => (a.to_string(), b.replace('_', " ")),
+            None => ("AS00000".to_string(), detected),
+        };
+        let (sr, lat, ggc_ok, voice_ok, stream_ok, cf_ok) = if let Some(rep) = report {
+            let group_ok = |keys: &[&str]| {
+                let matched: Vec<_> = rep
+                    .domains
+                    .iter()
+                    .filter(|d| keys.iter().any(|k| d.host.contains(k)))
+                    .collect();
+                if matched.is_empty() {
+                    true
+                } else {
+                    matched
+                        .iter()
+                        .all(|d| matches!(d.status, DomainStatus::Ok | DomainStatus::NeedsTunnel))
+                }
+            };
+            let mut lats: Vec<u64> = rep
+                .domains
+                .iter()
+                .map(|d| d.median_latency_ms)
+                .filter(|&v| v > 0)
+                .collect();
+            lats.sort_unstable();
+            let med = if lats.is_empty() { 120 } else { lats[lats.len() / 2] };
+            (
+                rep.raw_success_ratio.clamp(0.0, 1.0),
+                med,
+                group_ok(&["youtube", "googlevideo", "ytimg"]),
+                group_ok(&["discord.media", "gateway.discord.gg"]),
+                group_ok(&["discord.com", "cdn.discordapp.com"]),
+                group_ok(&["cloudflare"]),
+            )
+        } else {
+            (fitness.clamp(0.0, 1.0), 120, true, true, true, true)
+        };
+
+        if let Ok(share_code) = genome.to_share_code()
+            && let Ok((200, _, ch_body)) = hub_http_with_timeout(
+                &format!("{base}/api/challenge"),
+                "GET",
+                None,
+                Duration::from_secs(3),
+            )
+            .await
+            && let Ok(ch) = serde_json::from_slice::<HubChallenge>(&ch_body)
+        {
+            let nonce = solve_pow_nonce(&ch.challenge, ch.difficulty_bits);
+            let payload = HubSubmitBody {
+                share_code: &share_code,
+                asn: &asn,
+                isp_name: &isp_name,
+                region: "",
+                zerodpi_version: env!("CARGO_PKG_VERSION"),
+                fitness,
+                success_ratio: sr,
+                median_latency_ms: lat,
+                youtube_ggc_ok: ggc_ok,
+                discord_voice_ok: voice_ok,
+                discord_stream_ok: stream_ok,
+                cloudflare_ok: cf_ok,
+                pow_challenge: &ch.challenge,
+                pow_nonce: nonce,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&payload)
+                && let Ok((201, _, _)) = hub_http_with_timeout(
+                    &format!("{base}/api/submit"),
+                    "POST",
+                    Some(&bytes),
+                    Duration::from_secs(4),
+                )
+                .await
+            {
+                let h12: String = hash_full.chars().take(12).collect();
+                audit.info("hub_auto", &format!("strategy_submitted hash={h12} asn={asn}"));
+                if !quiet {
+                    println!("[Hub] Лучшая стратегия ({h12}) отправлена в рейтинг для {asn}");
+                }
+            }
+        }
+    }
+
+    if let Some(rep) = report {
+        maybe_auto_report_scan(
+            rep,
+            "auto_evolve",
+            &genome.name,
+            &hash_full,
+            app_cfg,
+            false,
+            quiet,
+            audit,
+        )
+        .await;
+    }
+}
+
 async fn hub_http(
     url: &str,
     method: &str,
     body: Option<&[u8]>,
+) -> Result<(u16, String, Vec<u8>)> {
+    hub_http_with_timeout(url, method, body, Duration::from_secs(6)).await
+}
+
+async fn hub_http_with_timeout(
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    conn_timeout: Duration,
 ) -> Result<(u16, String, Vec<u8>)> {
     let (is_https, host, port, path) = parse_http_url(url)?;
     let addr_str = format!("{host}:{port}");
@@ -261,7 +565,7 @@ async fn hub_http(
     }
     req.push_str("\r\n");
 
-    let tcp = timeout(Duration::from_secs(6), TcpStream::connect(&addr_str))
+    let tcp = timeout(conn_timeout, TcpStream::connect(&addr_str))
         .await
         .context("connect to Hub timed out")?
         .with_context(|| format!("failed to connect to Hub {addr_str}"))?;

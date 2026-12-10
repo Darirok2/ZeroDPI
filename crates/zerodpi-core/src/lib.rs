@@ -11,9 +11,9 @@ pub mod report;
 pub mod store;
 
 pub use config::{
-    AppConfig, EvolutionConfig, FitnessConfig, InterfaceMode, ProbeConfig, SafetyConfig,
+    AppConfig, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, ProbeConfig, SafetyConfig,
     StorageConfig, TargetSpec, TargetsConfig, ZapretDirSource, is_valid_zapret_dir,
-    read_zapret_hostlist,
+    read_zapret_hostlist, set_hub_auto_report,
 };
 pub use evolve::{
     DryRunEvaluator, EvolutionProgressEvent, EvolutionSummary, GenerationStat, Rng64,

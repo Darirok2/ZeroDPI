@@ -91,6 +91,8 @@ enum Commands {
         repeats: Option<usize>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        no_hub_report: bool,
     },
     /// Import and validate seed strategies (.bat) and fake payloads (.bin) from zapret directory (read-only)
     Seeds {
@@ -128,6 +130,8 @@ enum Commands {
         db: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        no_hub_report: bool,
     },
     /// Create a full backup snapshot of zapret (.bat/.cmd/lists/service registry) into backups/<ts>/
     Backup {
@@ -236,6 +240,8 @@ enum Commands {
         isp: Option<String>,
         #[arg(short, long, default_value = "data/report.html")]
         output: PathBuf,
+        #[arg(long)]
+        no_hub_report: bool,
     },
     /// Launch interactive Russian user-friendly menu (default when started with no args)
     Wizard {
@@ -385,6 +391,7 @@ async fn main() -> Result<()> {
             iface,
             repeats,
             json,
+            no_hub_report,
         } => {
             let app_cfg = AppConfig::load_or_default(&config)?;
             let targets_cfg = TargetsConfig::load_or_default(&targets)?;
@@ -427,6 +434,18 @@ async fn main() -> Result<()> {
             } else {
                 print_scan_report(&report, &app_cfg, actual_repeats);
             }
+            let (strat_name, strat_hash) = current_active_strategy_pair();
+            hub_client::maybe_auto_report_scan(
+                &report,
+                "auto_scan",
+                &strat_name,
+                &strat_hash,
+                &app_cfg,
+                no_hub_report,
+                json,
+                &audit,
+            )
+            .await;
         }
         Commands::Seeds {
             config,
@@ -529,6 +548,7 @@ async fn main() -> Result<()> {
             seed,
             db,
             json,
+            no_hub_report,
         } => {
             let app_cfg = AppConfig::load_or_default(&config)?;
             let targets_cfg = TargetsConfig::load_or_default(&targets)?;
@@ -581,7 +601,7 @@ async fn main() -> Result<()> {
                     print_evolution_summary(&summary, &store, &db_path);
                 }
             } else {
-                run_live_evolution(&app_cfg, &resolved, &store, pop, gens, seed, isp.as_deref(), json, &audit).await?;
+                run_live_evolution(&app_cfg, &resolved, &store, pop, gens, seed, isp.as_deref(), json, no_hub_report, &audit).await?;
             }
         }
         Commands::Backup { config, dir } => {
@@ -799,6 +819,7 @@ async fn main() -> Result<()> {
             db,
             isp,
             output,
+            no_hub_report,
         } => {
             let app_cfg = AppConfig::load_or_default(&config)?;
             let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
@@ -862,6 +883,24 @@ async fn main() -> Result<()> {
                 active_strategy,
                 running
             );
+            if app_cfg.hub.auto_report
+                && !no_hub_report
+                && let Ok(top) = store.top_strategies(&isp_key, 1)
+                && let Some(best) = top.first()
+                && !best.report.domains.is_empty()
+            {
+                hub_client::maybe_auto_report_scan(
+                    &best.report,
+                    "manual_report",
+                    &active_strategy,
+                    &best.genome_hash,
+                    &app_cfg,
+                    false,
+                    false,
+                    &audit,
+                )
+                .await;
+            }
         }
         Commands::Wizard {
             config,
@@ -974,6 +1013,7 @@ pub(crate) async fn run_live_evolution(
     seed: Option<u64>,
     isp_override: Option<&str>,
     json: bool,
+    no_hub_report: bool,
     audit: &AuditLogger,
 ) -> Result<()> {
     if !is_elevated_admin() {
@@ -1094,7 +1134,43 @@ pub(crate) async fn run_live_evolution(
     } else {
         print_evolution_summary(&summary, store, &app_cfg.storage.cache_db_path);
     }
+    if let Some(best) = summary.top5.first() {
+        hub_client::maybe_auto_report_evolution_winner(
+            &best.genome,
+            Some(&best.report),
+            best.fitness,
+            app_cfg,
+            no_hub_report,
+            json,
+            audit,
+        )
+        .await;
+    }
     Ok(())
+}
+
+pub(crate) fn current_active_strategy_pair() -> (String, String) {
+    let active_path = Path::new("data/active_policy.json");
+    if active_path.is_file()
+        && let Ok(raw) = fs::read_to_string(active_path)
+        && let Ok(g) = serde_json::from_str::<StrategyGenome>(&raw)
+    {
+        let h12: String = g.canonical_hash().chars().take(12).collect();
+        return (g.name, h12);
+    }
+    if query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false)
+        && let Ok(snap) = read_service_registry_snapshot(ZERODPI_SERVICE_NAME)
+        && let Some(tag) = snap.strategy_tag
+    {
+        return (tag, String::new());
+    }
+    if query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false)
+        && let Ok(snap) = read_service_registry_snapshot(ZAPRET_SERVICE_NAME)
+        && let Some(tag) = snap.strategy_tag
+    {
+        return (tag, String::new());
+    }
+    ("direct/system".to_string(), String::new())
 }
 
 fn resolve_default_share_genome(

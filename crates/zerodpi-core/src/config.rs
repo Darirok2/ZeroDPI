@@ -246,6 +246,27 @@ fn default_cache_db_path() -> PathBuf {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubConfig {
+    #[serde(default = "default_auto_report")]
+    pub auto_report: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            auto_report: default_auto_report(),
+            url: None,
+        }
+    }
+}
+
+fn default_auto_report() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_zapret_dir")]
     pub zapret_dir: PathBuf,
@@ -261,6 +282,8 @@ pub struct AppConfig {
     pub evolution: EvolutionConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub hub: HubConfig,
 }
 
 fn default_zapret_dir() -> PathBuf {
@@ -277,8 +300,46 @@ impl Default for AppConfig {
             safety: SafetyConfig::default(),
             evolution: EvolutionConfig::default(),
             storage: StorageConfig::default(),
+            hub: HubConfig::default(),
         }
     }
+}
+
+pub fn set_hub_auto_report(config_path: &Path, enabled: bool) -> Result<()> {
+    let mut doc = if config_path.is_file() {
+        let raw = fs::read_to_string(config_path)?;
+        serde_yaml::from_str::<serde_yaml::Value>(&raw).unwrap_or_else(|_| serde_yaml::to_value(AppConfig::default()).unwrap())
+    } else {
+        serde_yaml::to_value(AppConfig::default())?
+    };
+
+    let Some(root_map) = doc.as_mapping_mut() else {
+        let mut cfg = AppConfig::default();
+        cfg.hub.auto_report = enabled;
+        fs::write(config_path, serde_yaml::to_string(&cfg)?)?;
+        return Ok(());
+    };
+
+    let hub_key = serde_yaml::Value::String("hub".to_string());
+    let auto_key = serde_yaml::Value::String("auto_report".to_string());
+    let entry = root_map
+        .entry(hub_key)
+        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    if let Some(hub_map) = entry.as_mapping_mut() {
+        hub_map.insert(auto_key, serde_yaml::Value::Bool(enabled));
+    } else {
+        let mut m = serde_yaml::Mapping::new();
+        m.insert(auto_key, serde_yaml::Value::Bool(enabled));
+        *entry = serde_yaml::Value::Mapping(m);
+    }
+
+    if let Some(parent) = config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(config_path, serde_yaml::to_string(&doc)?)?;
+    Ok(())
 }
 
 pub fn is_valid_zapret_dir(dir: &Path) -> bool {
@@ -816,5 +877,27 @@ mod tests {
         let targets =
             TargetsConfig::load_or_default(missing_targets).expect("load_or_default targets");
         assert!(targets.targets.len() >= 9);
+    }
+
+    #[test]
+    fn test_hub_auto_report_default_and_toggle() {
+        let cfg = AppConfig::default();
+        assert!(cfg.hub.auto_report);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "zerodpi_cfg_toggle_{}.yaml",
+            std::process::id()
+        ));
+        fs::write(&tmp, "zapret_dir: \"auto\"\nsafety:\n  game_filter_locked_port: 12\n").unwrap();
+        set_hub_auto_report(&tmp, false).expect("disable auto_report");
+        let reloaded = AppConfig::load(&tmp).expect("reload disabled");
+        assert!(!reloaded.hub.auto_report);
+        assert_eq!(reloaded.safety.game_filter_locked_port, 12);
+
+        set_hub_auto_report(&tmp, true).expect("enable auto_report");
+        let reloaded2 = AppConfig::load(&tmp).expect("reload enabled");
+        assert!(reloaded2.hub.auto_report);
+
+        let _ = fs::remove_file(&tmp);
     }
 }

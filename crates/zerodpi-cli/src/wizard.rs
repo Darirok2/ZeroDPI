@@ -10,6 +10,7 @@ use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvolutionProgressEvent,
     ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets,
     detect_isp_key, generate_html_report, run_evolution_with_progress, run_scan_with_progress,
+    set_hub_auto_report,
 };
 use zerodpi_engine::import_zapret_seeds;
 
@@ -17,6 +18,7 @@ use crate::backup::{
     create_backup, execute_rollback, find_latest_original_zapret_backup, list_backups,
     load_backup_manifest,
 };
+use crate::hub_client;
 use crate::progress::{
     EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_step_done,
 };
@@ -28,7 +30,10 @@ use crate::win::scm::{
     read_service_registry_snapshot, service_exists, set_service_start_type, start_type_label_ru,
     stop_service,
 };
-use crate::{print_evolution_summary, print_scan_report, run_apply_command, run_live_evolution};
+use crate::{
+    current_active_strategy_pair, print_evolution_summary, print_scan_report, run_apply_command,
+    run_live_evolution,
+};
 
 pub async fn run_wizard(
     config_path: &Path,
@@ -36,7 +41,7 @@ pub async fn run_wizard(
     status_only: bool,
     audit: &AuditLogger,
 ) -> Result<()> {
-    let app_cfg = AppConfig::load_or_default(config_path)?;
+    let mut app_cfg = AppConfig::load_or_default(config_path)?;
     let targets_cfg = TargetsConfig::load_or_default(targets_path)?;
     let resolved_targets = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
 
@@ -44,18 +49,18 @@ pub async fn run_wizard(
 
     if status_only {
         print_status_banner(&app_cfg, Path::new("backups"));
-        print_menu();
+        print_menu(app_cfg.hub.auto_report);
         return Ok(());
     }
 
     loop {
         println!();
         print_status_banner(&app_cfg, Path::new("backups"));
-        print_menu();
+        print_menu(app_cfg.hub.auto_report);
 
-        let input = prompt_line("Выберите действие [0-8]: ")?;
+        let input = prompt_line("Выберите действие [0-9]: ")?;
         let Some(choice) = parse_menu_choice(&input) else {
-            println!("Неизвестный пункт '{input}'. Введите цифру от 0 до 8.");
+            println!("Неизвестный пункт '{input}'. Введите цифру от 0 до 9.");
             continue;
         };
 
@@ -87,6 +92,18 @@ pub async fn run_wizard(
                 println!();
                 print_scan_report(&report, &app_cfg, 2);
                 print_friendly_scan_hint(&report);
+                let (s_name, s_hash) = current_active_strategy_pair();
+                hub_client::maybe_auto_report_scan(
+                    &report,
+                    "auto_scan",
+                    &s_name,
+                    &s_hash,
+                    &app_cfg,
+                    false,
+                    false,
+                    audit,
+                )
+                .await;
             }
             2 => match handle_guided_evolve(&app_cfg, &resolved_targets, audit).await {
                 Ok(true) => break,
@@ -149,8 +166,25 @@ pub async fn run_wizard(
             8 => {
                 println!("\n{}", format_pro_cheatsheet());
             }
+            9 => {
+                let next_val = !app_cfg.hub.auto_report;
+                match set_hub_auto_report(config_path, next_val) {
+                    Ok(()) => {
+                        app_cfg.hub.auto_report = next_val;
+                        audit.info("wizard", &format!("hub_auto_report={next_val}"));
+                        println!(
+                            "\n[OK] Автоотправка диагностик и стратегий на Hub: {}",
+                            if next_val { "ВКЛЮЧЕНА" } else { "ВЫКЛЮЧЕНА" }
+                        );
+                    }
+                    Err(err) => {
+                        audit.error("wizard", &format!("hub_toggle_err: {err:#}"));
+                        eprintln!("\n[Ошибка] Не удалось сохранить config.yaml: {err:#}");
+                    }
+                }
+            }
             _ => {
-                println!("Неизвестный пункт. Введите 0-8.");
+                println!("Неизвестный пункт. Введите 0-9.");
             }
         }
     }
@@ -264,12 +298,21 @@ fn print_status_banner(app_cfg: &AppConfig, backups_dir: &Path) {
             format!("ЗАПУЩЕНА ({}) — поиск заблокирован", games.join(", "))
         }
     );
+    let hub_url = hub_client::resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
     println!("  Последний бэкап: {}", latest_backup);
     println!("  Лучшая в кэше : {}", best_cached);
+    println!(
+        "  Отчёты на Hub : {}",
+        if app_cfg.hub.auto_report {
+            format!("ВКЛ (авто) | {hub_url}")
+        } else {
+            "ВЫКЛ ([9] чтобы включить)".to_string()
+        }
+    );
     println!("------------------------------------------------------------------------");
 }
 
-fn print_menu() {
+fn print_menu(auto_report: bool) {
     println!("  [1] Быстрая диагностика (проверить YouTube, Discord, Cloudflare)");
     println!("  [2] Автоподбор лучшего обхода (пауза активной службы -> поиск -> возврат)");
     println!("  [3] Установить/обновить службу ZeroDPI со стратегией из Топ-5");
@@ -278,6 +321,10 @@ fn print_menu() {
     println!("  [6] Сгенерировать и открыть HTML-отчёт");
     println!("  [7] Сделать резервную копию настроек zapret (Backup)");
     println!("  [8] PRO-режим (справка по всем консольным командам)");
+    println!(
+        "  [9] Автоотправка отчётов на Hub: {} (переключить)",
+        if auto_report { "ВКЛ" } else { "ВЫКЛ" }
+    );
     println!("  [0] Выход");
     println!("------------------------------------------------------------------------");
 }
@@ -394,6 +441,7 @@ async fn handle_guided_evolve(
         gens,
         None,
         None,
+        false,
         false,
         audit,
     )
@@ -725,6 +773,23 @@ async fn handle_report_and_open(app_cfg: &AppConfig, audit: &AuditLogger) -> Res
     status_step_done("OK");
     audit.info("wizard", &format!("report_generated path={}", out.display()));
     println!("Отчёт сохранён: {}", out.display());
+    if app_cfg.hub.auto_report
+        && let Ok(top) = store.top_strategies(&isp_key, 1)
+        && let Some(best) = top.first()
+        && !best.report.domains.is_empty()
+    {
+        hub_client::maybe_auto_report_scan(
+            &best.report,
+            "manual_report",
+            &active_strategy,
+            &best.genome_hash,
+            app_cfg,
+            false,
+            false,
+            audit,
+        )
+        .await;
+    }
 
     let open = prompt_line("Открыть отчёт в браузере? [Y/n]: ")?;
     if parse_yes_no(&open, true) {
@@ -772,15 +837,15 @@ pub fn parse_menu_choice(input: &str) -> Option<u8> {
     if s.is_empty() {
         return None;
     }
-    s.parse::<u8>().ok().filter(|&n| n <= 8)
+    s.parse::<u8>().ok().filter(|&n| n <= 9)
 }
 
 pub fn format_pro_cheatsheet() -> &'static str {
     "=== ZeroDPI PRO CLI Режим ===\n\
-     zerodpi scan [--iface system|direct] [--repeats 3] [--json]\n\
+     zerodpi scan [--iface system|direct] [--repeats 3] [--json] [--no-hub-report]\n\
      zerodpi seeds --validate\n\
      zerodpi engine-check --benchmark-packets 10000\n\
-     zerodpi evolve [--pop 24] [--gens 8] [--dry-run]\n\
+     zerodpi evolve [--pop 24] [--gens 8] [--dry-run] [--no-hub-report]\n\
      zerodpi backup\n\
      zerodpi apply <id_or_hash> [--apply | --dry-run] [--stop-zapret | --keep-zapret] [--no-autostart]\n\
      zerodpi share [id_or_hash]\n\
@@ -790,7 +855,7 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi rollback [timestamp] [--remove-zerodpi] [--dry-run]\n\
      zerodpi uninstall-service [--restore-zapret]\n\
      zerodpi watch [--interval 20m] [--threshold 0.75] [--once] [--dry-run]\n\
-     zerodpi report [-o data/report.html]\n\
+     zerodpi report [-o data/report.html] [--no-hub-report]\n\
      zerodpi wizard [--status-only]"
 }
 
@@ -813,8 +878,8 @@ mod tests {
     fn test_parse_menu_choice() {
         assert_eq!(parse_menu_choice("0"), Some(0));
         assert_eq!(parse_menu_choice(" 2 "), Some(2));
-        assert_eq!(parse_menu_choice("8"), Some(8));
-        assert_eq!(parse_menu_choice("9"), None);
+        assert_eq!(parse_menu_choice("9"), Some(9));
+        assert_eq!(parse_menu_choice("10"), None);
         assert_eq!(parse_menu_choice("abc"), None);
     }
 

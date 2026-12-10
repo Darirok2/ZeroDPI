@@ -44,3 +44,9 @@ evolution:
 storage:
   cache_db_path: "data/cache.db"
   offline_asn: false
+
+hub:
+  # Автоматически отправлять обезличенную диагностику и найденные рабочие стратегии
+  # на официальный ZeroDPI Hub после сканирования/эволюции (отключается здесь,
+  # пунктом [9] в меню или флагом --no-hub-report).
+  auto_report: true

@@ -1,0 +1,839 @@
+//! Interactive user-friendly wizard mode (`zerodpi.exe` / `ZeroDPI.bat`),
+//! while keeping every PRO CLI subcommand 100% non-interactive and intact.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::Result;
+use zerodpi_core::{
+    AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvolutionProgressEvent,
+    ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets,
+    detect_isp_key, generate_html_report, run_evolution_with_progress, run_scan_with_progress,
+};
+use zerodpi_engine::import_zapret_seeds;
+
+use crate::backup::{
+    create_backup, execute_rollback, find_latest_original_zapret_backup, list_backups,
+    load_backup_manifest,
+};
+use crate::progress::{
+    EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_step_done,
+};
+use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use crate::win::process::{find_running_processes, is_elevated_admin};
+use crate::win::scm::{
+    START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_SERVICE_NAME,
+    delete_service, is_zapret_hijacked_by_zerodpi, query_service_running,
+    read_service_registry_snapshot, service_exists, set_service_start_type, start_type_label_ru,
+    stop_service,
+};
+use crate::{print_evolution_summary, print_scan_report, run_apply_command, run_live_evolution};
+
+pub async fn run_wizard(
+    config_path: &Path,
+    targets_path: &Path,
+    status_only: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let app_cfg = AppConfig::load_or_default(config_path)?;
+    let targets_cfg = TargetsConfig::load_or_default(targets_path)?;
+    let resolved_targets = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
+
+    audit.info("wizard", &format!("opened status_only={status_only}"));
+
+    if status_only {
+        print_status_banner(&app_cfg, Path::new("backups"));
+        print_menu();
+        return Ok(());
+    }
+
+    loop {
+        println!();
+        print_status_banner(&app_cfg, Path::new("backups"));
+        print_menu();
+
+        let input = prompt_line("Выберите действие [0-8]: ")?;
+        let Some(choice) = parse_menu_choice(&input) else {
+            println!("Неизвестный пункт '{input}'. Введите цифру от 0 до 8.");
+            continue;
+        };
+
+        audit.info("wizard", &format!("menu_choice={choice}"));
+
+        match choice {
+            0 => {
+                println!("Выход из ZeroDPI.");
+                break;
+            }
+            1 => {
+                println!("\n[1] Запуск диагностики (YouTube, GGC, Discord, STUN, Cloudflare) поверх текущей службы...");
+                let mut scan_targets = resolved_targets.clone();
+                append_local_youtube_ggc_targets(&mut scan_targets, &app_cfg, Some(audit)).await;
+                let mut printer = ScanProgressPrinter::new_full();
+                let mut cb = |ev: ScanProgressEvent<'_>| printer.on_event(ev);
+                let report = run_scan_with_progress(
+                    &app_cfg,
+                    &scan_targets,
+                    0,
+                    None,
+                    Some(2),
+                    Some(audit),
+                    None,
+                    Some(&mut cb),
+                )
+                .await;
+                printer.finish();
+                println!();
+                print_scan_report(&report, &app_cfg, 2);
+                print_friendly_scan_hint(&report);
+            }
+            2 => match handle_guided_evolve(&app_cfg, &resolved_targets, audit).await {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    audit.error("wizard", &format!("evolve_err: {err:#}"));
+                    eprintln!("\n[Ошибка] {err:#}");
+                }
+            },
+            3 => {
+                if let Err(err) = handle_pick_and_apply(&app_cfg, audit).await {
+                    audit.error("wizard", &format!("apply_err: {err:#}"));
+                    eprintln!("\n[Ошибка] {err:#}");
+                }
+            }
+            4 => {
+                if let Err(err) = handle_guided_rollback(audit) {
+                    audit.error("wizard", &format!("rollback_err: {err:#}"));
+                    eprintln!("\n[Ошибка] {err:#}");
+                }
+            }
+            5 => {
+                if let Err(err) = handle_guided_watch(&app_cfg, &resolved_targets, audit).await {
+                    audit.error("wizard", &format!("watch_err: {err:#}"));
+                    eprintln!("\n[Ошибка] {err:#}");
+                }
+            }
+            6 => {
+                if let Err(err) = handle_report_and_open(&app_cfg, audit).await {
+                    audit.error("wizard", &format!("report_err: {err:#}"));
+                    eprintln!("\n[Ошибка] {err:#}");
+                }
+            }
+            7 => {
+                status_inline_step("\n[7] Создание резервной копии настроек zapret...");
+                match create_backup(&app_cfg.zapret_dir, Path::new("backups"), "zapret", Some(audit)) {
+                    Ok(bdir) => match load_backup_manifest(&bdir) {
+                        Ok(m) => {
+                            status_step_done("OK");
+                            println!(
+                                "     Папка: {}\n     Файлов .bat/.cmd: {}, списков: {}, служба: {:?}",
+                                bdir.display(),
+                                m.bat_files.len(),
+                                m.list_files.len(),
+                                m.service_snapshot.strategy_tag
+                            );
+                        }
+                        Err(err) => {
+                            status_step_done("FAIL");
+                            eprintln!("\n[Ошибка] {err:#}");
+                        }
+                    },
+                    Err(err) => {
+                        status_step_done("FAIL");
+                        audit.error("wizard", &format!("backup_err: {err:#}"));
+                        eprintln!("\n[Ошибка] {err:#}");
+                    }
+                }
+            }
+            8 => {
+                println!("\n{}", format_pro_cheatsheet());
+            }
+            _ => {
+                println!("Неизвестный пункт. Введите 0-8.");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn print_status_banner(app_cfg: &AppConfig, backups_dir: &Path) {
+    let zd_exists = service_exists(ZERODPI_SERVICE_NAME);
+    let zd_running = query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false);
+    let zd_snap = read_service_registry_snapshot(ZERODPI_SERVICE_NAME).ok();
+    let zd_strategy = zd_snap
+        .as_ref()
+        .and_then(|s| s.strategy_tag.as_deref())
+        .unwrap_or("не задана");
+    let zd_start = zd_snap
+        .as_ref()
+        .map(|s| start_type_label_ru(s.start_type))
+        .unwrap_or("-");
+
+    let zapret_exists = service_exists(ZAPRET_SERVICE_NAME);
+    let snap = if zapret_exists {
+        read_service_registry_snapshot(ZAPRET_SERVICE_NAME).ok()
+    } else {
+        None
+    };
+    let svc_running = zapret_exists && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+    let zap_start = snap
+        .as_ref()
+        .map(|s| start_type_label_ru(s.start_type))
+        .unwrap_or("-");
+    let hijacked = is_zapret_hijacked_by_zerodpi();
+    let strategy = snap
+        .as_ref()
+        .and_then(|s| s.strategy_tag.as_deref())
+        .unwrap_or("не определена");
+    let admin = is_elevated_admin();
+    let games = find_running_processes(&app_cfg.safety.blocked_game_processes);
+
+    let latest_backup = list_backups(backups_dir)
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "нет".to_string());
+
+    let best_cached = CacheStore::open(&app_cfg.storage.cache_db_path)
+        .ok()
+        .and_then(|store| {
+            let isp_key = resolve_preferred_isp_sync(&store);
+            store
+                .top_strategies(&isp_key, 1)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|r| {
+                    let h: String = r.genome_hash.chars().take(12).collect();
+                    format!("{} (fitness={:.4}, {h}) [{isp_key}]", r.genome.name, r.fitness)
+                })
+        })
+        .unwrap_or_else(|| "кэш пока пуст".to_string());
+
+    println!("========================================================================");
+    println!(
+        "  ZeroDPI v{} — Умный подбор и самовосстановление обхода DPI",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("========================================================================");
+    if zd_exists {
+        println!(
+            "  Служба ZeroDPI: {} ({}) | Стратегия: {}",
+            if zd_running { "РАБОТАЕТ" } else { "ОСТАНОВЛЕНА" },
+            zd_start,
+            zd_strategy
+        );
+    } else {
+        println!("  Служба ZeroDPI: Не установлена (отдельная служба создаётся в [3])");
+    }
+    if zapret_exists {
+        let zap_note = if hijacked {
+            " [переключена ранее; авто-восстановится в winws при [3]/[4]]"
+        } else {
+            ""
+        };
+        println!(
+            "  Служба zapret : {} ({}) | Стратегия: {}{}",
+            if svc_running { "РАБОТАЕТ" } else { "ОСТАНОВЛЕНА" },
+            zap_start,
+            strategy,
+            zap_note
+        );
+    } else {
+        println!("  Служба zapret : Не установлена (автономный режим ZeroDPI)");
+    }
+    println!(
+        "  Папка zapret  : {} ({})",
+        app_cfg.zapret_dir.display(),
+        app_cfg.zapret_dir_source.label_ru()
+    );
+    println!(
+        "  Права Админа  : {}",
+        if admin {
+            "Да (доступны пауза служб, WinDivert и установка ZeroDPI)"
+        } else {
+            "Нет (доступны диагностика, бэкап, dry-run и отчёты)"
+        }
+    );
+    println!(
+        "  Игры (Riot)   : {}",
+        if games.is_empty() {
+            format!("Чисто (GameFilter={} зафиксирован)", app_cfg.safety.game_filter_locked_port)
+        } else {
+            format!("ЗАПУЩЕНА ({}) — поиск заблокирован", games.join(", "))
+        }
+    );
+    println!("  Последний бэкап: {}", latest_backup);
+    println!("  Лучшая в кэше : {}", best_cached);
+    println!("------------------------------------------------------------------------");
+}
+
+fn print_menu() {
+    println!("  [1] Быстрая диагностика (проверить YouTube, Discord, Cloudflare)");
+    println!("  [2] Автоподбор лучшего обхода (пауза активной службы -> поиск -> возврат)");
+    println!("  [3] Установить/обновить службу ZeroDPI со стратегией из Топ-5");
+    println!("  [4] Остановить/удалить ZeroDPI и вернуть оригинальный zapret (Rollback)");
+    println!("  [5] Запустить фоновый мониторинг и самовосстановление (Watch)");
+    println!("  [6] Сгенерировать и открыть HTML-отчёт");
+    println!("  [7] Сделать резервную копию настроек zapret (Backup)");
+    println!("  [8] PRO-режим (справка по всем консольным командам)");
+    println!("  [0] Выход");
+    println!("------------------------------------------------------------------------");
+}
+
+fn print_friendly_scan_hint(report: &zerodpi_core::ScanReport) {
+    let blocked: Vec<&str> = report
+        .domains
+        .iter()
+        .filter(|d| !matches!(d.status, DomainStatus::Ok | DomainStatus::NeedsTunnel))
+        .map(|d| d.host.as_str())
+        .collect();
+
+    println!();
+    if blocked.is_empty() && report.needs_tunnel.is_empty() {
+        println!("[Итог] Все проверенные домены открываются стабильно.");
+    } else {
+        if !blocked.is_empty() {
+            println!(
+                "[Итог] Проблемы DPI обнаружены на: {}. Рекомендуется пункт [2] (Автоподбор).",
+                blocked.join(", ")
+            );
+        }
+        if !report.needs_tunnel.is_empty() {
+            println!(
+                "[Внимание] Эти домены заблокированы по IP (DPI-обход не поможет, нужен VPN): {}",
+                report.needs_tunnel.join(", ")
+            );
+        }
+    }
+}
+
+async fn handle_guided_evolve(
+    app_cfg: &AppConfig,
+    resolved_targets: &[zerodpi_core::TargetSpec],
+    audit: &AuditLogger,
+) -> Result<bool> {
+    let running_games = find_running_processes(&app_cfg.safety.blocked_game_processes);
+    if !running_games.is_empty() {
+        println!(
+            "\n[Стоп] Сейчас запущена игра ({}). Закройте её перед запуском подбора стратегий.",
+            running_games.join(", ")
+        );
+        return Ok(false);
+    }
+
+    if !is_elevated_admin() {
+        println!("\n[Требуются права Администратора]");
+        println!("Чтобы временно приостановить службу `zapret` и перебирать стратегии через WinDivert, нужны права Администратора.");
+        println!("  [1] Перезапустить ZeroDPI от имени Администратора");
+        println!("  [2] Запустить безопасную симуляцию (--dry-run) без остановки zapret");
+        println!("  [0] Назад в меню");
+
+        let sub = prompt_line("Выбор [0-2]: ")?;
+        match sub.trim() {
+            "1" => {
+                relaunch_as_admin(audit)?;
+                return Ok(true);
+            }
+            "2" => {
+                let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
+                let mut eval = DryRunEvaluator::new(app_cfg.clone());
+                let mut printer = EvolutionProgressPrinter::new(None);
+                let mut cb = |ev: EvolutionProgressEvent<'_>| printer.on_event(ev);
+                let summary = run_evolution_with_progress(
+                    app_cfg,
+                    resolved_targets,
+                    &store,
+                    &mut eval,
+                    "dryrun-sim",
+                    Some(24),
+                    Some(6),
+                    None,
+                    Some(audit),
+                    None,
+                    Some(&mut cb),
+                )?;
+                println!();
+                print_evolution_summary(&summary, &store, &app_cfg.storage.cache_db_path);
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+    }
+
+    println!("\n[План безопасного автоподбора]");
+    println!("  1. Создаётся полный бэкап текущего `zapret` в backups\\.");
+    println!("  2. Запускается сторож (__watchdog) и активная служба ставится на паузу.");
+    println!("  3. Эволюция перебирает стратегии через WinDivert (0 мс hot-swap, игры и Happ не трогаются).");
+    println!("  4. По завершении (или при Ctrl+C) исходная служба автоматически возвращается.");
+    println!("  5. Ничего не применяется к системе без вашего отдельного подтверждения.");
+
+    let confirm = prompt_line("Начать поиск? [Y/n]: ")?;
+    if !parse_yes_no(&confirm, true) {
+        println!("Отменено. Службы не трогались.");
+        return Ok(false);
+    }
+
+    println!("Выберите глубину поиска:");
+    println!("  [1] Быстрый (популяция 16, 4 поколения)");
+    println!("  [2] Полный  (популяция 24, 8 поколений)");
+    let mode = prompt_line("Режим [1-2, Enter=1]: ")?;
+    let (pop, gens) = if mode.trim() == "2" {
+        (Some(24), Some(8))
+    } else {
+        (Some(16), Some(4))
+    };
+
+    let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
+    run_live_evolution(
+        app_cfg,
+        resolved_targets,
+        &store,
+        pop,
+        gens,
+        None,
+        None,
+        false,
+        audit,
+    )
+    .await?;
+
+    let isp_key = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+    if let Ok(top) = store.top_strategies(&isp_key, 1)
+        && let Some(best) = top.first()
+    {
+        let hash12: String = best.genome_hash.chars().take(12).collect();
+        let ans = prompt_line(&format!(
+            "\nУстановить отдельную службу ZeroDPI со стратегией `{}` ({hash12}, fitness={:.4})? Оригинальный zapret не будет перезаписан. [Y/n]: ",
+            best.genome.name, best.fitness
+        ))?;
+        if parse_yes_no(&ans, true) {
+            prompt_zapret_action_and_apply(app_cfg, &hash12, audit).await?;
+        } else {
+            println!("Службы оставлены без изменений. Позже можно установить через пункт [3] или `zerodpi apply {hash12} --apply`.");
+        }
+    }
+
+    Ok(false)
+}
+
+async fn prompt_zapret_action_and_apply(
+    app_cfg: &AppConfig,
+    hash12: &str,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let zapret_installed = service_exists(ZAPRET_SERVICE_NAME);
+    let zapret_running = zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+    let zapret_autostart = zapret_installed
+        && read_service_registry_snapshot(ZAPRET_SERVICE_NAME)
+            .map(|s| s.start_type == START_TYPE_AUTO)
+            .unwrap_or(false);
+    let hijacked = zapret_installed && is_zapret_hijacked_by_zerodpi();
+
+    let stop_zapret = if zapret_installed && (zapret_running || zapret_autostart || hijacked) {
+        println!("\nОригинальная служба `zapret` сейчас активна или стоит в автозапуске.");
+        println!("Чтобы два WinDivert-движка не конфликтовали друг с другом, выберите действие:");
+        println!("  [1] Остановить zapret (перевести в ручной запуск) и запустить отдельную службу ZeroDPI (Рекомендуется)");
+        println!("  [2] Не трогать zapret (оставить как есть) и запустить ZeroDPI поверх");
+        println!("  [0] Отмена");
+        let choice = prompt_line("Выбор [0-2, Enter=1]: ")?;
+        match choice.trim() {
+            "" | "1" => true,
+            "2" => false,
+            _ => {
+                println!("Отменено.");
+                return Ok(());
+            }
+        }
+    } else {
+        false
+    };
+
+    let auto_ans = prompt_line("Включить автозапуск службы ZeroDPI при старте Windows? [Y/n]: ")?;
+    let autostart = parse_yes_no(&auto_ans, true);
+
+    run_apply_command(
+        app_cfg,
+        &app_cfg.storage.cache_db_path,
+        Path::new("backups"),
+        hash12,
+        true,
+        false,
+        Some(stop_zapret),
+        autostart,
+        audit,
+    )
+    .await
+}
+
+fn resolve_preferred_isp_sync(store: &CacheStore) -> String {
+    if let Ok(Some(real_isp)) = store.latest_real_isp_key() {
+        return real_isp;
+    }
+    "dryrun-sim".to_string()
+}
+
+async fn resolve_preferred_isp(store: &CacheStore, app_cfg: &AppConfig) -> String {
+    if let Ok(Some(real_isp)) = store.latest_real_isp_key() {
+        return real_isp;
+    }
+    if let Ok(top) = store.top_strategies("dryrun-sim", 1)
+        && !top.is_empty()
+    {
+        return "dryrun-sim".to_string();
+    }
+    detect_isp_key(app_cfg.storage.offline_asn, None).await
+}
+
+async fn handle_pick_and_apply(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
+    let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
+    let isp_key = resolve_preferred_isp(&store, app_cfg).await;
+
+    let top5 = store.top_strategies(&isp_key, 5)?;
+    let (chosen_name, hash12) = if top5.is_empty() {
+        let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
+        let preview: Vec<_> = lib.genomes.into_iter().take(10).collect();
+        if preview.is_empty() {
+            println!("\nНе найдены стратегии для установки.");
+            return Ok(());
+        }
+        println!("\n=== Кэш пуст — выберите стартовую/встроенную стратегию ===");
+        for (i, g) in preview.iter().enumerate() {
+            let h12: String = g.canonical_hash().chars().take(12).collect();
+            println!(
+                "  [{}] {} | веток={} | сложность={} | {h12}",
+                i + 1,
+                g.name,
+                g.branches.len(),
+                g.complexity_score()
+            );
+        }
+        println!("  [0] Назад");
+
+        let pick = prompt_line(&format!("Выберите номер стратегии [0-{}]: ", preview.len()))?;
+        let Ok(num) = pick.trim().parse::<usize>() else {
+            return Ok(());
+        };
+        if num == 0 || num > preview.len() {
+            return Ok(());
+        }
+        let chosen = &preview[num - 1];
+        (
+            chosen.name.clone(),
+            chosen.canonical_hash().chars().take(12).collect::<String>(),
+        )
+    } else {
+        println!("\n=== Топ-5 стратегий в кэше (ISP: {isp_key}) ===");
+        for (i, item) in top5.iter().enumerate() {
+            let h12: String = item.genome_hash.chars().take(12).collect();
+            println!(
+                "  [{}] {} | fitness={:.4} | успех={:.1}% | сложность={} | {h12}",
+                i + 1,
+                item.genome.name,
+                item.fitness,
+                item.success_ratio * 100.0,
+                item.complexity
+            );
+        }
+        println!("  [0] Назад");
+
+        let pick = prompt_line("Выберите номер стратегии [0-5]: ")?;
+        let Ok(num) = pick.trim().parse::<usize>() else {
+            return Ok(());
+        };
+        if num == 0 || num > top5.len() {
+            return Ok(());
+        }
+
+        let chosen = &top5[num - 1];
+        (
+            chosen.genome.name.clone(),
+            chosen.genome_hash.chars().take(12).collect::<String>(),
+        )
+    };
+
+    if !is_elevated_admin() {
+        println!("\nНет прав Администратора — показываю только предпросмотр (--dry-run):");
+        run_apply_command(
+            app_cfg,
+            &app_cfg.storage.cache_db_path,
+            Path::new("backups"),
+            &hash12,
+            false,
+            true,
+            None,
+            true,
+            audit,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let ans = prompt_line(&format!(
+        "Установить отдельную службу ZeroDPI со стратегией `{}` ({hash12})? [Y/n]: ",
+        chosen_name
+    ))?;
+    if parse_yes_no(&ans, true) {
+        prompt_zapret_action_and_apply(app_cfg, &hash12, audit).await?;
+    } else {
+        println!("Отменено.");
+    }
+    Ok(())
+}
+
+fn handle_guided_rollback(audit: &AuditLogger) -> Result<()> {
+    let backups_root = Path::new("backups");
+    let target_backup = if let Some(orig) = find_latest_original_zapret_backup(backups_root)? {
+        Some(orig)
+    } else {
+        list_backups(backups_root)?.into_iter().next()
+    };
+
+    let Some(backup_dir) = target_backup else {
+        if !service_exists(ZERODPI_SERVICE_NAME) {
+            println!("\nБэкапы в `backups/` и отдельная служба ZeroDPI не найдены.");
+            return Ok(());
+        }
+        if !is_elevated_admin() {
+            println!("\nДля управления службой ZeroDPI запустите ZeroDPI от имени Администратора.");
+            return Ok(());
+        }
+        println!("\nОригинальный zapret отсутствует; управление отдельной службой ZeroDPI:");
+        println!("  [1] Остановить службу ZeroDPI (перевести в ручной запуск)");
+        println!("  [2] Полностью удалить службу ZeroDPI");
+        println!("  [0] Назад");
+        let choice = prompt_line("Выбор [0-2]: ")?;
+        match choice.trim() {
+            "1" => {
+                let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
+                let _ = set_service_start_type(ZERODPI_SERVICE_NAME, START_TYPE_MANUAL);
+                audit.info("rollback", "stopped ZeroDPI service (autonomous mode)");
+                println!("[OK] Служба ZeroDPI остановлена и переведена в ручной запуск.");
+            }
+            "2" => {
+                delete_service(ZERODPI_SERVICE_NAME)?;
+                audit.info("rollback", "deleted ZeroDPI service (autonomous mode)");
+                println!("[OK] Служба ZeroDPI полностью удалена.");
+            }
+            _ => println!("Отменено."),
+        }
+        return Ok(());
+    };
+
+    let manifest = load_backup_manifest(&backup_dir)?;
+    println!(
+        "\nЦелевой бэкап: {} | Служба: {} | Стратегия: {:?}",
+        manifest.timestamp,
+        manifest.service_snapshot.service_name,
+        manifest.service_snapshot.strategy_tag
+    );
+
+    if !is_elevated_admin() {
+        println!("Нет прав Администратора — выполняю безопасную проверку (--dry-run):");
+        execute_rollback(backups_root, Some(&manifest.timestamp), true, false, Some(audit))?;
+        println!("Проверка пройдена. Для реального отката запустите ZeroDPI от имени Администратора.");
+        return Ok(());
+    }
+
+    println!("Выберите действие:");
+    println!("  [1] Остановить ZeroDPI (перевести в ручной запуск) и вернуть оригинальный zapret");
+    println!("  [2] Полностью удалить службу ZeroDPI и вернуть оригинальный zapret");
+    println!("  [0] Назад");
+    let choice = prompt_line("Выбор [0-2]: ")?;
+    match choice.trim() {
+        "1" => {
+            let m = execute_rollback(backups_root, Some(&manifest.timestamp), false, false, Some(audit))?;
+            println!(
+                "[OK] Служба ZeroDPI остановлена, `{}` восстановлен к {:?}.",
+                m.service_snapshot.service_name, m.service_snapshot.strategy_tag
+            );
+        }
+        "2" => {
+            let m = execute_rollback(backups_root, Some(&manifest.timestamp), false, true, Some(audit))?;
+            println!(
+                "[OK] Служба ZeroDPI удалена, `{}` восстановлен к {:?}.",
+                m.service_snapshot.service_name, m.service_snapshot.strategy_tag
+            );
+        }
+        _ => {
+            println!("Откат отменён.");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_guided_watch(
+    app_cfg: &AppConfig,
+    resolved_targets: &[zerodpi_core::TargetSpec],
+    audit: &AuditLogger,
+) -> Result<()> {
+    let interval_raw = prompt_line("\nИнтервал проверки [Enter = 20m]: ")?;
+    let interval_str = if interval_raw.trim().is_empty() {
+        "20m"
+    } else {
+        interval_raw.trim()
+    };
+    let interval = parse_duration_str(interval_str)?;
+
+    println!("Запуск мониторинга каждые {interval_str}. Нажмите Ctrl+C для возврата/выхода.");
+    let opts = WatchOptions {
+        interval,
+        threshold: 0.75,
+        consecutive_limit: 2,
+        once: false,
+        dry_run: !is_elevated_admin(),
+        isp_override: None,
+        db_path: app_cfg.storage.cache_db_path.clone(),
+    };
+    run_watch_loop(app_cfg, resolved_targets, opts, audit).await
+}
+
+async fn handle_report_and_open(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
+    let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
+    let isp_key = resolve_preferred_isp(&store, app_cfg).await;
+    let (active_svc, active_strategy, running) =
+        if query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false) {
+            let s = read_service_registry_snapshot(ZERODPI_SERVICE_NAME).ok();
+            let tag = s
+                .as_ref()
+                .and_then(|x| x.strategy_tag.clone())
+                .unwrap_or_else(|| "zerodpi".to_string());
+            (ZERODPI_SERVICE_NAME, tag, true)
+        } else {
+            let s = read_service_registry_snapshot(ZAPRET_SERVICE_NAME).ok();
+            let tag = s
+                .as_ref()
+                .and_then(|x| x.strategy_tag.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            let r = query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+            (ZAPRET_SERVICE_NAME, tag, r)
+        };
+    let out = PathBuf::from("data/report.html");
+
+    let ctx = ReportContext {
+        app_cfg,
+        store: &store,
+        isp_key: &isp_key,
+        active_service_name: active_svc,
+        active_strategy_name: &active_strategy,
+        active_service_running: running,
+        latest_scan: None,
+    };
+    status_inline_step("\n[6] Генерация HTML-отчёта...");
+    generate_html_report(&ctx, &out)?;
+    status_step_done("OK");
+    audit.info("wizard", &format!("report_generated path={}", out.display()));
+    println!("Отчёт сохранён: {}", out.display());
+
+    let open = prompt_line("Открыть отчёт в браузере? [Y/n]: ")?;
+    if parse_yes_no(&open, true) {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", &out.to_string_lossy()])
+            .spawn();
+    }
+    Ok(())
+}
+
+fn relaunch_as_admin(audit: &AuditLogger) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let cwd = std::env::current_dir()?;
+    let cmd = format!(
+        "Start-Process -FilePath '{}' -ArgumentList 'wizard' -WorkingDirectory '{}' -Verb RunAs",
+        exe.display().to_string().replace('\'', "''"),
+        cwd.display().to_string().replace('\'', "''")
+    );
+    audit.info("wizard", "relaunch_as_admin");
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &cmd])
+        .spawn()?;
+    println!("Запрос UAC отправлен — работа продолжится в новом окне Администратора.");
+    Ok(())
+}
+
+fn prompt_line(label: &str) -> Result<String> {
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+pub fn parse_yes_no(input: &str, default_yes: bool) -> bool {
+    let s = input.trim().to_lowercase();
+    if s.is_empty() {
+        return default_yes;
+    }
+    matches!(s.as_str(), "y" | "yes" | "д" | "да" | "1" | "true")
+}
+
+pub fn parse_menu_choice(input: &str) -> Option<u8> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<u8>().ok().filter(|&n| n <= 8)
+}
+
+pub fn format_pro_cheatsheet() -> &'static str {
+    "=== ZeroDPI PRO CLI Режим ===\n\
+     zerodpi scan [--iface system|direct] [--repeats 3] [--json]\n\
+     zerodpi seeds --validate\n\
+     zerodpi engine-check --benchmark-packets 10000\n\
+     zerodpi evolve [--pop 24] [--gens 8] [--dry-run]\n\
+     zerodpi backup\n\
+     zerodpi apply <id_or_hash> [--apply | --dry-run] [--stop-zapret | --keep-zapret] [--no-autostart]\n\
+     zerodpi share [id_or_hash]\n\
+     zerodpi import <zdpi1:...>\n\
+     zerodpi hub top [--asn AS...] [--import-rank 1]\n\
+     zerodpi hub submit [id_or_hash] --asn AS... --isp \"...\"\n\
+     zerodpi rollback [timestamp] [--remove-zerodpi] [--dry-run]\n\
+     zerodpi uninstall-service [--restore-zapret]\n\
+     zerodpi watch [--interval 20m] [--threshold 0.75] [--once] [--dry-run]\n\
+     zerodpi report [-o data/report.html]\n\
+     zerodpi wizard [--status-only]"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_yes_no_ru_and_en() {
+        assert!(parse_yes_no("y", false));
+        assert!(parse_yes_no("Да", false));
+        assert!(parse_yes_no("д", false));
+        assert!(!parse_yes_no("n", true));
+        assert!(!parse_yes_no("нет", true));
+        assert!(!parse_yes_no("", false));
+        assert!(parse_yes_no("", true));
+    }
+
+    #[test]
+    fn test_parse_menu_choice() {
+        assert_eq!(parse_menu_choice("0"), Some(0));
+        assert_eq!(parse_menu_choice(" 2 "), Some(2));
+        assert_eq!(parse_menu_choice("8"), Some(8));
+        assert_eq!(parse_menu_choice("9"), None);
+        assert_eq!(parse_menu_choice("abc"), None);
+    }
+
+    #[test]
+    fn test_pro_cheatsheet_contains_all_commands() {
+        let cs = format_pro_cheatsheet();
+        for cmd in [
+            "scan",
+            "seeds",
+            "engine-check",
+            "evolve",
+            "backup",
+            "apply",
+            "rollback",
+            "watch",
+            "report",
+            "wizard",
+        ] {
+            assert!(cs.contains(cmd), "missing command {cmd} in cheatsheet");
+        }
+    }
+}

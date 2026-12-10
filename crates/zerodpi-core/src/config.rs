@@ -1,0 +1,820 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZapretDirSource {
+    #[default]
+    Configured,
+    WindowsServiceRegistry,
+    DiskScan,
+    BundledLocal,
+    FallbackMissing,
+}
+
+impl ZapretDirSource {
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Configured => "из config.yaml",
+            Self::WindowsServiceRegistry => "авто (служба zapret)",
+            Self::DiskScan => "авто (поиск на диске)",
+            Self::BundledLocal => "встроенная автономная",
+            Self::FallbackMissing => "не найдена",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InterfaceMode {
+    #[default]
+    System,
+    Direct,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeConfig {
+    #[serde(default = "default_repeats")]
+    pub repeats: usize,
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    #[serde(default = "default_tls_timeout_ms")]
+    pub tls_timeout_ms: u64,
+    #[serde(default = "default_read_timeout_ms")]
+    pub read_timeout_ms: u64,
+    #[serde(default = "default_quic_timeout_ms")]
+    pub quic_timeout_ms: u64,
+    #[serde(default = "default_min_bulk_bytes")]
+    pub min_bulk_bytes: usize,
+    #[serde(default = "default_freeze_min_bytes")]
+    pub freeze_min_bytes: usize,
+    #[serde(default = "default_freeze_max_bytes")]
+    pub freeze_max_bytes: usize,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default)]
+    pub interface: InterfaceMode,
+    #[serde(default)]
+    pub direct_if_index: Option<u32>,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            repeats: default_repeats(),
+            connect_timeout_ms: default_connect_timeout_ms(),
+            tls_timeout_ms: default_tls_timeout_ms(),
+            read_timeout_ms: default_read_timeout_ms(),
+            quic_timeout_ms: default_quic_timeout_ms(),
+            min_bulk_bytes: default_min_bulk_bytes(),
+            freeze_min_bytes: default_freeze_min_bytes(),
+            freeze_max_bytes: default_freeze_max_bytes(),
+            max_concurrency: default_max_concurrency(),
+            interface: InterfaceMode::System,
+            direct_if_index: None,
+        }
+    }
+}
+
+fn default_repeats() -> usize {
+    3
+}
+fn default_connect_timeout_ms() -> u64 {
+    3000
+}
+fn default_tls_timeout_ms() -> u64 {
+    4000
+}
+fn default_read_timeout_ms() -> u64 {
+    5000
+}
+fn default_quic_timeout_ms() -> u64 {
+    3500
+}
+fn default_min_bulk_bytes() -> usize {
+    65536
+}
+fn default_freeze_min_bytes() -> usize {
+    1024
+}
+fn default_freeze_max_bytes() -> usize {
+    32768
+}
+fn default_max_concurrency() -> usize {
+    6
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FitnessConfig {
+    #[serde(default = "default_latency_penalty")]
+    pub latency_penalty_per_sec: f64,
+    #[serde(default = "default_complexity_penalty")]
+    pub complexity_penalty_per_unit: f64,
+}
+
+impl Default for FitnessConfig {
+    fn default() -> Self {
+        Self {
+            latency_penalty_per_sec: default_latency_penalty(),
+            complexity_penalty_per_unit: default_complexity_penalty(),
+        }
+    }
+}
+
+fn default_latency_penalty() -> f64 {
+    0.05
+}
+fn default_complexity_penalty() -> f64 {
+    0.002
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyConfig {
+    #[serde(default = "default_locked_port")]
+    pub game_filter_locked_port: u16,
+    #[serde(default)]
+    pub auto_apply: bool,
+    #[serde(default)]
+    pub blocked_game_processes: Vec<String>,
+}
+
+impl Default for SafetyConfig {
+    fn default() -> Self {
+        Self {
+            game_filter_locked_port: default_locked_port(),
+            auto_apply: false,
+            blocked_game_processes: vec![
+                "VALORANT-Win64-Shipping.exe".to_string(),
+                "RiotClientServices.exe".to_string(),
+            ],
+        }
+    }
+}
+
+fn default_locked_port() -> u16 {
+    12
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvolutionConfig {
+    #[serde(default = "default_pop_size")]
+    pub population_size: usize,
+    #[serde(default = "default_generations")]
+    pub generations: usize,
+    #[serde(default = "default_elitism")]
+    pub elitism_count: usize,
+    #[serde(default = "default_tournament_k")]
+    pub tournament_k: usize,
+    #[serde(default = "default_crossover_rate")]
+    pub crossover_rate: f64,
+    #[serde(default = "default_mutation_rate")]
+    pub mutation_rate: f64,
+    #[serde(default = "default_early_stop_fitness")]
+    pub early_stop_fitness: f64,
+    #[serde(default = "default_stagnation_gens")]
+    pub stagnation_generations: usize,
+    #[serde(default = "default_cache_max_age_hours")]
+    pub cache_max_age_hours: i64,
+}
+
+impl Default for EvolutionConfig {
+    fn default() -> Self {
+        Self {
+            population_size: default_pop_size(),
+            generations: default_generations(),
+            elitism_count: default_elitism(),
+            tournament_k: default_tournament_k(),
+            crossover_rate: default_crossover_rate(),
+            mutation_rate: default_mutation_rate(),
+            early_stop_fitness: default_early_stop_fitness(),
+            stagnation_generations: default_stagnation_gens(),
+            cache_max_age_hours: default_cache_max_age_hours(),
+        }
+    }
+}
+
+fn default_pop_size() -> usize {
+    24
+}
+fn default_generations() -> usize {
+    8
+}
+fn default_elitism() -> usize {
+    3
+}
+fn default_tournament_k() -> usize {
+    3
+}
+fn default_crossover_rate() -> f64 {
+    0.75
+}
+fn default_mutation_rate() -> f64 {
+    0.35
+}
+fn default_early_stop_fitness() -> f64 {
+    0.97
+}
+fn default_stagnation_gens() -> usize {
+    3
+}
+fn default_cache_max_age_hours() -> i64 {
+    24
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageConfig {
+    #[serde(default = "default_cache_db_path")]
+    pub cache_db_path: PathBuf,
+    #[serde(default)]
+    pub offline_asn: bool,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            cache_db_path: default_cache_db_path(),
+            offline_asn: false,
+        }
+    }
+}
+
+fn default_cache_db_path() -> PathBuf {
+    PathBuf::from("data/cache.db")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_zapret_dir")]
+    pub zapret_dir: PathBuf,
+    #[serde(skip)]
+    pub zapret_dir_source: ZapretDirSource,
+    #[serde(default)]
+    pub probe: ProbeConfig,
+    #[serde(default)]
+    pub fitness: FitnessConfig,
+    #[serde(default)]
+    pub safety: SafetyConfig,
+    #[serde(default)]
+    pub evolution: EvolutionConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+}
+
+fn default_zapret_dir() -> PathBuf {
+    PathBuf::from("auto")
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            zapret_dir: default_zapret_dir(),
+            zapret_dir_source: ZapretDirSource::Configured,
+            probe: ProbeConfig::default(),
+            fitness: FitnessConfig::default(),
+            safety: SafetyConfig::default(),
+            evolution: EvolutionConfig::default(),
+            storage: StorageConfig::default(),
+        }
+    }
+}
+
+pub fn is_valid_zapret_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("bin").join("WinDivert.dll").is_file()
+}
+
+pub fn extract_zapret_dir_from_image_path(image_path: &str) -> Option<PathBuf> {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let raw_exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    if raw_exe.is_empty() || raw_exe.to_ascii_lowercase().contains("zerodpi.exe") {
+        return None;
+    }
+
+    let clean_exe = raw_exe.strip_prefix(r"\\?\").unwrap_or(raw_exe);
+    let exe_path = Path::new(clean_exe);
+    let parent = exe_path.parent()?;
+    if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+    {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    Some(parent.to_path_buf())
+}
+
+#[cfg(windows)]
+fn detect_zapret_dir_from_registry() -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(r"SYSTEM\CurrentControlSet\Services\zapret")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = OsStr::new("ImagePath")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return None;
+    }
+
+    let mut val_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    let rc_size = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            null_mut(),
+            &mut byte_len,
+        )
+    };
+    if rc_size != 0 || byte_len == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return None;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let rc_read = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if rc_read != 0 {
+        return None;
+    }
+
+    let u16_len = (byte_len as usize) / 2;
+    let slice = &buf[..u16_len.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let image_path = String::from_utf16_lossy(&slice[..end]);
+    let dir = extract_zapret_dir_from_image_path(&image_path)?;
+    if is_valid_zapret_dir(&dir) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_zapret_dir_from_registry() -> Option<PathBuf> {
+    None
+}
+
+fn detect_zapret_dir_from_disk() -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
+        roots.push(PathBuf::from(format!("{drive}:\\")));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(&profile);
+        roots.push(p.join("Desktop"));
+        roots.push(p.join("Downloads"));
+        roots.push(p.join("Documents"));
+        roots.push(p);
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local_app));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        roots.push(PathBuf::from(pf));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        roots.push(PathBuf::from(pf86));
+    }
+
+    let mut seen = HashSet::new();
+    for root in roots {
+        if !root.is_dir() || !seen.insert(root.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name_l = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if name_l.contains("zapret") && is_valid_zapret_dir(&path) {
+                return Some(path);
+            }
+            // Depth 2: e.g., C:\Tools\zapret-discord-youtube or D:\Apps\zapret
+            if name_l == "windows" || name_l.starts_with('$') || name_l == "system volume information" {
+                continue;
+            }
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let sub_name_l = sub_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if sub_name_l.contains("zapret") && is_valid_zapret_dir(&sub_path) {
+                    return Some(sub_path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_bundled_local_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && is_valid_zapret_dir(exe_dir)
+    {
+        return Some(exe_dir.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && is_valid_zapret_dir(&cwd)
+    {
+        return Some(cwd);
+    }
+    None
+}
+
+impl AppConfig {
+    pub fn resolve_zapret_dir(&mut self) {
+        let configured_raw = self.zapret_dir.to_string_lossy();
+        let is_auto = configured_raw.trim().is_empty() || configured_raw.trim().eq_ignore_ascii_case("auto");
+        if !is_auto && is_valid_zapret_dir(&self.zapret_dir) {
+            self.zapret_dir_source = ZapretDirSource::Configured;
+            return;
+        }
+        if let Some(dir) = detect_zapret_dir_from_registry() {
+            self.zapret_dir = dir;
+            self.zapret_dir_source = ZapretDirSource::WindowsServiceRegistry;
+            return;
+        }
+        if let Some(dir) = detect_zapret_dir_from_disk() {
+            self.zapret_dir = dir;
+            self.zapret_dir_source = ZapretDirSource::DiskScan;
+            return;
+        }
+        if let Some(dir) = detect_bundled_local_dir() {
+            self.zapret_dir = dir;
+            self.zapret_dir_source = ZapretDirSource::BundledLocal;
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            self.zapret_dir = exe_dir.to_path_buf();
+        } else if let Ok(cwd) = std::env::current_dir() {
+            self.zapret_dir = cwd;
+        }
+        self.zapret_dir_source = ZapretDirSource::FallbackMissing;
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let mut cfg: Self = serde_yaml::from_str(&raw)
+            .with_context(|| format!("failed to parse YAML config {}", path.display()))?;
+        cfg.resolve_zapret_dir();
+        Ok(cfg)
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if path.exists() {
+            Self::load(path)
+        } else {
+            let mut cfg = Self::default();
+            cfg.resolve_zapret_dir();
+            Ok(cfg)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetSpec {
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_path")]
+    pub path: String,
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+    #[serde(default = "default_true")]
+    pub tls12: bool,
+    #[serde(default = "default_true")]
+    pub tls13: bool,
+    #[serde(default = "default_true")]
+    pub http2: bool,
+    #[serde(default)]
+    pub bulk_64kb: bool,
+    #[serde(default)]
+    pub quic: bool,
+    #[serde(default)]
+    pub discord_udp: bool,
+}
+
+fn default_port() -> u16 {
+    443
+}
+fn default_path() -> String {
+    "/".to_string()
+}
+fn default_weight() -> f64 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetsConfig {
+    #[serde(default)]
+    pub import_from_zapret_lists: bool,
+    #[serde(default)]
+    pub max_imported_list_samples: usize,
+    pub targets: Vec<TargetSpec>,
+}
+
+impl Default for TargetsConfig {
+    fn default() -> Self {
+        let core = |name: &str, host: &str, path: &str, weight: f64, bulk_64kb: bool, quic: bool| {
+            TargetSpec {
+                name: name.to_string(),
+                host: host.to_string(),
+                port: 443,
+                path: path.to_string(),
+                weight,
+                tls12: true,
+                tls13: true,
+                http2: true,
+                bulk_64kb,
+                quic,
+                discord_udp: false,
+            }
+        };
+        Self {
+            import_from_zapret_lists: true,
+            max_imported_list_samples: 0,
+            targets: vec![
+                core("YouTube Web", "www.youtube.com", "/", 1.5, true, true),
+                core(
+                    "YouTube Image",
+                    "i.ytimg.com",
+                    "/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                    1.2,
+                    false,
+                    true,
+                ),
+                core(
+                    "GoogleVideo Redirector",
+                    "redirector.googlevideo.com",
+                    "/",
+                    1.4,
+                    false,
+                    true,
+                ),
+                core("YouTube API", "youtubei.googleapis.com", "/", 1.3, false, true),
+                core("YouTube Avatars", "yt3.ggpht.com", "/", 1.0, false, true),
+                core(
+                    "YouTube GGC Video",
+                    "rr1---sn-4g5ednsz.googlevideo.com",
+                    "/generate_204",
+                    1.8,
+                    false,
+                    true,
+                ),
+                core("Discord Main", "discord.com", "/app", 1.5, true, false),
+                core(
+                    "Discord Gateway",
+                    "gateway.discord.gg",
+                    "/?v=10&encoding=json",
+                    1.3,
+                    false,
+                    false,
+                ),
+                core("Discord CDN", "cdn.discordapp.com", "/", 1.2, false, false),
+                core("Discord Media", "discord.media", "/", 1.0, false, false),
+                TargetSpec {
+                    name: "Discord Media Stream (2053)".to_string(),
+                    host: "discord.media".to_string(),
+                    port: 2053,
+                    path: "/".to_string(),
+                    weight: 1.6,
+                    tls12: true,
+                    tls13: true,
+                    http2: true,
+                    bulk_64kb: false,
+                    quic: false,
+                    discord_udp: false,
+                },
+                TargetSpec {
+                    name: "Discord Media Stream (8443)".to_string(),
+                    host: "discord.media".to_string(),
+                    port: 8443,
+                    path: "/".to_string(),
+                    weight: 1.6,
+                    tls12: true,
+                    tls13: true,
+                    http2: true,
+                    bulk_64kb: false,
+                    quic: false,
+                    discord_udp: false,
+                },
+                core(
+                    "Cloudflare CDN (64KB+)",
+                    "cdnjs.cloudflare.com",
+                    "/ajax/libs/jquery/3.7.1/jquery.js",
+                    1.0,
+                    true,
+                    true,
+                ),
+                core("Cloudflare Web", "www.cloudflare.com", "/", 0.9, true, true),
+                TargetSpec {
+                    name: "Voice STUN (UDP 19302)".to_string(),
+                    host: "stun.l.google.com".to_string(),
+                    port: 19302,
+                    path: "/".to_string(),
+                    weight: 1.1,
+                    tls12: false,
+                    tls13: false,
+                    http2: false,
+                    bulk_64kb: false,
+                    quic: false,
+                    discord_udp: true,
+                },
+            ],
+        }
+    }
+}
+
+impl TargetsConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read targets file {}", path.display()))?;
+        let cfg: Self = serde_yaml::from_str(&raw)
+            .with_context(|| format!("failed to parse YAML targets {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if path.exists() {
+            Self::load(path)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// Expands targets with optional read-only samples from `lists/list-general.txt`
+    /// and `lists/list-google.txt`, avoiding duplicates already present in `targets.yaml`.
+    pub fn resolved_targets(&self, zapret_dir: &Path) -> Vec<TargetSpec> {
+        let mut out = self.targets.clone();
+        if !self.import_from_zapret_lists || self.max_imported_list_samples == 0 {
+            return out;
+        }
+
+        let mut seen: HashSet<String> = out.iter().map(|t| t.host.to_lowercase()).collect();
+        let lists_dir = zapret_dir.join("lists");
+        let mut imported = 0usize;
+
+        for file in ["list-google.txt", "list-general.txt"] {
+            let p = lists_dir.join(file);
+            if let Ok(domains) = read_zapret_hostlist(&p) {
+                for domain in domains {
+                    if imported >= self.max_imported_list_samples {
+                        return out;
+                    }
+                    let key = domain.to_lowercase();
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.insert(key);
+                    out.push(TargetSpec {
+                        name: format!("List:{domain}"),
+                        host: domain,
+                        port: 443,
+                        path: "/".to_string(),
+                        weight: 0.5,
+                        tls12: true,
+                        tls13: true,
+                        http2: true,
+                        bulk_64kb: false,
+                        quic: false,
+                        discord_udp: false,
+                    });
+                    imported += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Reads domains from a zapret hostlist file (read-only).
+/// Strips comments (`#`), leading `^` markers, whitespace, and placeholder `domain.example.abc`.
+pub fn read_zapret_hostlist(path: &Path) -> Result<Vec<String>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read hostlist {}", path.display()))?;
+    let mut domains = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches('^').trim();
+        if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("domain.example.abc") {
+            continue;
+        }
+        if cleaned.contains('.') && !cleaned.contains(' ') {
+            domains.push(cleaned.to_string());
+        }
+    }
+    Ok(domains)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_zapret_dir_from_image_path() {
+        assert_eq!(
+            extract_zapret_dir_from_image_path(
+                r#""C:\Program Files\zapret-discord-youtube-1.10.2\bin\winws.exe" --wf-tcp=443"#
+            ),
+            Some(PathBuf::from(r"C:\Program Files\zapret-discord-youtube-1.10.2"))
+        );
+        assert_eq!(
+            extract_zapret_dir_from_image_path(r"D:\Tools\zapret2\bin\winws2.exe --wf-tcp=443"),
+            Some(PathBuf::from(r"D:\Tools\zapret2"))
+        );
+        assert_eq!(
+            extract_zapret_dir_from_image_path(
+                r#""C:\GenZapret\target\release\zerodpi.exe" run-policy"#
+            ),
+            None
+        );
+        assert_eq!(
+            extract_zapret_dir_from_image_path(r#""\\?\C:\Tools\zapret\bin\winws.exe" --test"#),
+            Some(PathBuf::from(r"C:\Tools\zapret"))
+        );
+    }
+
+    #[test]
+    fn test_load_or_default_missing_files() {
+        let missing_cfg = Path::new(r"C:\__nonexistent_zerodpi_dir_12345\config.yaml");
+        let cfg = AppConfig::load_or_default(missing_cfg).expect("load_or_default config");
+        assert_eq!(cfg.safety.game_filter_locked_port, 12);
+
+        let missing_targets = Path::new(r"C:\__nonexistent_zerodpi_dir_12345\targets.yaml");
+        let targets =
+            TargetsConfig::load_or_default(missing_targets).expect("load_or_default targets");
+        assert!(targets.targets.len() >= 9);
+    }
+}

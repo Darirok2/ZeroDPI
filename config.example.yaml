@@ -1,0 +1,46 @@
+# Конфигурация ZeroDPI
+# "auto" = автоматический поиск:
+#   1) реестр службы zapret -> 2) поиск на дисках -> 3) встроенная папка bin\ и lists\ рядом с zerodpi.exe
+# При необходимости можно указать путь вручную, например: "C:\\zapret-discord-youtube"
+zapret_dir: "auto"
+
+probe:
+  repeats: 3
+  connect_timeout_ms: 3000
+  tls_timeout_ms: 4000
+  read_timeout_ms: 5000
+  quic_timeout_ms: 3500
+  min_bulk_bytes: 65536
+  freeze_min_bytes: 1024
+  freeze_max_bytes: 32768
+  max_concurrency: 6
+  interface: "system" # "system" | "direct"
+  # Если используете split-tunnel VPN (например, Happ) и хотите изолировать WinDivert
+  # на конкретный физический сетевой адаптер, укажите его числовой ifIndex (или оставьте null).
+  direct_if_index: null
+
+fitness:
+  latency_penalty_per_sec: 0.05
+  complexity_penalty_per_unit: 0.002
+
+safety:
+  game_filter_locked_port: 12
+  auto_apply: false
+  blocked_game_processes:
+    - "VALORANT-Win64-Shipping.exe"
+    - "RiotClientServices.exe"
+
+evolution:
+  population_size: 24
+  generations: 8
+  elitism_count: 3
+  tournament_k: 3
+  crossover_rate: 0.75
+  mutation_rate: 0.35
+  early_stop_fitness: 0.97
+  stagnation_generations: 3
+  cache_max_age_hours: 24
+
+storage:
+  cache_db_path: "data/cache.db"
+  offline_asn: false

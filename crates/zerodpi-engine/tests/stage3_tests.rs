@@ -1,0 +1,1242 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::Arc;
+
+use zerodpi_engine::conntrack::{ConntrackTable, MAX_FLOWS, compute_autottl, is_likely_spoofed_rst};
+use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
+use zerodpi_engine::matcher::{HostMatcher, IpMatcher, RuleMatcher};
+use zerodpi_engine::packet::{
+    FlowKey, IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN,
+    build_tcp_packet, ipv4_checksum, recalc_ipv4_checksum, recalc_tcp_checksum,
+    recalc_udp_checksum, split_tls_into_two_records,
+};
+use zerodpi_engine::parser::tls::parse_tls_client_hello;
+use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
+use zerodpi_engine::windivert::{WinDivertAddress, WinDivertApi, build_safe_filter};
+use zerodpi_engine::{
+    BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
+};
+
+fn build_synthetic_ipv4_tcp_packet(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    ttl: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    // 20B IPv4 + 32B TCP (20B base + 12B NOP+NOP+TSopt)
+    let tcp_hdr_len = 32usize;
+    let total_len = 20 + tcp_hdr_len + payload.len();
+    let mut pkt = vec![0u8; total_len];
+
+    // IPv4
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    pkt[8] = ttl;
+    pkt[9] = IPPROTO_TCP;
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    recalc_ipv4_checksum(&mut pkt);
+
+    // TCP
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = ((tcp_hdr_len / 4) as u8) << 4;
+    pkt[33] = flags;
+    pkt[34..36].copy_from_slice(&window.to_be_bytes());
+    // TCP options: NOP, NOP, Timestamp (kind=8, len=10, tsval=1000000, tsecr=0)
+    pkt[40] = 1;
+    pkt[41] = 1;
+    pkt[42] = 8;
+    pkt[43] = 10;
+    pkt[44..48].copy_from_slice(&1_000_000u32.to_be_bytes());
+    pkt[52..].copy_from_slice(payload);
+    recalc_tcp_checksum(&mut pkt);
+    pkt
+}
+
+fn build_synthetic_tls_payload(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let list_len = 3 + sni_bytes.len();
+    let ext_len = 2 + list_len;
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    ext.extend_from_slice(&(ext_len as u16).to_be_bytes());
+    ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+    ext.push(0x00);
+    ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    ext.extend_from_slice(sni_bytes);
+    // Trailing extension (supported_versions 0x002b) so seg2 after SNI is non-empty
+    ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x22; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01);
+    hs.push(((hs_len >> 16) & 0xff) as u8);
+    hs.push(((hs_len >> 8) & 0xff) as u8);
+    hs.push((hs_len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(5 + hs.len());
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+fn make_in_memory_policy(branches: Vec<BranchPolicy>, included_host: &str) -> CompiledPolicy {
+    let mut inc = HostMatcher::new();
+    inc.insert(included_host);
+    let rm = RuleMatcher {
+        include_hosts: inc,
+        exclude_hosts: HostMatcher::new(),
+        include_ips: IpMatcher::new(),
+        exclude_ips: IpMatcher::new(),
+    };
+    let genome = StrategyGenome {
+        id: "test".into(),
+        name: "test".into(),
+        branches,
+    };
+    CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm)
+}
+
+#[test]
+fn test_windivert_address_abi_size_80() {
+    assert_eq!(std::mem::size_of::<WinDivertAddress>(), 80);
+    let mut addr = WinDivertAddress::default();
+    addr.flags = (1 << 17) | (1 << 22);
+    addr.data[0..4].copy_from_slice(&22u32.to_le_bytes());
+    assert!(addr.is_outbound());
+    assert_eq!(addr.if_idx(), 22);
+    addr.clear_checksum_flags();
+    assert_eq!(addr.flags & (1 << 22), 0);
+    assert!(addr.is_outbound());
+}
+
+#[test]
+fn test_real_windivert_dll_compiles_safe_ifidx_filter() {
+    let f_phys = build_safe_filter(Some(22), false);
+    assert!(f_phys.contains("!loopback"));
+    let f_all = build_safe_filter(None, true);
+    assert!(f_all.contains("!loopback"));
+
+    let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
+        return;
+    };
+    let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
+    if !dll_path.exists() {
+        return;
+    }
+    let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
+    api.compile_filter_dry_run(&f_phys)
+        .expect("compile ifIdx=22 filter");
+
+    api.compile_filter_dry_run(&f_all)
+        .expect("compile discord-voice filter");
+}
+
+#[test]
+fn test_ipv4_tcp_checksum_and_badsum_corruption() {
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    assert_eq!(ipv4_checksum(&pkt[..20]), 0);
+    let parsed = ParsedPacket::parse(&pkt).expect("parse pkt");
+    assert_eq!(parsed.ttl, 64);
+    assert!(parsed.ts_val_offset.is_some());
+
+    let bad = build_tcp_packet(
+        &pkt,
+        &parsed,
+        &tls,
+        zerodpi_engine::packet::TcpCraftOpts {
+            bad_sum: true,
+            ..Default::default()
+        },
+    )
+    .expect("badsum pkt");
+    let orig_csum = u16::from_be_bytes([pkt[36], pkt[37]]);
+    let bad_csum = u16::from_be_bytes([bad[36], bad[37]]);
+    assert_eq!(orig_csum ^ 0xffff, bad_csum);
+}
+
+#[test]
+fn test_tls_record_split_preserves_exact_handshake_bytes() {
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let info = parse_tls_client_hello(&tls).expect("parse tls");
+    let split = split_tls_into_two_records(&tls, info.midsld_offset).expect("split records");
+
+    assert_eq!(split.len(), tls.len() + 5);
+    assert_eq!(split[0], 0x16);
+    let len1 = u16::from_be_bytes([split[3], split[4]]) as usize;
+    let rec2_off = 5 + len1;
+    assert_eq!(split[rec2_off], 0x16);
+    let len2 = u16::from_be_bytes([split[rec2_off + 3], split[rec2_off + 4]]) as usize;
+    assert_eq!(len1 + len2, tls.len() - 5);
+
+    let mut recombined = Vec::new();
+    recombined.extend_from_slice(&split[5..rec2_off]);
+    recombined.extend_from_slice(&split[rec2_off + 5..]);
+    assert_eq!(recombined, &tls[5..]);
+}
+
+#[test]
+fn test_multisplit_seqovl_and_multidisorder_reverse_order() {
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        5000,
+        10,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+
+    let branch = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Multidisorder],
+        split_pos: vec![
+            SplitPos::Abs(1),
+            SplitPos::MarkerOffset {
+                marker: "midsld".into(),
+                offset: 0,
+            },
+        ],
+        seqovl: Some(4),
+        repeats: 1,
+        ..Default::default()
+    };
+    let policy = make_in_memory_policy(vec![branch], "youtube.com");
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    match process_packet(&pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 3);
+            let p0 = ParsedPacket::parse(&pkts[0]).unwrap();
+            let p1 = ParsedPacket::parse(&pkts[1]).unwrap();
+            let p2 = ParsedPacket::parse(&pkts[2]).unwrap();
+            // Multidisorder emits highest sequence first, down to base seq 5000 last
+            assert!(p0.seq > p1.seq);
+            assert!(p1.seq > p2.seq);
+            assert_eq!(p2.seq, 5000);
+        }
+        other => panic!("expected Replace, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_hostfakesplit_and_fake_with_autottl_ts_md5sig() {
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let synack = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 14],
+        [192, 168, 0, 10],
+        443,
+        54321,
+        9000,
+        5000,
+        TCP_SYN | TCP_ACK,
+        54, // 64 - 54 = 10 hops
+        65535,
+        &[],
+    );
+    let client_hello = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        5000,
+        9001,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+
+    let branch = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+        fooling: vec![FoolingMode::Ts, FoolingMode::Md5Sig],
+        autottl: Some("2:3-20".into()),
+        hostfakesplit_mod: Some("host=mail.ru,altorder=1".into()),
+        ip_id: Some(IpIdMode::Zero),
+        repeats: 1,
+        ..Default::default()
+    };
+    let policy = make_in_memory_policy(vec![branch], "youtube.com");
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    assert_eq!(
+        process_packet(&synack, false, 10, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(compute_autottl(54, "2:3-20"), 8);
+
+    match process_packet(&client_hello, true, 20, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            // 1 fake + 5 hostfakesplit segments (seg0, fake_host, real_host, fake_host, seg2)
+            assert_eq!(pkts.len(), 6);
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.ttl, 8);
+            assert_eq!(fake.ip_id, 0);
+            // MD5Sig adds 20 bytes to TCP header (32 -> 52)
+            assert_eq!(fake.l4_header_len, 52);
+        }
+        other => panic!("expected Replace, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_wssize_clamps_inbound_synack_and_inbound_rst_shield_drops_forged_rst() {
+    let synack = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 14],
+        [192, 168, 0, 10],
+        443,
+        54321,
+        9000,
+        5000,
+        TCP_SYN | TCP_ACK,
+        54,
+        65535,
+        &[],
+    );
+    let forged_rst = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 14],
+        [192, 168, 0, 10],
+        443,
+        54321,
+        9001,
+        5000,
+        TCP_RST | TCP_ACK,
+        62, // Spoofed nearby DPI TTL (diff=8 >= 3)
+        0,
+        &[],
+    );
+    let legit_rst = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 14],
+        [192, 168, 0, 10],
+        443,
+        54321,
+        9001,
+        5000,
+        TCP_RST | TCP_ACK,
+        54, // Same path TTL as SYN-ACK
+        0,
+        &[],
+    );
+
+    let branch = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![
+            DesyncAction::Wssize {
+                window: 1024,
+                scale: 0,
+            },
+            DesyncAction::InboundRstShield,
+        ],
+        ..Default::default()
+    };
+    let policy = make_in_memory_policy(vec![branch], "youtube.com");
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    match process_packet(&synack, false, 10, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            let clamped = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(clamped.window, 1024);
+        }
+        other => panic!("expected wssize Replace, got {other:?}"),
+    }
+
+    assert!(is_likely_spoofed_rst(54, 62, 3));
+    assert_eq!(
+        process_packet(&forged_rst, false, 20, &mut ct, &policy, &mut stats),
+        PacketAction::Drop
+    );
+    assert_eq!(stats.fake_rsts_dropped, 1);
+
+    assert_eq!(
+        process_packet(&legit_rst, false, 30, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+}
+
+#[test]
+fn test_policy_hotswap_and_conntrack_bounded_capacity() {
+    let p1 = Arc::new(make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Multisplit],
+            ..Default::default()
+        }],
+        "youtube.com",
+    ));
+    let p2 = Arc::new(make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Hostfakesplit],
+            ..Default::default()
+        }],
+        "discord.com",
+    ));
+
+    let slot = PolicyHotSwap::new(p1);
+    let mut cache = LocalPolicyCache::new(&slot);
+    assert_eq!(
+        cache.get(&slot).branches[&BranchKind::TcpGoogle].policy.actions,
+        vec![DesyncAction::Multisplit]
+    );
+
+    slot.swap(p2);
+    assert_eq!(
+        cache.get(&slot).branches[&BranchKind::TcpGoogle].policy.actions,
+        vec![DesyncAction::Hostfakesplit]
+    );
+
+    let mut ct = ConntrackTable::new();
+    for i in 0..(MAX_FLOWS + 250) {
+        let key = FlowKey {
+            proto: IPPROTO_TCP,
+            local_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)),
+            local_port: (1000 + (i % 50000)) as u16,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, (i / 50000) as u8)),
+            remote_port: 443,
+        };
+        ct.get_or_insert(key, i as u64);
+    }
+    assert!(ct.len() <= MAX_FLOWS);
+}
+
+fn build_synthetic_ipv4_udp_packet(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = IPPROTO_UDP;
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    recalc_ipv4_checksum(&mut pkt);
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    recalc_udp_checksum(&mut pkt);
+    pkt
+}
+
+#[test]
+fn test_discord_voice_udp_ip_discovery_and_stun_desync() {
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::UdpDiscordVoice,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            repeats: 5,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Discord 74-byte IP Discovery request on voice port 50015
+    let mut disc_payload = vec![0u8; 74];
+    disc_payload[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x46]);
+    let disc_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        51234,
+        50015,
+        &disc_payload,
+    );
+    match process_packet(&disc_pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 6); // 5 fakes + 1 real
+            assert_eq!(pkts.last().unwrap(), &disc_pkt);
+        }
+        other => panic!("expected Replace for Discord IP discovery, got {other:?}"),
+    }
+    assert_eq!(stats.discord_voice_desynced, 1);
+
+    // 2. STUN Binding Request on ICE port 19302
+    let mut stun_payload = vec![0u8; 20];
+    stun_payload[0..2].copy_from_slice(&[0x00, 0x01]);
+    stun_payload[2..4].copy_from_slice(&[0x00, 0x00]);
+    stun_payload[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    let stun_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        51235,
+        19302,
+        &stun_payload,
+    );
+    match process_packet(&stun_pkt, true, 200, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 6);
+            assert_eq!(pkts.last().unwrap(), &stun_pkt);
+        }
+        other => panic!("expected Replace for STUN binding request, got {other:?}"),
+    }
+    assert_eq!(stats.discord_voice_desynced, 2);
+
+    // 3. Regular encrypted RTP voice frame on port 50015 must pass untouched
+    let rtp_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        51234,
+        50015,
+        &[0x80, 0x78, 0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44],
+    );
+    assert_eq!(
+        process_packet(&rtp_pkt, true, 300, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+
+    // 4. Valorant/gaming UDP port 7500 must NEVER be touched
+    let game_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [162, 249, 72, 1],
+        51236,
+        7500,
+        &stun_payload,
+    );
+    assert_eq!(
+        process_packet(&game_pkt, true, 400, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+}
+
+fn build_synthetic_ipv4_tcp_packet_no_opts(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    ttl: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_hdr_len = 20usize;
+    let total_len = 20 + tcp_hdr_len + payload.len();
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&0x5678u16.to_be_bytes());
+    pkt[8] = ttl;
+    pkt[9] = IPPROTO_TCP;
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    recalc_ipv4_checksum(&mut pkt);
+
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+    pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+    pkt[32] = ((tcp_hdr_len / 4) as u8) << 4;
+    pkt[33] = flags;
+    pkt[34..36].copy_from_slice(&window.to_be_bytes());
+    pkt[40..].copy_from_slice(payload);
+    recalc_tcp_checksum(&mut pkt);
+    pkt
+}
+
+#[test]
+fn test_quic_short_header_passes_while_initial_desyncs() {
+    let mut inc_ips = IpMatcher::new();
+    assert!(inc_ips.insert_cidr("104.16.0.0/16"));
+    inc_ips.finalize();
+
+    let rm = RuleMatcher {
+        include_hosts: HostMatcher::new(),
+        exclude_hosts: HostMatcher::new(),
+        include_ips: inc_ips,
+        exclude_ips: IpMatcher::new(),
+    };
+    let genome = StrategyGenome {
+        id: "quic-test".into(),
+        name: "quic-test".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::UdpQuic,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            repeats: 6,
+            ..Default::default()
+        }],
+    };
+    let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. 1-RTT QUIC short-header data packet (bit 7 = 0) must Pass without fake storm
+    let short_hdr_payload = vec![0x43; 128];
+    let short_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [104, 16, 1, 1],
+        54000,
+        443,
+        &short_hdr_payload,
+    );
+    assert_eq!(
+        process_packet(&short_pkt, true, 100, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(stats.quic_desynced, 0);
+
+    // 2. QUIC v1 Initial Long Header packet must be desynced (6 fakes + 1 real = 7)
+    let mut initial_payload = vec![0u8; 64];
+    initial_payload[0] = 0xc0; // Long header + QUIC v1 Initial (type=0)
+    initial_payload[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    let initial_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [104, 16, 1, 1],
+        54000,
+        443,
+        &initial_payload,
+    );
+    match process_packet(&initial_pkt, true, 110, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 7);
+            assert_eq!(pkts.last().unwrap(), &initial_pkt);
+        }
+        other => panic!("expected Replace for QUIC Initial, got {other:?}"),
+    }
+    assert_eq!(stats.quic_desynced, 1);
+}
+
+#[test]
+fn test_tcp_post_clienthello_app_data_passes_untouched() {
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let ch_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        5000,
+        9001,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    let app_data = [
+        0x17, 0x03, 0x03, 0x00, 0x10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+    let app_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        5000 + tls.len() as u32,
+        9001,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &app_data,
+    );
+
+    let branch = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+        fooling: vec![FoolingMode::BadSeq],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 2,
+        ..Default::default()
+    };
+    let policy = make_in_memory_policy(vec![branch], "youtube.com");
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    match process_packet(&ch_pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => assert!(pkts.len() >= 3),
+        other => panic!("expected Replace for ClientHello, got {other:?}"),
+    }
+    assert_eq!(
+        process_packet(&app_pkt, true, 110, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+}
+
+#[test]
+fn test_windows_no_ts_option_and_fakedsplit_badseq_never_emit_unfooled_fakes() {
+    let tls = build_synthetic_tls_payload("discord.com");
+    let info = parse_tls_client_hello(&tls).expect("tls sni");
+    let orig_seq = 5000u32;
+
+    let no_ts_pkt = build_synthetic_ipv4_tcp_packet_no_opts(
+        [192, 168, 0, 10],
+        [162, 159, 135, 232],
+        55555,
+        443,
+        orig_seq,
+        1000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    assert!(ParsedPacket::parse(&no_ts_pkt).unwrap().ts_val_offset.is_none());
+
+    // 1. Hostfakesplit + Fake with FoolingMode::Ts when TCP TS option is absent on Windows
+    let hf_policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+            fooling: vec![FoolingMode::Ts],
+            hostfakesplit_mod: Some("host=mail.ru,altorder=1".into()),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    match process_packet(&no_ts_pkt, true, 100, &mut ct, &hf_policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            // [0] = Fake ClientHello, [1] = seg0, [2] = fake host, [3] = real host, [4] = fake host, [5] = seg2
+            assert_eq!(pkts.len(), 6);
+            let p_fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            let p_fh1 = ParsedPacket::parse(&pkts[2]).unwrap();
+            let p_fh2 = ParsedPacket::parse(&pkts[4]).unwrap();
+            let expected_host_seq = orig_seq.wrapping_add(info.sni_offset as u32);
+            assert_ne!(p_fake.seq, orig_seq);
+            assert_ne!(p_fh1.seq, expected_host_seq);
+            assert_ne!(p_fh2.seq, expected_host_seq);
+        }
+        other => panic!("expected Replace for Hostfakesplit fallback, got {other:?}"),
+    }
+
+    // 2. Fakedsplit with FoolingMode::BadSeq must preserve -10000 seq_delta on every fake segment
+    let fs_policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Fakedsplit],
+            fooling: vec![FoolingMode::BadSeq],
+            split_pos: vec![SplitPos::Abs(5)],
+            repeats: 1,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct2 = ConntrackTable::new();
+    let mut stats2 = DesyncStats::default();
+    match process_packet(&no_ts_pkt, true, 200, &mut ct2, &fs_policy, &mut stats2) {
+        PacketAction::Replace(pkts) => {
+            // [0] fake seg0, [1] real seg0, [2] fake seg1, [3] real seg1
+            assert_eq!(pkts.len(), 4);
+            let fake0 = ParsedPacket::parse(&pkts[0]).unwrap();
+            let real0 = ParsedPacket::parse(&pkts[1]).unwrap();
+            let fake1 = ParsedPacket::parse(&pkts[2]).unwrap();
+            let real1 = ParsedPacket::parse(&pkts[3]).unwrap();
+            assert_eq!(real0.seq, orig_seq);
+            assert_eq!(fake0.seq, orig_seq.wrapping_sub(10_000));
+            assert_eq!(real1.seq, orig_seq + 5);
+            assert_eq!(fake1.seq, (orig_seq + 5).wrapping_sub(10_000));
+        }
+        other => panic!("expected Replace for Fakedsplit, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_http_port_80_desync_and_dtls_voice_desync() {
+    let policy = make_in_memory_policy(
+        vec![
+            BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![DesyncAction::Hostfakesplit],
+                fooling: vec![FoolingMode::BadSeq],
+                hostfakesplit_mod: Some("host=www.google.com".into()),
+                repeats: 1,
+                ..Default::default()
+            },
+            BranchPolicy {
+                branch: BranchKind::UdpDiscordVoice,
+                enabled: true,
+                actions: vec![DesyncAction::Fake],
+                repeats: 5,
+                ..Default::default()
+            },
+        ],
+        "discord.com",
+    );
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    let http_req = b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n";
+    let http_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [162, 159, 135, 232],
+        52345,
+        80,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        http_req,
+    );
+    match process_packet(&http_pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 5),
+        other => panic!("expected Replace for HTTP port 80, got {other:?}"),
+    }
+
+    // DTLS 1.2 ClientHello on voice port 50020
+    let mut dtls = vec![0u8; 32];
+    dtls[0] = 0x16;
+    dtls[1] = 0xfe;
+    dtls[2] = 0xfd;
+    dtls[13] = 0x01;
+    let dtls_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        51234,
+        50020,
+        &dtls,
+    );
+    match process_packet(&dtls_pkt, true, 200, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 6),
+        other => panic!("expected Replace for DTLS ClientHello, got {other:?}"),
+    }
+
+    // Encrypted RTP on port 50020 must still Pass
+    let rtp_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        51234,
+        50020,
+        &[0x80, 0x78, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44],
+    );
+    assert_eq!(
+        process_packet(&rtp_pkt, true, 300, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+}
+
+#[test]
+fn test_ip_matcher_finalized_binary_search_v4_and_v6() {
+    use std::net::Ipv6Addr;
+
+    let matcher = IpMatcher::from_lines([
+        "# comment",
+        "104.16.0.0/24",
+        "104.16.1.0/24",     // adjacent to previous -> merges to 104.16.0.0/23
+        "104.16.0.128/25",   // overlapping inside first range
+        "203.0.113.42",      // single IPv4 host
+        "2606:4700::/32",
+        "2606:4700:4700::/48", // overlapping IPv6
+        "2001:db8::1",         // single IPv6 host
+    ]);
+
+    assert!(matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(104, 16, 0, 0))));
+    assert!(matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(104, 16, 0, 255))));
+    assert!(matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(104, 16, 1, 0))));
+    assert!(matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(104, 16, 1, 255))));
+    assert!(!matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(104, 15, 255, 255))));
+    assert!(!matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(104, 16, 2, 0))));
+
+    assert!(matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))));
+    assert!(!matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 41))));
+    assert!(!matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 43))));
+
+    assert!(matcher.matches_ip(IpAddr::V6("2606:4700::1111".parse::<Ipv6Addr>().unwrap())));
+    assert!(matcher.matches_ip(IpAddr::V6("2606:4700:4700::64".parse::<Ipv6Addr>().unwrap())));
+    assert!(!matcher.matches_ip(IpAddr::V6("2606:4701::1".parse::<Ipv6Addr>().unwrap())));
+    assert!(matcher.matches_ip(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())));
+    assert!(!matcher.matches_ip(IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().unwrap())));
+
+    if let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") {
+        let ipset_all = Path::new(&zdir).join("lists").join("ipset-all.txt");
+        if ipset_all.exists() {
+            let raw = std::fs::read_to_string(&ipset_all).expect("read ipset-all.txt");
+            let real_matcher = IpMatcher::from_lines(raw.lines());
+            assert!(!real_matcher.is_empty());
+            assert!(real_matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+            assert!(real_matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+            assert!(!real_matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+            assert!(!real_matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        }
+    }
+}
+
+fn build_padded_tls_client_hello(sni: &str, pad_before_sni: usize) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let list_len = 3 + sni_bytes.len();
+    let ext_sni_len = 2 + list_len;
+    let mut ext = Vec::new();
+    // Extension 0x0015 (padding) BEFORE SNI so a 1460B split pushes SNI into packet #2
+    ext.extend_from_slice(&0x0015u16.to_be_bytes());
+    ext.extend_from_slice(&(pad_before_sni as u16).to_be_bytes());
+    ext.resize(ext.len() + pad_before_sni, 0x00);
+
+    // Extension 0x0000 (SNI)
+    ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    ext.extend_from_slice(&(ext_sni_len as u16).to_be_bytes());
+    ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+    ext.push(0x00);
+    ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    ext.extend_from_slice(sni_bytes);
+
+    // Trailing extension so seg2 after SNI is non-empty
+    ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0x33; 32]);
+    body.push(0x00);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01);
+    hs.push(((hs_len >> 16) & 0xff) as u8);
+    hs.push(((hs_len >> 8) & 0xff) as u8);
+    hs.push((hs_len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut rec = Vec::with_capacity(5 + hs.len());
+    rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+#[test]
+fn test_badseq_sets_zapret_ack_delta_and_windows_no_ts_fallback_uses_safe_negative_seq_and_ack() {
+    let tls = build_synthetic_tls_payload("rr1---sn-test.googlevideo.com");
+    let orig_seq = 10_000_000u32;
+    let orig_ack = 20_000_000u32;
+
+    let pkt = build_synthetic_ipv4_tcp_packet_no_opts(
+        [192, 168, 0, 10],
+        [84, 47, 178, 12],
+        55000,
+        443,
+        orig_seq,
+        orig_ack,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+
+    // 1. FoolingMode::BadSeq with positive increment=+1000 must ALSO shift ack by -66000
+    let pol_badseq = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+            fooling: vec![FoolingMode::BadSeq],
+            split_pos: vec![SplitPos::Abs(1)],
+            badseq_increment: Some(1000),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "googlevideo.com",
+    );
+    let mut ct1 = ConntrackTable::new();
+    let mut stats1 = DesyncStats::default();
+    match process_packet(&pkt, true, 100, &mut ct1, &pol_badseq, &mut stats1) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.seq, orig_seq.wrapping_add(1000));
+            assert_eq!(fake.ack, orig_ack.wrapping_sub(66_000));
+        }
+        other => panic!("expected Replace for BadSeq, got {other:?}"),
+    }
+
+    // 2. FoolingMode::Ts with stale positive badseq_increment=1000 on no-TS packet must fall back to (-10000, -66000)
+    let pol_ts_stale = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+            fooling: vec![FoolingMode::Ts],
+            split_pos: vec![SplitPos::Abs(1)],
+            badseq_increment: Some(1000),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "googlevideo.com",
+    );
+    let mut ct2 = ConntrackTable::new();
+    let mut stats2 = DesyncStats::default();
+    match process_packet(&pkt, true, 200, &mut ct2, &pol_ts_stale, &mut stats2) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.seq, orig_seq.wrapping_sub(10_000));
+            assert_eq!(fake.ack, orig_ack.wrapping_sub(66_000));
+        }
+        other => panic!("expected Replace for Ts fallback, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_kyber_two_packet_clienthello_rebases_sni_on_second_chunk() {
+    let sni = "rr1---sn-test.googlevideo.com";
+    let full_ch = build_padded_tls_client_hello(sni, 1460);
+    assert!(full_ch.len() > 1520);
+
+    let split_at = 1460usize;
+    let chunk1 = &full_ch[..split_at];
+    let chunk2 = &full_ch[split_at..];
+
+    let base_seq = 500_000u32;
+    let pkt1 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [84, 47, 178, 12],
+        55123,
+        443,
+        base_seq,
+        9001,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        chunk1,
+    );
+    let pkt2 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [84, 47, 178, 12],
+        55123,
+        443,
+        base_seq + split_at as u32,
+        9001,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        chunk2,
+    );
+
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+            fooling: vec![FoolingMode::BadSeq],
+            hostfakesplit_mod: Some("host=www.google.com".into()),
+            repeats: 2,
+            ..Default::default()
+        }],
+        "googlevideo.com",
+    );
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // Packet #1 must Pass cleanly while ClientHelloReassembler buffers it
+    assert_eq!(
+        process_packet(&pkt1, true, 100, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+
+    // Packet #2 triggers reassembly + rebased Hostfakesplit across SNI (5 segments, NO mid-stream Fake ClientHello)
+    match process_packet(&pkt2, true, 110, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 5);
+            let p_real_host = ParsedPacket::parse(&pkts[2]).unwrap();
+            assert_eq!(p_real_host.payload(&pkts[2]), sni.as_bytes());
+        }
+        other => panic!("expected Replace on chunk #2 of Kyber ClientHello, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_seqovl_preserves_full_681_byte_pattern_within_mss() {
+    let tls = build_synthetic_tls_payload("discord.media");
+    let orig_seq = 2_000_000u32;
+    let pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [162, 159, 130, 235],
+        54000,
+        2053,
+        orig_seq,
+        10,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+
+    let pattern_hex = format!("0x{}", "ab".repeat(681));
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpDiscordMedia,
+            enabled: true,
+            actions: vec![DesyncAction::Multisplit],
+            split_pos: vec![SplitPos::Abs(1)],
+            seqovl: Some(681),
+            seqovl_pattern: Some(pattern_hex),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "discord.media",
+    );
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    match process_packet(&pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 2);
+            let first = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(first.seq, orig_seq.wrapping_sub(681));
+            assert_eq!(first.payload(&pkts[0]).len(), 681 + 1);
+            assert!(first.payload(&pkts[0])[..681].iter().all(|&b| b == 0xab));
+        }
+        other => panic!("expected Replace with full 681B seqovl, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_inbound_wssize_and_rst_shield_skip_excluded_ips() {
+    let mut exc_ips = IpMatcher::new();
+    exc_ips.insert_cidr("192.168.0.0/16");
+    exc_ips.finalize();
+
+    let mut inc_hosts = HostMatcher::new();
+    inc_hosts.insert("youtube.com");
+
+    let rm = RuleMatcher {
+        include_hosts: inc_hosts,
+        exclude_hosts: HostMatcher::new(),
+        include_ips: IpMatcher::new(),
+        exclude_ips: exc_ips,
+    };
+    let genome = StrategyGenome {
+        id: "inbound-guard".into(),
+        name: "inbound-guard".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![
+                DesyncAction::Wssize {
+                    window: 1024,
+                    scale: 0,
+                },
+                DesyncAction::InboundRstShield,
+            ],
+            repeats: 1,
+            ..Default::default()
+        }],
+    };
+    let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // SYN-ACK & forged-looking RST from excluded LAN IP 192.168.1.1 must Pass untouched
+    let lan_synack = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 1, 1],
+        [192, 168, 0, 10],
+        443,
+        55000,
+        1000,
+        2000,
+        TCP_SYN | TCP_ACK,
+        64,
+        65535,
+        &[],
+    );
+    let lan_rst = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 1, 1],
+        [192, 168, 0, 10],
+        443,
+        55000,
+        1001,
+        2000,
+        TCP_RST | TCP_ACK,
+        40,
+        0,
+        &[],
+    );
+
+    assert_eq!(
+        process_packet(&lan_synack, false, 10, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(
+        process_packet(&lan_rst, false, 20, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(stats.wssize_clamped, 0);
+    assert_eq!(stats.fake_rsts_dropped, 0);
+}
+
+#[test]
+fn test_share_code_roundtrip_and_invalid_rejection() {
+    let genome = StrategyGenome {
+        id: "share-test".into(),
+        name: "Share Test Strategy".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+            fooling: vec![FoolingMode::BadSeq],
+            badseq_increment: Some(-10_000),
+            hostfakesplit_mod: Some("host=www.google.com".into()),
+            repeats: 3,
+            ..Default::default()
+        }],
+    };
+
+    let code = genome.to_share_code().expect("encode share code");
+    assert!(code.starts_with("zdpi1:"));
+    let decoded = StrategyGenome::from_share_code(&format!("  {code}\n")).expect("decode share code");
+    assert_eq!(decoded.canonical_hash(), genome.canonical_hash());
+    assert_eq!(decoded.name, genome.name);
+
+    assert!(StrategyGenome::from_share_code("invalid:abc").is_err());
+    assert!(StrategyGenome::from_share_code("zdpi1:").is_err());
+    assert!(StrategyGenome::from_share_code("zdpi1:!!!").is_err());
+}

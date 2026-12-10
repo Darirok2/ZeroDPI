@@ -1,0 +1,32 @@
+//! ZeroDPI native packet desync engine.
+//!
+//! Stages 2-3 provide:
+//! - Zero-copy protocol parsers (`parser::tls` + Kyber multi-packet reassembly, `parser::http`, `parser::quic` v1/v2)
+//! - Fast suffix/CIDR rule matcher with strict exclude-first precedence (`matcher`)
+//! - Strongly-typed strategy genome with compatibility validator and SHA-256 cache hash (`genome`)
+//! - Read-only seed importer from zapret `.bat` strategies and `.bin` payloads (`seed`)
+//! - Zero-copy IPv4/IPv6 + TCP/UDP packet crafter & RFC 1071 checksums (`packet`)
+//! - Bounded Conntrack + AutoTTL + Inbound Fake-RST Shield (`conntrack`)
+//! - Pre-compiled policy & 0-ms lock-free hot-swap (`policy`)
+//! - Packet desync pipeline (`desync`) and dynamic WinDivert 2.2.2 FFI (`windivert`)
+
+pub mod conntrack;
+pub mod desync;
+pub mod genome;
+pub mod hub_auth;
+pub mod matcher;
+pub mod packet;
+pub mod parser;
+pub mod policy;
+pub mod seed;
+pub mod windivert;
+
+pub use conntrack::ConntrackTable;
+pub use desync::{DesyncStats, PacketAction, process_packet};
+pub use genome::{
+    BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
+};
+pub use hub_auth::{OFFICIAL_HUB_PUBKEY_HEX, solve_pow_nonce, verify_hub_signature};
+pub use matcher::{HostMatcher, IpMatcher, MatchDecision, RuleMatcher};
+pub use policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
+pub use seed::{SeedLibrary, import_zapret_seeds};

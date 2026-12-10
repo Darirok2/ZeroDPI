@@ -1,0 +1,760 @@
+//! Core packet desync pipeline: outbound TLS/HTTP/QUIC evasion + inbound SYN-ACK wssize & Fake-RST Shield.
+
+use std::borrow::Cow;
+use std::net::IpAddr;
+
+use crate::conntrack::{ConntrackTable, compute_autottl, is_likely_spoofed_rst};
+use crate::genome::{BranchKind, DesyncAction, FoolingMode, IpIdMode, SplitPos};
+use crate::matcher::MatchDecision;
+use crate::packet::{
+    IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TcpCraftOpts, build_tcp_packet, build_udp_packet,
+    clamp_tcp_window, craft_fake_host_slice, split_tls_into_two_records,
+};
+use crate::parser::http::{HttpRequestInfo, parse_http_request};
+use crate::parser::quic::parse_quic_initial_sni;
+use crate::parser::tls::{
+    ClientHelloReassembler, ReasmFeed, TlsClientHelloInfo, parse_tls_client_hello,
+    resolve_tls_marker,
+};
+use crate::policy::{CompiledBranch, CompiledPolicy};
+
+#[derive(Debug, Default, Clone)]
+pub struct DesyncStats {
+    pub packets_seen: u64,
+    pub packets_passed: u64,
+    pub packets_desynced: u64,
+    pub packets_emitted: u64,
+    pub fake_rsts_dropped: u64,
+    pub wssize_clamped: u64,
+    pub quic_desynced: u64,
+    pub discord_voice_desynced: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PacketAction {
+    Pass,
+    Drop,
+    Replace(Vec<Vec<u8>>),
+}
+
+enum L7Metadata<'a> {
+    Tls(TlsClientHelloInfo<'a>),
+    Http(HttpRequestInfo<'a>),
+    None,
+}
+
+pub fn process_packet(
+    raw: &[u8],
+    is_outbound: bool,
+    now_ms: u64,
+    conntrack: &mut ConntrackTable,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+) -> PacketAction {
+    stats.packets_seen += 1;
+
+    let Some(parsed) = ParsedPacket::parse(raw) else {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    };
+
+    if !is_outbound {
+        return handle_inbound(raw, &parsed, now_ms, conntrack, policy, stats);
+    }
+
+    match parsed.l4_proto {
+        IPPROTO_TCP => handle_outbound_tcp(raw, &parsed, now_ms, conntrack, policy, stats),
+        IPPROTO_UDP => handle_outbound_udp(raw, &parsed, policy, stats),
+        _ => {
+            stats.packets_passed += 1;
+            PacketAction::Pass
+        }
+    }
+}
+
+fn handle_inbound(
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    now_ms: u64,
+    conntrack: &mut ConntrackTable,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+) -> PacketAction {
+    if parsed.l4_proto != IPPROTO_TCP {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
+    let key = parsed.flow_key(false);
+    let entry = conntrack.get_or_insert(key, now_ms);
+    entry.inbound_pkts = entry.inbound_pkts.saturating_add(1);
+    let is_excluded = policy.general_matcher.exclude_ips.matches_ip(parsed.src_ip)
+        || entry.cached_decision == Some(MatchDecision::Excluded);
+
+    if parsed.is_syn_ack() {
+        entry.synack_ttl = Some(parsed.ttl);
+        entry.synack_ipid = Some(parsed.ip_id);
+        let allow_wssize = !is_excluded
+            && (policy.general_matcher.include_ips.is_empty()
+                || policy.general_matcher.include_ips.matches_ip(parsed.src_ip)
+                || entry.cached_decision == Some(MatchDecision::Included));
+        if allow_wssize
+            && let Some(win) = policy.any_wssize
+            && parsed.window > win
+            && let Some(clamped) = clamp_tcp_window(raw, parsed, win)
+        {
+            stats.wssize_clamped += 1;
+            stats.packets_desynced += 1;
+            stats.packets_emitted += 1;
+            return PacketAction::Replace(vec![clamped]);
+        }
+    } else if parsed.is_rst()
+        && !is_excluded
+        && policy.any_rst_shield
+        && let Some(synack_ttl) = entry.synack_ttl
+        && is_likely_spoofed_rst(synack_ttl, parsed.ttl, policy.rst_ttl_threshold)
+    {
+        stats.fake_rsts_dropped += 1;
+        return PacketAction::Drop;
+    }
+
+    stats.packets_passed += 1;
+    PacketAction::Pass
+}
+
+fn handle_outbound_tcp(
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    now_ms: u64,
+    conntrack: &mut ConntrackTable,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+) -> PacketAction {
+    let payload = parsed.payload(raw);
+    if payload.is_empty() {
+        if parsed.is_syn_only()
+            && !policy.general_matcher.exclude_ips.matches_ip(parsed.dst_ip)
+            && (policy.general_matcher.include_ips.is_empty()
+                || policy.general_matcher.include_ips.matches_ip(parsed.dst_ip))
+            && let Some(branch) = policy.branches.get(&BranchKind::TcpGeneral443)
+            && branch.policy.actions.contains(&DesyncAction::Syndata)
+            && !branch.fake_payload_bytes.is_empty()
+            && let Some(syn_pkt) = build_tcp_packet(
+                raw,
+                parsed,
+                &branch.fake_payload_bytes,
+                TcpCraftOpts::default(),
+            )
+        {
+            stats.packets_desynced += 1;
+            stats.packets_emitted += 1;
+            return PacketAction::Replace(vec![syn_pkt]);
+        }
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
+    let key = parsed.flow_key(true);
+    let (synack_ttl, cached_decision, cached_branch, pkt_num, reasm_buf_opt) = {
+        let entry = conntrack.get_or_insert(key, now_ms);
+        entry.outbound_data_pkts = entry.outbound_data_pkts.saturating_add(1);
+
+        if entry.cached_decision == Some(MatchDecision::Excluded) {
+            stats.packets_passed += 1;
+            return PacketAction::Pass;
+        }
+
+        let mut reasm_owned: Option<Vec<u8>> = None;
+        if entry.cached_branch.is_none() && parse_tls_client_hello(payload).is_none() {
+            if entry.reassembler.is_some()
+                || crate::parser::tls::is_tls_client_hello_prefix(payload)
+            {
+                let reasm = entry
+                    .reassembler
+                    .get_or_insert_with(ClientHelloReassembler::new);
+                match reasm.push_chunk(payload) {
+                    ReasmFeed::Ready => {
+                        reasm_owned = Some(reasm.buffer().to_vec());
+                        entry.reassembler = None;
+                    }
+                    ReasmFeed::NeedMore => {
+                        stats.packets_passed += 1;
+                        return PacketAction::Pass;
+                    }
+                    ReasmFeed::NotTls | ReasmFeed::Overflow => {
+                        entry.reassembler = None;
+                    }
+                }
+            }
+        }
+
+        (
+            entry.synack_ttl,
+            entry.cached_decision,
+            entry.cached_branch,
+            entry.outbound_data_pkts,
+            reasm_owned,
+        )
+    };
+
+    let is_continuation_chunk = reasm_buf_opt.is_some();
+    let l7_source: &[u8] = reasm_buf_opt.as_deref().unwrap_or(payload);
+    let mut l7 = if let Some(tls) = parse_tls_client_hello(l7_source) {
+        L7Metadata::Tls(tls)
+    } else if let Some(http) = parse_http_request(payload) {
+        L7Metadata::Http(http)
+    } else {
+        L7Metadata::None
+    };
+
+    if let Some(ref reasm_buf) = reasm_buf_opt
+        && let L7Metadata::Tls(mut tls) = l7
+    {
+        let chunk_base = reasm_buf.len().saturating_sub(payload.len());
+        if tls.sni_offset >= chunk_base
+            && (tls.sni_offset - chunk_base) + tls.sni_len <= payload.len()
+        {
+            tls.sni_offset -= chunk_base;
+            tls.sni_ext_offset = tls.sni_ext_offset.saturating_sub(chunk_base);
+            tls.sld_offset = tls.sld_offset.saturating_sub(chunk_base);
+            tls.midsld_offset = tls.midsld_offset.saturating_sub(chunk_base);
+        }
+        l7 = L7Metadata::Tls(tls);
+    }
+
+    let host = match &l7 {
+        L7Metadata::Tls(t) => Some(t.sni),
+        L7Metadata::Http(h) => Some(h.host),
+        L7Metadata::None => None,
+    };
+
+    let (decision, branch_kind) = if let (Some(dec), Some(bk)) = (cached_decision, cached_branch) {
+        (dec, bk)
+    } else {
+        let res = match_tcp_branch(parsed.dst_port, host, parsed.dst_ip, policy);
+        let entry = conntrack.get_or_insert(key, now_ms);
+        entry.cached_decision = Some(res.0);
+        if res.0 == MatchDecision::Included {
+            entry.cached_branch = Some(res.1);
+        }
+        res
+    };
+
+    if decision != MatchDecision::Included {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
+    let Some(branch) = policy.branches.get(&branch_kind) else {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    };
+
+    if pkt_num > branch.cutoff_pkts || matches!(l7, L7Metadata::None) {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
+    // Apply optional TLS record-level split first
+    let mut working_payload: Cow<'_, [u8]> = Cow::Borrowed(payload);
+    let mut active_l7 = l7;
+    if branch.policy.actions.contains(&DesyncAction::TlsRecordSplit)
+        && let L7Metadata::Tls(ref tls) = active_l7
+        && reasm_buf_opt.is_none()
+        && let Some(split_recs) = split_tls_into_two_records(payload, tls.midsld_offset)
+    {
+        working_payload = Cow::Owned(split_recs);
+        active_l7 = L7Metadata::None;
+    }
+
+    let out_packets = craft_tcp_desync_sequence(
+        raw,
+        parsed,
+        &working_payload,
+        &active_l7,
+        branch,
+        synack_ttl,
+        is_continuation_chunk,
+    );
+
+    if out_packets.is_empty() {
+        stats.packets_passed += 1;
+        PacketAction::Pass
+    } else {
+        stats.packets_desynced += 1;
+        stats.packets_emitted += out_packets.len() as u64;
+        PacketAction::Replace(out_packets)
+    }
+}
+
+fn match_tcp_branch(
+    dst_port: u16,
+    host: Option<&str>,
+    dst_ip: IpAddr,
+    policy: &CompiledPolicy,
+) -> (MatchDecision, BranchKind) {
+    if policy.branches.contains_key(&BranchKind::TcpDiscordMedia) {
+        let d = policy.discord_media_matcher.evaluate(host, Some(dst_ip));
+        if d == MatchDecision::Excluded {
+            return (MatchDecision::Excluded, BranchKind::TcpDiscordMedia);
+        }
+        if d == MatchDecision::Included && matches!(dst_port, 2053 | 2083 | 2087 | 2096 | 8443) {
+            return (MatchDecision::Included, BranchKind::TcpDiscordMedia);
+        }
+    }
+
+    if policy.branches.contains_key(&BranchKind::TcpGoogle) {
+        let d = policy.google_matcher.evaluate(host, Some(dst_ip));
+        if d == MatchDecision::Excluded {
+            return (MatchDecision::Excluded, BranchKind::TcpGoogle);
+        }
+        if d == MatchDecision::Included && dst_port == 443 {
+            return (MatchDecision::Included, BranchKind::TcpGoogle);
+        }
+    }
+
+    if dst_port == 80 && policy.branches.contains_key(&BranchKind::TcpGeneral80) {
+        let d = policy.general_matcher.evaluate(host, Some(dst_ip));
+        return (d, BranchKind::TcpGeneral80);
+    }
+
+    if policy.branches.contains_key(&BranchKind::TcpGeneral443) {
+        let d = policy.general_matcher.evaluate(host, Some(dst_ip));
+        return (d, BranchKind::TcpGeneral443);
+    }
+
+    (MatchDecision::NoMatch, BranchKind::TcpGeneral443)
+}
+
+fn craft_tcp_desync_sequence(
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    payload: &[u8],
+    l7: &L7Metadata<'_>,
+    branch: &CompiledBranch,
+    synack_ttl: Option<u8>,
+    is_continuation_chunk: bool,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(8);
+    let bp = &branch.policy;
+    let fake_opts = build_fake_opts(bp, parsed, synack_ttl);
+
+    // 1. Emit fake ClientHello/HTTP packet(s) only on the initial chunk
+    if !is_continuation_chunk
+        && bp.actions.contains(&DesyncAction::Fake)
+        && !branch.fake_payload_bytes.is_empty()
+    {
+        for _ in 0..bp.repeats.max(1) {
+            if let Some(pkt) = build_tcp_packet(
+                raw,
+                parsed,
+                &branch.fake_payload_bytes,
+                fake_opts.clone(),
+            ) {
+                out.push(pkt);
+            }
+        }
+    }
+
+    // 2. Determine split strategy
+    let has_hostfake = bp.actions.contains(&DesyncAction::Hostfakesplit);
+    let has_fakedsplit = bp.actions.contains(&DesyncAction::Fakedsplit)
+        || bp.actions.contains(&DesyncAction::Fakeddisorder);
+    let has_multisplit = bp.actions.contains(&DesyncAction::Multisplit)
+        || bp.actions.contains(&DesyncAction::Multidisorder);
+    let is_disorder = bp.actions.contains(&DesyncAction::Multidisorder)
+        || bp.actions.contains(&DesyncAction::Fakeddisorder);
+
+    if has_hostfake {
+        if let Some((host_start, host_end)) = resolve_host_bounds(l7, payload.len()) {
+            let fake_host = branch
+                .fake_host_name
+                .as_deref()
+                .unwrap_or("www.google.com");
+            let fake_slice = craft_fake_host_slice(host_end - host_start, fake_host);
+
+            let seg0 = &payload[..host_start];
+            let seg_host = &payload[host_start..host_end];
+            let seg2 = &payload[host_end..];
+
+            let mut fake_host_opts = fake_opts.clone();
+            fake_host_opts.seq_delta = fake_opts.seq_delta.wrapping_add(host_start as i64);
+
+            if branch.fake_host_altorder {
+                push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
+                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone())
+                {
+                    out.push(p);
+                }
+                push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
+                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
+                    out.push(p);
+                }
+                push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
+            } else {
+                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone())
+                {
+                    out.push(p);
+                }
+                push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
+                push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
+                push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
+                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
+                    out.push(p);
+                }
+            }
+            return out;
+        }
+    }
+
+    if has_multisplit || has_fakedsplit {
+        let positions = resolve_split_positions(&bp.split_pos, l7, payload.len());
+        if !positions.is_empty() {
+            let mut boundaries = Vec::with_capacity(positions.len() + 2);
+            boundaries.push(0usize);
+            boundaries.extend_from_slice(&positions);
+            boundaries.push(payload.len());
+
+            let mut segs: Vec<(usize, &[u8])> = Vec::new();
+            for win in boundaries.windows(2) {
+                let (s, e) = (win[0], win[1]);
+                if e > s {
+                    segs.push((s, &payload[s..e]));
+                }
+            }
+
+            if is_disorder {
+                segs.reverse();
+            }
+
+            for (idx, (seq_off, seg_bytes)) in segs.iter().enumerate() {
+                if has_fakedsplit {
+                    let fake_seg = vec![0x00; seg_bytes.len()];
+                    let mut fo = fake_opts.clone();
+                    fo.seq_delta = fake_opts.seq_delta.wrapping_add(*seq_off as i64);
+                    if let Some(p) = build_tcp_packet(raw, parsed, &fake_seg, fo) {
+                        out.push(p);
+                    }
+                }
+                if idx == 0
+                    && let Some(ovl) = bp.seqovl
+                    && ovl > 0
+                    && *seq_off == 0
+                {
+                    let max_ovl = 1440usize.saturating_sub(seg_bytes.len());
+                    let ovl_len = (ovl as usize)
+                        .min(branch.seqovl_pattern_bytes.len())
+                        .min(max_ovl);
+                    if ovl_len > 0 {
+                        let mut overlapped = Vec::with_capacity(ovl_len + seg_bytes.len());
+                        overlapped.extend_from_slice(&branch.seqovl_pattern_bytes[..ovl_len]);
+                        overlapped.extend_from_slice(seg_bytes);
+                        let ovl_opts = TcpCraftOpts {
+                            seq_delta: -(ovl_len as i64),
+                            ip_id: map_ip_id(bp.ip_id, parsed.ip_id),
+                            ..Default::default()
+                        };
+                        if let Some(p) = build_tcp_packet(raw, parsed, &overlapped, ovl_opts) {
+                            out.push(p);
+                            continue;
+                        }
+                    }
+                }
+                push_real_seg(&mut out, raw, parsed, seg_bytes, *seq_off as i64, bp.ip_id);
+            }
+            return out;
+        }
+    }
+
+    // Emit original packet after fakes (or TLSRecordSplit rewrite)
+    push_real_seg(&mut out, raw, parsed, payload, 0, bp.ip_id);
+    out
+}
+
+fn push_real_seg(
+    out: &mut Vec<Vec<u8>>,
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    seg: &[u8],
+    seq_delta: i64,
+    ip_id_mode: Option<IpIdMode>,
+) {
+    if seg.is_empty() {
+        return;
+    }
+    let opts = TcpCraftOpts {
+        seq_delta,
+        ip_id: map_ip_id(ip_id_mode, parsed.ip_id),
+        ..Default::default()
+    };
+    if let Some(p) = build_tcp_packet(raw, parsed, seg, opts) {
+        out.push(p);
+    }
+}
+
+fn map_ip_id(mode: Option<IpIdMode>, orig: u16) -> Option<u16> {
+    match mode {
+        Some(IpIdMode::Zero) => Some(0),
+        Some(IpIdMode::Seq) => Some(orig.wrapping_add(1)),
+        Some(IpIdMode::Rnd) => Some(orig ^ 0x5A5A),
+        _ => None,
+    }
+}
+
+fn build_fake_opts(
+    bp: &crate::genome::BranchPolicy,
+    parsed: &ParsedPacket,
+    synack_ttl: Option<u8>,
+) -> TcpCraftOpts {
+    let mut opts = TcpCraftOpts {
+        ip_id: map_ip_id(bp.ip_id, parsed.ip_id),
+        ..Default::default()
+    };
+    if let Some(ttl) = bp.ttl {
+        opts.ttl = Some(ttl);
+    } else if let Some(ref spec) = bp.autottl
+        && let Some(sttl) = synack_ttl
+    {
+        opts.ttl = Some(compute_autottl(sttl, spec));
+    }
+
+    for fm in &bp.fooling {
+        match fm {
+            FoolingMode::BadSum => opts.bad_sum = true,
+            FoolingMode::Md5Sig => opts.add_md5sig = true,
+            FoolingMode::BadSeq => {
+                opts.seq_delta = bp.badseq_increment.unwrap_or(-10_000);
+                // Match bol-van/zapret default --dpi-desync-badseq-ack-increment=-66000
+                // so positive badseq_increment (e.g. +2 / +1000) is dropped via RFC 5961 ACK checks.
+                opts.ack_delta = -66_000;
+            }
+            FoolingMode::DataNoAck => opts.data_no_ack = true,
+            FoolingMode::Ts => opts.ts_increment = Some(-600_000),
+            FoolingMode::None | FoolingMode::HopByHop => {}
+        }
+    }
+
+    let ts_effective = opts.ts_increment.is_some() && parsed.ts_val_offset.is_some();
+    let has_effective_fooling = opts.ttl.is_some()
+        || opts.bad_sum
+        || opts.add_md5sig
+        || opts.seq_delta != 0
+        || opts.ack_delta != 0
+        || opts.data_no_ack
+        || ts_effective;
+    if !has_effective_fooling {
+        if bp.autottl.is_some() {
+            // Safe low-TTL fallback if SYN-ACK TTL wasn't observed yet
+            opts.ttl = Some(5);
+        } else {
+            // Remote server / Windows without TCP Timestamps: never emit unfooled or in-window fakes
+            opts.seq_delta = -10_000;
+            opts.ack_delta = -66_000;
+        }
+    }
+    opts
+}
+
+fn resolve_host_bounds(l7: &L7Metadata<'_>, payload_len: usize) -> Option<(usize, usize)> {
+    match l7 {
+        L7Metadata::Tls(t) if t.sni_offset + t.sni_len <= payload_len && t.sni_len > 0 => {
+            Some((t.sni_offset, t.sni_offset + t.sni_len))
+        }
+        L7Metadata::Http(h) if h.host_offset + h.host_len <= payload_len && h.host_len > 0 => {
+            Some((h.host_offset, h.host_offset + h.host_len))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_split_positions(
+    specs: &[SplitPos],
+    l7: &L7Metadata<'_>,
+    payload_len: usize,
+) -> Vec<usize> {
+    let mut positions = Vec::new();
+    for sp in specs {
+        let resolved = match sp {
+            SplitPos::Abs(n) => {
+                if *n > 0 {
+                    Some(*n as usize)
+                } else if *n < 0 {
+                    payload_len.checked_sub(n.unsigned_abs() as usize)
+                } else {
+                    None
+                }
+            }
+            SplitPos::MarkerOffset { marker, offset } => match l7 {
+                L7Metadata::Tls(t) => resolve_tls_marker(t, marker, *offset),
+                L7Metadata::Http(h) => resolve_http_marker(h, marker, *offset),
+                L7Metadata::None => None,
+            },
+        };
+        if let Some(pos) = resolved
+            && pos > 0
+            && pos < payload_len
+        {
+            positions.push(pos);
+        }
+    }
+    if positions.is_empty() && payload_len > 2 {
+        positions.push(1);
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+fn resolve_http_marker(h: &HttpRequestInfo<'_>, marker: &str, offset: i32) -> Option<usize> {
+    let base: isize = match marker {
+        "method" => h.method_offset as isize,
+        "host" => h.host_offset as isize,
+        "endhost" => (h.host_offset + h.host_len) as isize,
+        "sld" => h.sld_offset as isize,
+        "endsld" => (h.sld_offset + h.sld_len) as isize,
+        "midsld" => h.midsld_offset as isize,
+        _ => return None,
+    };
+    let pos = base + offset as isize;
+    if pos >= 0 { Some(pos as usize) } else { None }
+}
+
+pub fn is_discord_ip_discovery(payload: &[u8]) -> bool {
+    (payload.len() == 74
+        && payload[0] == 0x00
+        && payload[1] == 0x01
+        && payload[2] == 0x00
+        && payload[3] == 0x46)
+        || (payload.len() == 70 && payload[0] == 0x00 && payload[1] == 0x01)
+}
+
+pub fn is_stun_packet(payload: &[u8]) -> bool {
+    if payload.len() < 20 {
+        return false;
+    }
+    if (payload[0] & 0xC0) != 0 {
+        return false;
+    }
+    if payload[4..8] != [0x21, 0x12, 0xA4, 0x42] {
+        return false;
+    }
+    let msg_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+    20usize.saturating_add(msg_len) == payload.len()
+}
+
+pub fn is_dtls_client_hello(payload: &[u8]) -> bool {
+    payload.len() >= 14
+        && payload[0] == 0x16
+        && payload[1] == 0xfe
+        && (payload[2] == 0xfd || payload[2] == 0xff)
+        && payload[13] == 0x01
+}
+
+pub fn is_quic_initial_header(payload: &[u8]) -> bool {
+    if payload.len() < 12 || (payload[0] & 0x80) == 0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let long_type = (payload[0] & 0x30) >> 4;
+    (version == crate::parser::quic::QUIC_V1 && long_type == 0)
+        || (version == crate::parser::quic::QUIC_V2 && long_type == 1)
+}
+
+fn is_discord_voice_port(port: u16) -> bool {
+    (19294..=19344).contains(&port) || (50000..=50100).contains(&port)
+}
+
+fn handle_outbound_udp(
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+) -> PacketAction {
+    if is_discord_voice_port(parsed.dst_port) {
+        if policy.general_matcher.exclude_ips.matches_ip(parsed.dst_ip) {
+            stats.packets_passed += 1;
+            return PacketAction::Pass;
+        }
+        let payload = parsed.payload(raw);
+        if !(is_discord_ip_discovery(payload)
+            || is_stun_packet(payload)
+            || is_dtls_client_hello(payload))
+        {
+            stats.packets_passed += 1;
+            return PacketAction::Pass;
+        }
+        let Some(branch) = policy.branches.get(&BranchKind::UdpDiscordVoice) else {
+            stats.packets_passed += 1;
+            return PacketAction::Pass;
+        };
+
+        let repeats = branch.policy.repeats.clamp(5, 12);
+        let mut out = Vec::with_capacity(repeats as usize + 1);
+        let fake_payload = if branch.fake_payload_bytes.is_empty() {
+            payload
+        } else {
+            &branch.fake_payload_bytes
+        };
+        for _ in 0..repeats {
+            if let Some(fake_pkt) =
+                build_udp_packet(raw, parsed, fake_payload, branch.policy.ttl, None)
+            {
+                out.push(fake_pkt);
+            }
+        }
+        out.push(raw.to_vec());
+
+        stats.discord_voice_desynced += 1;
+        stats.packets_desynced += 1;
+        stats.packets_emitted += out.len() as u64;
+        return PacketAction::Replace(out);
+    }
+
+    if parsed.dst_port != 443 {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
+    let Some(branch) = policy.branches.get(&BranchKind::UdpQuic) else {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    };
+
+    let payload = parsed.payload(raw);
+    if !is_quic_initial_header(payload) {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+    let quic_info = parse_quic_initial_sni(payload);
+    let sni = quic_info.as_ref().and_then(|q| q.sni.as_deref());
+
+    let decision = match policy.general_matcher.evaluate(sni, Some(parsed.dst_ip)) {
+        MatchDecision::Included => MatchDecision::Included,
+        MatchDecision::Excluded => MatchDecision::Excluded,
+        MatchDecision::NoMatch => policy.google_matcher.evaluate(sni, Some(parsed.dst_ip)),
+    };
+
+    if decision != MatchDecision::Included {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
+    let mut out = Vec::with_capacity(branch.policy.repeats as usize + 1);
+    let fake_payload = if branch.fake_payload_bytes.is_empty() {
+        payload
+    } else {
+        &branch.fake_payload_bytes
+    };
+    for _ in 0..branch.policy.repeats.max(1) {
+        if let Some(fake_pkt) = build_udp_packet(raw, parsed, fake_payload, branch.policy.ttl, None)
+        {
+            out.push(fake_pkt);
+        }
+    }
+    out.push(raw.to_vec());
+
+    stats.quic_desynced += 1;
+    stats.packets_desynced += 1;
+    stats.packets_emitted += out.len() as u64;
+    PacketAction::Replace(out)
+}

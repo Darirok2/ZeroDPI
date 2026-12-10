@@ -1,0 +1,14 @@
+/target/
+/backups/
+/data/
+/logs/
+/dist/
+config.yaml
+*.zip
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.html
+.DS_Store
+Thumbs.db

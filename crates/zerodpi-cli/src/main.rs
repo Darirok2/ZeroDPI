@@ -1,0 +1,1729 @@
+mod backup;
+mod hub_client;
+mod progress;
+mod watcher;
+mod win;
+mod wizard;
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use zerodpi_core::{
+    AppConfig, AuditLogger, CacheStore, DomainReport, DryRunEvaluator, EvolutionProgressEvent,
+    EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict, ReportContext, ScanProgressEvent,
+    ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig, append_local_youtube_ggc_targets,
+    current_memory_stats, detect_isp_key, generate_html_report, run_evolution_with_progress,
+    run_scan_with_progress,
+};
+use progress::{
+    EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_line,
+    status_step_done,
+};
+use zerodpi_engine::conntrack::ConntrackTable;
+use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
+use zerodpi_engine::packet::{
+    IPPROTO_TCP, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN, recalc_ipv4_checksum, recalc_tcp_checksum,
+};
+use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
+use zerodpi_engine::windivert::{WinDivertApi, build_safe_filter};
+use zerodpi_engine::{BranchKind, DesyncAction, StrategyGenome, import_zapret_seeds};
+
+use backup::{create_backup, execute_rollback, restore_original_zapret_config_only};
+use watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use win::process::{is_elevated_admin, wait_for_games_to_exit};
+use win::scm::{
+    START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_DISPLAY_NAME,
+    ZERODPI_SERVICE_NAME, delete_service, install_or_update_service, is_zapret_hijacked_by_zerodpi,
+    query_service_running, read_service_registry_snapshot, service_exists, set_service_start_type,
+    start_service, stop_service,
+};
+use win::service_host::{
+    open_windivert_with_retry, resolve_service_logs_dir, run_policy_service, strip_verbatim_prefix,
+};
+use win::watchdog::{ServicePauseGuard, is_ctrl_cancelled, run_watchdog_mode};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "zerodpi",
+    version,
+    about = "ZeroDPI: native Rust DPI-bypass engine & Geneva-style strategy optimizer"
+)]
+struct Cli {
+    #[arg(long, default_value = "logs")]
+    logs_dir: PathBuf,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum IfaceArg {
+    System,
+    Direct,
+}
+
+impl From<IfaceArg> for InterfaceMode {
+    fn from(value: IfaceArg) -> Self {
+        match value {
+            IfaceArg::System => InterfaceMode::System,
+            IfaceArg::Direct => InterfaceMode::Direct,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run low-level TLS 1.2/1.3, HTTP/2 >=64KB, QUIC and optional UDP probes on current network state
+    Scan {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "targets.yaml")]
+        targets: PathBuf,
+        #[arg(long, value_enum)]
+        iface: Option<IfaceArg>,
+        #[arg(long)]
+        repeats: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import and validate seed strategies (.bat) and fake payloads (.bin) from zapret directory (read-only)
+    Seeds {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        validate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate WinDivert filter compilation & benchmark native packet desync pipeline offline (read-only)
+    EngineCheck {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value_t = 10000)]
+        benchmark_packets: usize,
+    },
+    /// Evolve DPI bypass strategies using Geneva-style genetic algorithm & SQLite cache
+    Evolve {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "targets.yaml")]
+        targets: PathBuf,
+        #[arg(long)]
+        pop: Option<usize>,
+        #[arg(long)]
+        gens: Option<usize>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        isp: Option<String>,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a full backup snapshot of zapret (.bat/.cmd/lists/service registry) into backups/<ts>/
+    Backup {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "backups")]
+        dir: PathBuf,
+    },
+    /// Install/update separate `ZeroDPI` Windows service with a validated strategy (requires --apply)
+    Apply {
+        id: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value = "backups")]
+        backups_dir: PathBuf,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        stop_zapret: bool,
+        #[arg(long)]
+        keep_zapret: bool,
+        #[arg(long)]
+        no_autostart: bool,
+    },
+    /// Export a strategy from SQLite cache, zapret seeds, or active policy as a `zdpi1:...` share code
+    Share {
+        id: Option<String>,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Import and validate a `zdpi1:...` share code into local SQLite cache
+    Import {
+        code: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        isp: Option<String>,
+    },
+    /// Opt-in sync with the official Ed25519-signed ZeroDPI Hub
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
+    },
+    /// Stop/disable ZeroDPI and restore original `zapret` service configuration from backup
+    Rollback {
+        timestamp: Option<String>,
+        #[arg(long, default_value = "backups")]
+        dir: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        remove_zerodpi: bool,
+    },
+    /// Stop and remove the separate `ZeroDPI` Windows service
+    UninstallService {
+        #[arg(long, default_value = "backups")]
+        backups_dir: PathBuf,
+        #[arg(long)]
+        restore_zapret: bool,
+    },
+    /// Run native ZeroDPI WinDivert packet engine for a serialized policy JSON (service entrypoint)
+    RunPolicy {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "data/active_policy.json")]
+        policy: PathBuf,
+        #[arg(long, default_value = "ZeroDPI")]
+        service_name: String,
+    },
+    /// Run background health monitor and self-healing watcher
+    Watch {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "targets.yaml")]
+        targets: PathBuf,
+        #[arg(long, default_value = "20m")]
+        interval: String,
+        #[arg(long, default_value_t = 0.75)]
+        threshold: f64,
+        #[arg(long, default_value_t = 2)]
+        consecutive: usize,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        isp: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Generate standalone HTML report with SVG fitness history, Top-5 and needs_tunnel list
+    Report {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        isp: Option<String>,
+        #[arg(short, long, default_value = "data/report.html")]
+        output: PathBuf,
+    },
+    /// Launch interactive Russian user-friendly menu (default when started with no args)
+    Wizard {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "targets.yaml")]
+        targets: PathBuf,
+        #[arg(long)]
+        status_only: bool,
+    },
+    #[command(name = "__watchdog", hide = true)]
+    Watchdog {
+        #[arg(long)]
+        parent_pid: u32,
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        sentinel: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HubAction {
+    /// Fetch Ed25519-verified Top-5 strategies for your ISP (read-only unless --import-rank is set)
+    Top {
+        #[arg(long)]
+        asn: Option<String>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        import_rank: Option<usize>,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Submit a working strategy's anonymized fitness + share code to the official ZeroDPI Hub
+    Submit {
+        id: Option<String>,
+        #[arg(long)]
+        asn: Option<String>,
+        #[arg(long)]
+        isp: Option<String>,
+        #[arg(long, default_value = "")]
+        region: String,
+        #[arg(long, default_value_t = 0.95)]
+        fitness: f64,
+        #[arg(long, default_value_t = 120)]
+        latency_ms: u64,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[cfg(windows)]
+fn enable_utf8_console() {
+    use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+    unsafe {
+        let _ = SetConsoleCP(65001);
+        let _ = SetConsoleOutputCP(65001);
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_utf8_console() {}
+
+pub(crate) fn find_windivert_dll(app_cfg: &AppConfig) -> Result<PathBuf> {
+    let mut candidates = vec![app_cfg.zapret_dir.join("bin").join("WinDivert.dll")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("bin").join("WinDivert.dll"));
+    }
+    candidates.push(PathBuf::from("bin").join("WinDivert.dll"));
+
+    for c in &candidates {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+    bail!(
+        "WinDivert.dll не найден ни в {}, ни в папке bin\\ рядом с zerodpi.exe. Проверьте zapret_dir в config.yaml или распакуйте автономный архив полностью.",
+        app_cfg.zapret_dir.join("bin").display()
+    );
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    enable_utf8_console();
+    let start = Instant::now();
+    let cli = Cli::parse();
+
+    let command = cli.command.unwrap_or(Commands::Wizard {
+        config: PathBuf::from("config.yaml"),
+        targets: PathBuf::from("targets.yaml"),
+        status_only: false,
+    });
+
+    if let Commands::Watchdog {
+        parent_pid,
+        service,
+        sentinel,
+    } = command
+    {
+        return run_watchdog_mode(parent_pid, &service, &sentinel);
+    }
+
+    if let Commands::RunPolicy {
+        config,
+        policy,
+        service_name,
+    } = command
+    {
+        let resolved_logs = resolve_service_logs_dir(&cli.logs_dir, &config);
+        return run_policy_service(&service_name, &config, &policy, &resolved_logs);
+    }
+
+    let action_name = match &command {
+        Commands::Scan { .. } => "scan",
+        Commands::Seeds { .. } => "seeds",
+        Commands::EngineCheck { .. } => "engine-check",
+        Commands::Evolve { .. } => "evolve",
+        Commands::Backup { .. } => "backup",
+        Commands::Apply { .. } => "apply",
+        Commands::Share { .. } => "share",
+        Commands::Import { .. } => "import",
+        Commands::Hub { .. } => "hub",
+        Commands::Rollback { .. } => "rollback",
+        Commands::UninstallService { .. } => "uninstall-service",
+        Commands::RunPolicy { .. } => "run-policy",
+        Commands::Watch { .. } => "watch",
+        Commands::Report { .. } => "report",
+        Commands::Wizard { .. } => "wizard",
+        Commands::Watchdog { .. } => "watchdog",
+    };
+
+    let audit = AuditLogger::new(&cli.logs_dir, action_name)?;
+
+    match command {
+        Commands::Scan {
+            config,
+            targets,
+            iface,
+            repeats,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let targets_cfg = TargetsConfig::load_or_default(&targets)?;
+            let mut resolved = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
+            append_local_youtube_ggc_targets(&mut resolved, &app_cfg, Some(&audit)).await;
+
+            let actual_repeats = repeats.unwrap_or(app_cfg.probe.repeats).max(1);
+            let report = if json {
+                run_scan_with_progress(
+                    &app_cfg,
+                    &resolved,
+                    0,
+                    iface.map(Into::into),
+                    Some(actual_repeats),
+                    Some(&audit),
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                let mut printer = ScanProgressPrinter::new_full();
+                let mut cb = |ev: ScanProgressEvent<'_>| printer.on_event(ev);
+                let rep = run_scan_with_progress(
+                    &app_cfg,
+                    &resolved,
+                    0,
+                    iface.map(Into::into),
+                    Some(actual_repeats),
+                    Some(&audit),
+                    None,
+                    Some(&mut cb),
+                )
+                .await;
+                printer.finish();
+                rep
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_scan_report(&report, &app_cfg, actual_repeats);
+            }
+        }
+        Commands::Seeds {
+            config,
+            validate,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let bin_dir = app_cfg.zapret_dir.join("bin");
+            audit.info(
+                "seeds",
+                &format!("importing_from={}", app_cfg.zapret_dir.display()),
+            );
+            let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
+            let mut valid_count = 0usize;
+            let mut invalid_count = 0usize;
+
+            for g in &lib.genomes {
+                let res = if validate {
+                    g.validate(Some(&bin_dir))
+                } else {
+                    g.validate(None)
+                };
+                match res {
+                    Ok(()) => {
+                        valid_count += 1;
+                        audit.info(
+                            "seeds",
+                            &format!(
+                                "seed={} branches={} complexity={} hash={}",
+                                g.name,
+                                g.branches.len(),
+                                g.complexity_score(),
+                                &g.canonical_hash()[..12]
+                            ),
+                        );
+                    }
+                    Err(errs) => {
+                        invalid_count += 1;
+                        audit.warn(
+                            "seeds",
+                            &format!("seed={} validation_errors={}", g.name, errs.join("; ")),
+                        );
+                    }
+                }
+            }
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&lib.genomes)?);
+            } else {
+                println!(
+                    "ZeroDPI Seed Importer | Zapret dir: {}",
+                    app_cfg.zapret_dir.display()
+                );
+                println!(
+                    "Payloads (.bin): {} | Strategies (.bat): {} (valid={}, invalid={}, skipped={})",
+                    lib.payloads.len(),
+                    lib.genomes.len(),
+                    valid_count,
+                    invalid_count,
+                    lib.skipped_files.len()
+                );
+                println!();
+                println!(
+                    "{:<34} {:>8} {:>10} {:<14} {:<10}",
+                    "Strategy", "Branches", "Complexity", "Hash", "Validation"
+                );
+                println!("{}", "-".repeat(82));
+                for g in &lib.genomes {
+                    let v = if validate {
+                        g.validate(Some(&bin_dir))
+                    } else {
+                        g.validate(None)
+                    };
+                    let status = if v.is_ok() { "OK" } else { "WARN" };
+                    println!(
+                        "{:<34} {:>8} {:>10} {:<14} {:<10}",
+                        truncate(&g.name, 33),
+                        g.branches.len(),
+                        g.complexity_score(),
+                        &g.canonical_hash()[..12],
+                        status
+                    );
+                }
+            }
+        }
+        Commands::EngineCheck {
+            config,
+            benchmark_packets,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_engine_check(&app_cfg, benchmark_packets.max(100), &audit)?;
+        }
+        Commands::Evolve {
+            config,
+            targets,
+            pop,
+            gens,
+            dry_run,
+            isp,
+            seed,
+            db,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let targets_cfg = TargetsConfig::load_or_default(&targets)?;
+            let mut resolved = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
+            append_local_youtube_ggc_targets(&mut resolved, &app_cfg, Some(&audit)).await;
+            let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+            let store = CacheStore::open(&db_path)?;
+
+            if dry_run {
+                let isp_key = match isp.as_deref() {
+                    Some(_) => detect_isp_key(true, isp.as_deref()).await,
+                    None => "dryrun-sim".to_string(),
+                };
+                let mut eval = DryRunEvaluator::new(app_cfg.clone());
+                let summary = if json {
+                    run_evolution_with_progress(
+                        &app_cfg,
+                        &resolved,
+                        &store,
+                        &mut eval,
+                        &isp_key,
+                        pop,
+                        gens,
+                        seed,
+                        Some(&audit),
+                        None,
+                        None,
+                    )?
+                } else {
+                    let mut printer = EvolutionProgressPrinter::new(None);
+                    let mut cb = |ev: EvolutionProgressEvent<'_>| printer.on_event(ev);
+                    run_evolution_with_progress(
+                        &app_cfg,
+                        &resolved,
+                        &store,
+                        &mut eval,
+                        &isp_key,
+                        pop,
+                        gens,
+                        seed,
+                        Some(&audit),
+                        None,
+                        Some(&mut cb),
+                    )?
+                };
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary.top5)?);
+                } else {
+                    print_evolution_summary(&summary, &store, &db_path);
+                }
+            } else {
+                run_live_evolution(&app_cfg, &resolved, &store, pop, gens, seed, isp.as_deref(), json, &audit).await?;
+            }
+        }
+        Commands::Backup { config, dir } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let bdir = create_backup(&app_cfg.zapret_dir, &dir, "zapret", Some(&audit))?;
+            let m = backup::load_backup_manifest(&bdir)?;
+            println!("Backup created: {}", bdir.display());
+            println!(
+                "Service: {} (was_running={}, strategy={:?}) | .bat/.cmd={} | lists={}",
+                m.service_snapshot.service_name,
+                m.service_snapshot.was_running,
+                m.service_snapshot.strategy_tag,
+                m.bat_files.len(),
+                m.list_files.len()
+            );
+        }
+        Commands::Apply {
+            id,
+            config,
+            db,
+            backups_dir,
+            apply,
+            dry_run,
+            stop_zapret,
+            keep_zapret,
+            no_autostart,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+            let stop_opt = if stop_zapret {
+                Some(true)
+            } else if keep_zapret {
+                Some(false)
+            } else {
+                None
+            };
+            run_apply_command(
+                &app_cfg,
+                &db_path,
+                &backups_dir,
+                &id,
+                apply,
+                dry_run,
+                stop_opt,
+                !no_autostart,
+                &audit,
+            )
+            .await?;
+        }
+        Commands::Share { id, config, db } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+            let store = CacheStore::open(&db_path)?;
+            let genome =
+                resolve_default_share_genome(&store, &app_cfg, &db_path, id.as_deref())?;
+
+            let hash12: String = genome.canonical_hash().chars().take(12).collect();
+            let code = genome
+                .to_share_code()
+                .map_err(|e| anyhow::anyhow!("share encode failed: {e}"))?;
+            audit.info("share", &format!("id={} hash={hash12}", genome.id));
+            println!(
+                "Strategy : {} (id={}, hash={hash12}, branches={}, complexity={})",
+                genome.name,
+                genome.id,
+                genome.branches.len(),
+                genome.complexity_score()
+            );
+            println!("ShareCode: {code}");
+            println!(
+                "\nApply on another PC with:\n  zerodpi import \"{code}\"\n  zerodpi apply {hash12} --apply"
+            );
+        }
+        Commands::Import {
+            code,
+            config,
+            db,
+            isp: _isp,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+            let store = CacheStore::open(&db_path)?;
+            let genome = StrategyGenome::from_share_code(&code)
+                .map_err(|e| anyhow::anyhow!("invalid share code: {e}"))?;
+            store.upsert_strategy(&genome)?;
+            let hash12: String = genome.canonical_hash().chars().take(12).collect();
+            audit.info("import", &format!("id={} hash={hash12}", genome.id));
+            println!(
+                "Imported strategy '{}' (id={}, hash={}, branches={}, complexity={}) into {}",
+                genome.name,
+                genome.id,
+                hash12,
+                genome.branches.len(),
+                genome.complexity_score(),
+                db_path.display()
+            );
+            println!("Preview: zerodpi apply {hash12} --dry-run");
+            println!("Apply  : zerodpi apply {hash12} --apply");
+        }
+        Commands::Hub { action } => match action {
+            HubAction::Top {
+                asn,
+                hub_url,
+                import_rank,
+                config,
+                db,
+            } => {
+                let app_cfg = AppConfig::load_or_default(&config)?;
+                let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+                hub_client::run_hub_top(
+                    &app_cfg,
+                    asn.as_deref(),
+                    hub_url.as_deref(),
+                    import_rank,
+                    &db_path,
+                    &audit,
+                )
+                .await?;
+            }
+            HubAction::Submit {
+                id,
+                asn,
+                isp,
+                region,
+                fitness,
+                latency_ms,
+                hub_url,
+                config,
+                db,
+            } => {
+                let app_cfg = AppConfig::load_or_default(&config)?;
+                let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+                let store = CacheStore::open(&db_path)?;
+                let genome =
+                    resolve_default_share_genome(&store, &app_cfg, &db_path, id.as_deref())?;
+                hub_client::run_hub_submit(
+                    &genome,
+                    asn.as_deref(),
+                    isp.as_deref(),
+                    &region,
+                    fitness,
+                    latency_ms,
+                    hub_url.as_deref(),
+                    &app_cfg,
+                    &audit,
+                )
+                .await?;
+            }
+        },
+        Commands::Rollback {
+            timestamp,
+            dir,
+            dry_run,
+            remove_zerodpi,
+        } => {
+            let m = execute_rollback(&dir, timestamp.as_deref(), dry_run, remove_zerodpi, Some(&audit))?;
+            println!(
+                "Rollback {}: timestamp={} | service={} | strategy={:?} | bats={} | lists={}",
+                if dry_run { "DRY-RUN OK" } else { "COMPLETED" },
+                m.timestamp,
+                m.service_snapshot.service_name,
+                m.service_snapshot.strategy_tag,
+                m.bat_files.len(),
+                m.list_files.len()
+            );
+        }
+        Commands::UninstallService {
+            backups_dir,
+            restore_zapret,
+        } => {
+            if !is_elevated_admin() {
+                bail!("`uninstall-service` requires elevated Administrator privileges");
+            }
+            if restore_zapret {
+                let m = execute_rollback(&backups_dir, None, false, true, Some(&audit))?;
+                println!(
+                    "ZeroDPI service removed and `{}` restored ({:?}).",
+                    m.service_snapshot.service_name, m.service_snapshot.strategy_tag
+                );
+            } else {
+                delete_service(ZERODPI_SERVICE_NAME)?;
+                audit.info("uninstall_service", "deleted ZeroDPI service");
+                println!("Separate `{ZERODPI_SERVICE_NAME}` service stopped and removed.");
+            }
+        }
+        Commands::RunPolicy { .. } => unreachable!(),
+        Commands::Watch {
+            config,
+            targets,
+            interval,
+            threshold,
+            consecutive,
+            once,
+            dry_run,
+            isp,
+            db,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let targets_cfg = TargetsConfig::load_or_default(&targets)?;
+            let mut resolved = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
+            append_local_youtube_ggc_targets(&mut resolved, &app_cfg, Some(&audit)).await;
+            let opts = WatchOptions {
+                interval: parse_duration_str(&interval)?,
+                threshold,
+                consecutive_limit: consecutive.max(1),
+                once,
+                dry_run,
+                isp_override: isp,
+                db_path: db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone()),
+            };
+            run_watch_loop(&app_cfg, &resolved, opts, &audit).await?;
+        }
+        Commands::Report {
+            config,
+            db,
+            isp,
+            output,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+            let store = CacheStore::open(&db_path)?;
+
+            let isp_key = match isp {
+                Some(ref k) => k.clone(),
+                None => {
+                    if let Some(real_isp) = store.latest_real_isp_key()? {
+                        real_isp
+                    } else if !store.top_strategies("dryrun-sim", 1)?.is_empty() {
+                        "dryrun-sim".to_string()
+                    } else {
+                        detect_isp_key(app_cfg.storage.offline_asn, None).await
+                    }
+                }
+            };
+
+            let (active_svc, active_strategy, running) =
+                if query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false) {
+                    let s = read_service_registry_snapshot(ZERODPI_SERVICE_NAME).ok();
+                    let tag = s
+                        .as_ref()
+                        .and_then(|x| x.strategy_tag.clone())
+                        .unwrap_or_else(|| "zerodpi".to_string());
+                    (ZERODPI_SERVICE_NAME, tag, true)
+                } else {
+                    let s = read_service_registry_snapshot(ZAPRET_SERVICE_NAME).ok();
+                    let tag = s
+                        .as_ref()
+                        .and_then(|x| x.strategy_tag.clone())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let r = query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+                    (ZAPRET_SERVICE_NAME, tag, r)
+                };
+
+            let ctx = ReportContext {
+                app_cfg: &app_cfg,
+                store: &store,
+                isp_key: &isp_key,
+                active_service_name: active_svc,
+                active_strategy_name: &active_strategy,
+                active_service_running: running,
+                latest_scan: None,
+            };
+            generate_html_report(&ctx, &output)?;
+            audit.info(
+                "report",
+                &format!(
+                    "generated path={} isp={} strategy={} running={}",
+                    output.display(),
+                    isp_key,
+                    active_strategy,
+                    running
+                ),
+            );
+            println!(
+                "HTML report generated: {} (ISP={}, active_strategy={}, service_running={})",
+                output.display(),
+                isp_key,
+                active_strategy,
+                running
+            );
+        }
+        Commands::Wizard {
+            config,
+            targets,
+            status_only,
+        } => {
+            if let Err(err) = wizard::run_wizard(&config, &targets, status_only, &audit).await {
+                audit.error("wizard", &format!("fatal_error: {err:#}"));
+                audit.flush();
+                if !status_only {
+                    eprintln!("\n[Критическая ошибка ZeroDPI] {err:#}");
+                    eprint!("Нажмите Enter для выхода...");
+                    let _ = io::stderr().flush();
+                    let mut dummy = String::new();
+                    let _ = io::stdin().read_line(&mut dummy);
+                }
+                return Err(err);
+            }
+        }
+        Commands::Watchdog { .. } => unreachable!(),
+    }
+
+    let elapsed_ms = start.elapsed().as_millis();
+    let mem = current_memory_stats();
+    audit.info(
+        "audit",
+        &format!(
+            "session_end elapsed_ms={} working_kb={} peak_kb={}",
+            elapsed_ms, mem.working_set_kb, mem.peak_working_set_kb
+        ),
+    );
+    audit.flush();
+
+    println!(
+        "\nAudit log: {} | Elapsed: {} ms | RAM: {:.2} MB (peak {:.2} MB)",
+        audit.path().display(),
+        elapsed_ms,
+        mem.working_set_mb(),
+        mem.peak_working_set_mb()
+    );
+
+    Ok(())
+}
+
+struct LiveWinDivertEvaluator {
+    app_cfg: AppConfig,
+    hot_swap: Arc<PolicyHotSwap>,
+    rt_handle: tokio::runtime::Handle,
+    current_label: Arc<Mutex<String>>,
+    show_progress: bool,
+}
+
+impl StrategyEvaluator for LiveWinDivertEvaluator {
+    fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport {
+        if let Ok(compiled) = CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
+            self.hot_swap.swap(Arc::new(compiled));
+        }
+        let cfg = self.app_cfg.clone();
+        let t = targets.to_vec();
+        let complexity = genome.complexity_score();
+        let label = self
+            .current_label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| genome.name.clone());
+        let show_progress = self.show_progress;
+        tokio::task::block_in_place(|| {
+            self.rt_handle.block_on(async move {
+                if show_progress {
+                    let mut printer = ScanProgressPrinter::new_compact(label);
+                    let mut cb = |ev: ScanProgressEvent<'_>| printer.on_event(ev);
+                    let rep = run_scan_with_progress(
+                        &cfg,
+                        &t,
+                        complexity,
+                        None,
+                        Some(2),
+                        None,
+                        Some(&is_ctrl_cancelled),
+                        Some(&mut cb),
+                    )
+                    .await;
+                    printer.finish();
+                    rep
+                } else {
+                    run_scan_with_progress(
+                        &cfg,
+                        &t,
+                        complexity,
+                        None,
+                        Some(2),
+                        None,
+                        Some(&is_ctrl_cancelled),
+                        None,
+                    )
+                    .await
+                }
+            })
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_live_evolution(
+    app_cfg: &AppConfig,
+    targets: &[TargetSpec],
+    store: &CacheStore,
+    pop: Option<usize>,
+    gens: Option<usize>,
+    seed: Option<u64>,
+    isp_override: Option<&str>,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    if !is_elevated_admin() {
+        bail!("Live evolution requires Administrator privileges (WinDivert + zapret service pause/restore). Use `--dry-run` for non-admin simulation.");
+    }
+
+    let mut live_targets = targets.to_vec();
+    append_local_youtube_ggc_targets(&mut live_targets, app_cfg, Some(audit)).await;
+    let targets = live_targets.as_slice();
+
+    if !json {
+        status_inline_step("[1/4] Проверка игр и создание резервной копии zapret...");
+    }
+    wait_for_games_to_exit(
+        &app_cfg.safety.blocked_game_processes,
+        std::time::Duration::from_secs(5),
+        Some(audit),
+    )
+    .await;
+
+    let backup_dir = create_backup(&app_cfg.zapret_dir, Path::new("backups"), "zapret", Some(audit))?;
+    if !json {
+        status_step_done(&format!("OK ({})", backup_dir.display()));
+        status_inline_step("[2/4] Загрузка WinDivert.dll и компиляция фильтра...");
+    }
+
+    let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
+    let initial_genome = lib
+        .genomes
+        .first()
+        .context("no seed genomes available")?
+        .clone();
+    let initial_compiled = Arc::new(CompiledPolicy::compile(&initial_genome, &app_cfg.zapret_dir)?);
+    let hot_swap = Arc::new(PolicyHotSwap::new(initial_compiled));
+
+    let dll_path = find_windivert_dll(app_cfg)?;
+    let api = Arc::new(WinDivertApi::load(&dll_path)?);
+    let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+    api.compile_filter_dry_run(&filter)?;
+    if !json {
+        status_step_done("OK");
+        status_inline_step("[3/4] Запуск сторожа (__watchdog) и пауза активной службы...");
+    }
+
+    let _service_guard =
+        ServicePauseGuard::pause_active_services(&[ZERODPI_SERVICE_NAME, ZAPRET_SERVICE_NAME], Some(audit))?;
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let session = open_windivert_with_retry(&api, &filter, 6, std::time::Duration::from_millis(350))?;
+    if !json {
+        status_step_done("OK");
+        status_line("[4/4] Старт подбора стратегий (Ctrl+C — безопасно остановить и вернуть службы)...");
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop_flag.clone();
+    let worker_api = api.clone();
+    let worker_handle = session.handle();
+    let worker_swap = hot_swap.clone();
+    let worker = std::thread::spawn(move || worker_api.run_loop(worker_handle, &worker_stop, &worker_swap));
+
+    let isp_key = detect_isp_key(app_cfg.storage.offline_asn, isp_override).await;
+    let current_label = Arc::new(Mutex::new("Инициализация".to_string()));
+    let mut eval = LiveWinDivertEvaluator {
+        app_cfg: app_cfg.clone(),
+        hot_swap,
+        rt_handle: tokio::runtime::Handle::current(),
+        current_label: current_label.clone(),
+        show_progress: !json,
+    };
+
+    let res = if json {
+        run_evolution_with_progress(
+            app_cfg,
+            targets,
+            store,
+            &mut eval,
+            &isp_key,
+            pop,
+            gens,
+            seed,
+            Some(audit),
+            Some(&is_ctrl_cancelled),
+            None,
+        )
+    } else {
+        let mut printer = EvolutionProgressPrinter::new(Some(current_label));
+        let mut cb = |ev: EvolutionProgressEvent<'_>| printer.on_event(ev);
+        run_evolution_with_progress(
+            app_cfg,
+            targets,
+            store,
+            &mut eval,
+            &isp_key,
+            pop,
+            gens,
+            seed,
+            Some(audit),
+            Some(&is_ctrl_cancelled),
+            Some(&mut cb),
+        )
+    };
+
+    if !json {
+        status_inline_step("[Завершение] Остановка WinDivert и возврат служб...");
+    }
+    stop_flag.store(true, Ordering::SeqCst);
+    session.shutdown();
+    let _ = worker.join();
+    drop(session);
+    drop(_service_guard);
+    if !json {
+        status_step_done("OK");
+    }
+
+    let summary = res?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary.top5)?);
+    } else {
+        print_evolution_summary(&summary, store, &app_cfg.storage.cache_db_path);
+    }
+    Ok(())
+}
+
+fn resolve_default_share_genome(
+    store: &CacheStore,
+    app_cfg: &AppConfig,
+    db_path: &Path,
+    selector: Option<&str>,
+) -> Result<StrategyGenome> {
+    if let Some(sel) = selector {
+        return resolve_strategy_by_selector(store, app_cfg, db_path, sel);
+    }
+    let active_path = Path::new("data/active_policy.json");
+    if active_path.is_file()
+        && let Ok(raw) = fs::read_to_string(active_path)
+        && let Ok(g) = serde_json::from_str::<StrategyGenome>(&raw)
+    {
+        return Ok(g);
+    }
+    let isp_key = store
+        .latest_real_isp_key()?
+        .unwrap_or_else(|| "dryrun-sim".to_string());
+    if let Some(best) = store.top_strategies(&isp_key, 1)?.into_iter().next() {
+        return Ok(best.genome);
+    }
+    import_zapret_seeds(&app_cfg.zapret_dir)?
+        .genomes
+        .into_iter()
+        .next()
+        .context("no strategy available")
+}
+
+fn resolve_strategy_by_selector(
+    store: &CacheStore,
+    app_cfg: &AppConfig,
+    db_path: &Path,
+    id: &str,
+) -> Result<StrategyGenome> {
+    if let Some(g) = store.get_strategy(id)? {
+        return Ok(g);
+    }
+    let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
+    if let Some(g) = lib
+        .genomes
+        .into_iter()
+        .find(|g| g.id == id || g.name.eq_ignore_ascii_case(id) || g.canonical_hash().starts_with(id))
+    {
+        return Ok(g);
+    }
+    bail!(
+        "strategy '{id}' not found in SQLite cache ({}) or zapret seeds",
+        db_path.display()
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_apply_command(
+    app_cfg: &AppConfig,
+    db_path: &Path,
+    backups_dir: &Path,
+    id: &str,
+    apply_flag: bool,
+    dry_run: bool,
+    stop_zapret: Option<bool>,
+    autostart: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let store = CacheStore::open(db_path)?;
+    let genome = resolve_strategy_by_selector(&store, app_cfg, db_path, id)?;
+
+    if let Err(errs) = genome.validate(None) {
+        bail!("strategy validation failed: {}", errs.join("; "));
+    }
+
+    let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+    if let Ok(dll_path) = find_windivert_dll(app_cfg) {
+        let api = WinDivertApi::load(&dll_path)?;
+        api.compile_filter_dry_run(&filter)?;
+    }
+
+    let hash12: String = genome.canonical_hash().chars().take(12).collect();
+    println!(
+        "Strategy resolved: {} (id={}, hash={}, branches={}, complexity={})",
+        genome.name,
+        genome.id,
+        hash12,
+        genome.branches.len(),
+        genome.complexity_score()
+    );
+    println!("Safety: GameFilter=12 locked | Target Service: {ZERODPI_SERVICE_NAME} | Filter={filter}");
+
+    if dry_run || !apply_flag {
+        audit.info(
+            "apply",
+            &format!("dry_run_or_no_apply_flag id={} hash={hash12} apply={apply_flag}", genome.id),
+        );
+        println!(
+            "Dry-run / preview only: separate Windows service `{ZERODPI_SERVICE_NAME}` was NOT installed and original `{ZAPRET_SERVICE_NAME}` was NOT modified. Pass `--apply` in an elevated console to install/update `{ZERODPI_SERVICE_NAME}`."
+        );
+        return Ok(());
+    }
+
+    if !is_elevated_admin() {
+        bail!("`--apply` requires elevated Administrator privileges");
+    }
+
+    let _ = find_windivert_dll(app_cfg)?;
+
+    wait_for_games_to_exit(
+        &app_cfg.safety.blocked_game_processes,
+        std::time::Duration::from_secs(5),
+        Some(audit),
+    )
+    .await;
+
+    let zapret_installed = service_exists(ZAPRET_SERVICE_NAME);
+    let zapret_running = zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+    let zapret_snap = if zapret_installed {
+        read_service_registry_snapshot(ZAPRET_SERVICE_NAME).ok()
+    } else {
+        None
+    };
+    let zapret_autostart = zapret_snap
+        .as_ref()
+        .map(|s| s.start_type == START_TYPE_AUTO)
+        .unwrap_or(false);
+    let hijacked = zapret_installed && is_zapret_hijacked_by_zerodpi();
+
+    let should_stop_zapret = match stop_zapret {
+        Some(choice) => zapret_installed && choice,
+        None if zapret_installed && (zapret_running || zapret_autostart || hijacked) => {
+            print!(
+                "Оригинальная служба `{ZAPRET_SERVICE_NAME}` активна или в автозапуске. Остановить её (перевести в ручной запуск) перед стартом `{ZERODPI_SERVICE_NAME}`? [Y/n]: "
+            );
+            io::stdout().flush()?;
+            let mut ans = String::new();
+            io::stdin().read_line(&mut ans)?;
+            let trimmed = ans.trim().to_ascii_lowercase();
+            trimmed.is_empty() || matches!(trimmed.as_str(), "y" | "yes" | "д" | "да" | "1")
+        }
+        None => false,
+    };
+
+    if zapret_installed {
+        if !hijacked {
+            let backup_dir = create_backup(&app_cfg.zapret_dir, backups_dir, ZAPRET_SERVICE_NAME, Some(audit))?;
+            println!("Backup of `{ZAPRET_SERVICE_NAME}` saved to {}", backup_dir.display());
+        } else if let Some(healed) = restore_original_zapret_config_only(
+            backups_dir,
+            Some(if should_stop_zapret { START_TYPE_MANUAL } else { START_TYPE_AUTO }),
+            Some(audit),
+        )? {
+            println!(
+                "Восстановлена оригинальная конфигурация службы `{ZAPRET_SERVICE_NAME}` ({:?}) из бэкапа {}.",
+                healed.service_snapshot.strategy_tag, healed.timestamp
+            );
+        }
+
+        if should_stop_zapret {
+            status_inline_step("Остановка службы zapret (перевод в ручной запуск)...");
+            let _ = stop_service(ZAPRET_SERVICE_NAME, std::time::Duration::from_secs(15));
+            set_service_start_type(ZAPRET_SERVICE_NAME, START_TYPE_MANUAL)?;
+            status_step_done("OK");
+        }
+    }
+
+    let data_dir = PathBuf::from("data");
+    fs::create_dir_all(&data_dir)?;
+    let policy_path = data_dir.join("active_policy.json");
+    fs::write(&policy_path, serde_json::to_string_pretty(&genome)?)?;
+
+    let cfg_path = Path::new("config.yaml");
+    if !cfg_path.exists() {
+        fs::write(cfg_path, "zapret_dir: \"auto\"\n")?;
+    }
+
+    let exe = strip_verbatim_prefix(&std::env::current_exe()?);
+    let abs_cfg = strip_verbatim_prefix(
+        &fs::canonicalize(cfg_path).unwrap_or_else(|_| PathBuf::from("config.yaml")),
+    );
+    let abs_pol = strip_verbatim_prefix(&fs::canonicalize(&policy_path).unwrap_or(policy_path));
+    fs::create_dir_all("logs")?;
+    let abs_logs = strip_verbatim_prefix(
+        &fs::canonicalize("logs").unwrap_or_else(|_| PathBuf::from("logs")),
+    );
+    let new_cmd = format!(
+        "\"{}\" --logs-dir \"{}\" run-policy --service-name {} --config \"{}\" --policy \"{}\"",
+        exe.display(),
+        abs_logs.display(),
+        ZERODPI_SERVICE_NAME,
+        abs_cfg.display(),
+        abs_pol.display()
+    );
+
+    let start_type = if autostart { START_TYPE_AUTO } else { START_TYPE_MANUAL };
+    let err_marker_path = abs_logs.join("service_last_error.txt");
+    let _ = fs::remove_file(&err_marker_path);
+    status_inline_step("Установка/обновление отдельной службы ZeroDPI...");
+    let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
+    install_or_update_service(
+        ZERODPI_SERVICE_NAME,
+        ZERODPI_DISPLAY_NAME,
+        &new_cmd,
+        start_type,
+        Some(&format!("{} ({hash12})", genome.name)),
+    )?;
+    status_step_done("OK");
+
+    status_inline_step("Запуск службы ZeroDPI...");
+    if let Err(err) = start_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15)) {
+        status_step_done("FAIL");
+        let svc_detail = fs::read_to_string(&err_marker_path).ok();
+        if let Some(detail) = &svc_detail {
+            eprintln!("[Причина от службы ZeroDPI]: {}", detail.trim());
+        }
+        audit.error(
+            "apply",
+            &format!("start_zerodpi_failed err={err} detail={:?}", svc_detail),
+        );
+        let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
+        if should_stop_zapret && zapret_running {
+            eprintln!("[ZeroDPI] Не удалось запустить `{ZERODPI_SERVICE_NAME}` ({err}). Возвращаю `{ZAPRET_SERVICE_NAME}`...");
+            let _ = set_service_start_type(ZAPRET_SERVICE_NAME, START_TYPE_AUTO);
+            let _ = start_service(ZAPRET_SERVICE_NAME, std::time::Duration::from_secs(15));
+        }
+        return Err(err);
+    }
+    status_step_done("OK");
+
+    audit.info(
+        "apply",
+        &format!(
+            "zerodpi_service_started id={} hash={hash12} autostart={} stop_zapret={}",
+            genome.id, autostart, should_stop_zapret
+        ),
+    );
+    println!(
+        "Служба `{ZERODPI_SERVICE_NAME}` запущена со стратегией `{}` ({hash12}, {}). Оригинальный `{ZAPRET_SERVICE_NAME}` сохранён.",
+        genome.name,
+        if autostart { "Автозапуск" } else { "Ручной запуск" }
+    );
+    Ok(())
+}
+
+pub(crate) fn print_scan_report(report: &ScanReport, cfg: &AppConfig, repeats: usize) {
+    println!("ZeroDPI Probe Scan @ {}", report.timestamp);
+    println!(
+        "Interface: {} (direct_if_index={:?}) | Repeats: {} | Zapret dir: {}",
+        report.interface_mode,
+        report.direct_if_index,
+        repeats,
+        cfg.zapret_dir.display()
+    );
+    println!(
+        "Safety: game_filter_locked_port={}, auto_apply={}",
+        cfg.safety.game_filter_locked_port, cfg.safety.auto_apply
+    );
+    println!();
+    println!(
+        "{:<28} {:<9} {:<9} {:<17} {:<9} {:>7} {:<12}",
+        "Host", "TLS1.2", "TLS1.3", "H2/64KB", "QUIC", "Med(ms)", "Status"
+    );
+    println!("{}", "-".repeat(97));
+
+    for d in &report.domains {
+        let tls12 = find_badge(d, ProbeProtocol::Tls12);
+        let tls13 = find_badge(d, ProbeProtocol::Tls13);
+        let h2 = format_h2_cell(d);
+        let quic = find_badge(d, ProbeProtocol::Quic);
+        println!(
+            "{:<28} {:<9} {:<9} {:<17} {:<9} {:>7} {:<12}",
+            truncate(&d.host, 27),
+            tls12,
+            tls13,
+            h2,
+            quic,
+            d.median_latency_ms,
+            d.status.label()
+        );
+    }
+
+    println!();
+    println!(
+        "Fitness: {:.4} (success_ratio={:.3}, latency_penalty={:.4}, complexity_penalty={:.4})",
+        report.fitness,
+        report.raw_success_ratio,
+        report.latency_penalty,
+        report.complexity_penalty
+    );
+
+    if report.needs_tunnel.is_empty() {
+        println!("Needs Tunnel (IP-block / unreachable): none detected");
+    } else {
+        println!(
+            "Needs Tunnel (IP-block / unreachable, DPI tricks will not help): {}",
+            report.needs_tunnel.join(", ")
+        );
+    }
+}
+
+fn find_badge(d: &DomainReport, proto: ProbeProtocol) -> &'static str {
+    d.probes
+        .iter()
+        .find(|p| p.protocol == proto)
+        .map(|p| p.verdict.badge())
+        .unwrap_or("-")
+}
+
+fn format_h2_cell(d: &DomainReport) -> String {
+    match d.probes.iter().find(|p| p.protocol == ProbeProtocol::Http2Bulk) {
+        None => "-".to_string(),
+        Some(p) => {
+            if p.verdict == ProbeVerdict::Ok {
+                format!("OK({}B)", p.median_bytes_read)
+            } else {
+                format!("{}({}B)", p.verdict.badge(), p.median_bytes_read)
+            }
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('~');
+        out
+    }
+}
+
+fn run_engine_check(app_cfg: &AppConfig, benchmark_packets: usize, audit: &AuditLogger) -> Result<()> {
+    let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
+    let seed = lib
+        .genomes
+        .iter()
+        .find(|g| g.name.contains("ALT13"))
+        .or_else(|| lib.genomes.first())
+        .context("no seed strategies found in zapret dir")?;
+
+    let mut alt_genome = seed.clone();
+    for b in &mut alt_genome.branches {
+        if b.branch == BranchKind::TcpGoogle {
+            b.actions.push(DesyncAction::InboundRstShield);
+            b.actions.push(DesyncAction::Wssize {
+                window: 1024,
+                scale: 0,
+            });
+        }
+    }
+
+    let compiled_base = Arc::new(CompiledPolicy::compile(seed, &app_cfg.zapret_dir)?);
+    let compiled_shield = Arc::new(CompiledPolicy::compile(&alt_genome, &app_cfg.zapret_dir)?);
+
+    let phys_if = app_cfg.probe.direct_if_index;
+    let filter_str = build_safe_filter(phys_if, true);
+
+    if let Ok(dll_path) = find_windivert_dll(app_cfg) {
+        let api = WinDivertApi::load(&dll_path)?;
+        api.compile_filter_dry_run(&filter_str)?;
+        audit.info(
+            "windivert",
+            &format!("filter_compile_ok dll={} phys_if={:?}", dll_path.display(), phys_if),
+        );
+        println!("WinDivert Filter Compile: OK (dll={}, phys_if={:?})", dll_path.display(), phys_if);
+    } else {
+        audit.warn("windivert", "WinDivert.dll not found, skipped native filter check");
+        println!("WinDivert Filter Compile: SKIPPED (WinDivert.dll not found)");
+    }
+    println!("Kernel Filter: {filter_str}");
+
+    let hot_swap = PolicyHotSwap::new(compiled_base);
+    let mut cache = LocalPolicyCache::new(&hot_swap);
+
+    let swap_t0 = Instant::now();
+    hot_swap.swap(compiled_shield);
+    let _ = cache.get(&hot_swap);
+    let swap_ns = swap_t0.elapsed().as_nanos();
+
+    let tls_hello = build_bench_tls_hello("www.youtube.com");
+    let synack = make_bench_tcp([142, 250, 74, 14], [192, 168, 0, 10], 443, 55000, TCP_SYN | TCP_ACK, 54, 65535, &[]);
+    let ch_pkt = make_bench_tcp([192, 168, 0, 10], [142, 250, 74, 14], 55000, 443, TCP_ACK | TCP_PSH, 64, 64240, &tls_hello);
+    let forged_rst = make_bench_tcp([142, 250, 74, 14], [192, 168, 0, 10], 443, 55000, TCP_RST | TCP_ACK, 62, 0, &[]);
+    let bulk_pkt = make_bench_tcp([192, 168, 0, 10], [142, 250, 74, 14], 55000, 443, TCP_ACK | TCP_PSH, 64, 64240, &[0x17, 0x03, 0x03, 0x00, 0x20]);
+
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+    let bench_t0 = Instant::now();
+
+    for i in 0..benchmark_packets {
+        let pol = cache.get(&hot_swap);
+        let slot = i % 10;
+        let flow_offset = (i / 10) as u16;
+        let (pkt_ref, is_out) = match slot {
+            0 => (&synack, false),
+            1 => (&ch_pkt, true),
+            2 => (&forged_rst, false),
+            _ => (&bulk_pkt, true),
+        };
+        let mut pkt = pkt_ref.clone();
+        if is_out {
+            let port_bytes = (40000u16.wrapping_add(flow_offset % 20000)).to_be_bytes();
+            pkt[20..22].copy_from_slice(&port_bytes);
+        } else {
+            let port_bytes = (40000u16.wrapping_add(flow_offset % 20000)).to_be_bytes();
+            pkt[22..24].copy_from_slice(&port_bytes);
+        }
+        let _ = std::hint::black_box(match process_packet(&pkt, is_out, (i as u64) * 2, &mut ct, pol, &mut stats) {
+            PacketAction::Pass => 0usize,
+            PacketAction::Drop => 1usize,
+            PacketAction::Replace(v) => v.len(),
+        });
+    }
+
+    let elapsed = bench_t0.elapsed();
+    let ns_per_pkt = elapsed.as_nanos() as f64 / benchmark_packets as f64;
+    let kpps = (benchmark_packets as f64 / elapsed.as_secs_f64()) / 1000.0;
+
+    audit.info(
+        "engine_bench",
+        &format!(
+            "seed={} packets={} kpps={:.2} ns_per_pkt={:.1} hotswap_ns={} desynced={} emitted={} rsts_dropped={} wssize_clamped={} conntrack_len={}",
+            seed.name,
+            benchmark_packets,
+            kpps,
+            ns_per_pkt,
+            swap_ns,
+            stats.packets_desynced,
+            stats.packets_emitted,
+            stats.fake_rsts_dropped,
+            stats.wssize_clamped,
+            ct.len()
+        ),
+    );
+
+    println!();
+    println!("Engine Policy: {} (hash={})", seed.name, &compiled_shield_hash_preview(&hot_swap));
+    println!("Hot-Swap Latency: {} ns | Conntrack Entries: {}", swap_ns, ct.len());
+    println!("Benchmark ({} pkts): {:.2} kpps | {:.1} ns/pkt", benchmark_packets, kpps, ns_per_pkt);
+    println!(
+        "Stats: seen={} passed={} desynced={} emitted={} fake_rsts_dropped={} wssize_clamped={}",
+        stats.packets_seen,
+        stats.packets_passed,
+        stats.packets_desynced,
+        stats.packets_emitted,
+        stats.fake_rsts_dropped,
+        stats.wssize_clamped
+    );
+
+    Ok(())
+}
+
+fn compiled_shield_hash_preview(slot: &PolicyHotSwap) -> String {
+    let snap = slot.snapshot();
+    snap.genome_hash.chars().take(12).collect()
+}
+
+fn make_bench_tcp(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    flags: u8,
+    ttl: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total_len = 40 + payload.len();
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = ttl;
+    pkt[9] = IPPROTO_TCP;
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    recalc_ipv4_checksum(&mut pkt);
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&1000u32.to_be_bytes());
+    pkt[28..32].copy_from_slice(&2000u32.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = flags;
+    pkt[34..36].copy_from_slice(&window.to_be_bytes());
+    pkt[40..].copy_from_slice(payload);
+    recalc_tcp_checksum(&mut pkt);
+    pkt
+}
+
+fn build_bench_tls_hello(sni: &str) -> Vec<u8> {
+    let sni_b = sni.as_bytes();
+    let list_len = 3 + sni_b.len();
+    let ext_len = 2 + list_len;
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&0u16.to_be_bytes());
+    ext.extend_from_slice(&(ext_len as u16).to_be_bytes());
+    ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+    ext.push(0);
+    ext.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
+    ext.extend_from_slice(sni_b);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x33; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let mut hs = vec![0x01, 0, ((body.len() >> 8) & 0xff) as u8, (body.len() & 0xff) as u8];
+    hs.extend_from_slice(&body);
+    let mut rec = vec![0x16, 0x03, 0x01, ((hs.len() >> 8) & 0xff) as u8, (hs.len() & 0xff) as u8];
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+pub(crate) fn print_evolution_summary(
+    summary: &EvolutionSummary,
+    store: &CacheStore,
+    db_path: &std::path::Path,
+) {
+    println!(
+        "ZeroDPI Geneva Evolution | ISP: {} | SQLite {} ({})",
+        summary.isp_key,
+        store.sqlite_version(),
+        db_path.display()
+    );
+    println!(
+        "Generations: {} (early_stopped={}) | Cache hits: {} | New evals: {}",
+        summary.generations_run,
+        summary.early_stopped,
+        summary.total_cache_hits,
+        summary.total_new_evals
+    );
+    println!();
+    println!(
+        "{:>3} {:>9} {:>9} {:>9} {:>8}  {:<32}",
+        "Gen", "Best", "Mean", "CacheHit", "NewEval", "Leader"
+    );
+    println!("{}", "-".repeat(76));
+    for g in &summary.history {
+        println!(
+            "{:>3} {:>9.4} {:>9.4} {:>9} {:>8}  {:<32}",
+            g.generation,
+            g.best_fitness,
+            g.mean_fitness,
+            g.cache_hits,
+            g.new_evals,
+            truncate(&g.best_name, 31)
+        );
+    }
+
+    println!();
+    println!("=== TOP-5 STRATEGIES ===");
+    println!(
+        "{:<3} {:<34} {:>8} {:>8} {:>10} {:<13} {}",
+        "#", "Name", "Fitness", "Success", "Complexity", "Hash", "Key Techniques"
+    );
+    println!("{}", "-".repeat(108));
+    for (idx, item) in summary.top5.iter().enumerate() {
+        println!(
+            "{:<3} {:<34} {:>8.4} {:>7.1}% {:>10} {:<13} {}",
+            idx + 1,
+            truncate(&item.genome.name, 33),
+            item.fitness,
+            item.success_ratio * 100.0,
+            item.complexity,
+            &item.genome_hash[..12],
+            summarize_genome_techniques(&item.genome)
+        );
+    }
+
+    if let Some(first) = summary.top5.first() {
+        println!();
+        println!("=== TOP-5 PER-DOMAIN MATRIX ===");
+        println!(
+            "{:<28} {:<12} {:<12} {:<12} {:<12} {:<12}",
+            "Host", "#1", "#2", "#3", "#4", "#5"
+        );
+        println!("{}", "-".repeat(90));
+        for (d_idx, dom) in first.report.domains.iter().enumerate() {
+            let mut cells = Vec::with_capacity(5);
+            for rank_idx in 0..5 {
+                let lbl = summary
+                    .top5
+                    .get(rank_idx)
+                    .and_then(|r| r.report.domains.get(d_idx))
+                    .map(|d| d.status.label())
+                    .unwrap_or("-");
+                cells.push(lbl);
+            }
+            println!(
+                "{:<28} {:<12} {:<12} {:<12} {:<12} {:<12}",
+                truncate(&dom.host, 27),
+                cells[0],
+                cells[1],
+                cells[2],
+                cells[3],
+                cells[4]
+            );
+        }
+    }
+
+    println!();
+    if summary.needs_tunnel.is_empty() {
+        println!("Needs Tunnel (IP-block / unreachable): none detected");
+    } else {
+        println!("Needs Tunnel: {}", summary.needs_tunnel.join(", "));
+    }
+}
+
+fn summarize_genome_techniques(genome: &StrategyGenome) -> String {
+    let google = genome
+        .branches
+        .iter()
+        .find(|b| b.branch == BranchKind::TcpGoogle)
+        .or_else(|| {
+            genome
+                .branches
+                .iter()
+                .find(|b| b.branch == BranchKind::TcpGeneral443)
+        });
+    let Some(b) = google else {
+        return "-".to_string();
+    };
+    let acts: Vec<String> = b
+        .actions
+        .iter()
+        .map(|a| match a {
+            DesyncAction::Wssize { window, .. } => format!("wssize({window})"),
+            other => format!("{other:?}").to_lowercase(),
+        })
+        .collect();
+    format!("{} (r={})", acts.join("+"), b.repeats)
+}

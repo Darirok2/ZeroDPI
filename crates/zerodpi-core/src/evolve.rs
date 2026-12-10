@@ -1,0 +1,1109 @@
+//! Geneva-style Genetic Algorithm engine for evolving DPI bypass strategies.
+//!
+//! Operates on typed [`StrategyGenome`] branches (`UdpQuic`, `UdpDiscordVoice`,
+//! `TcpDiscordMedia`, `TcpGoogle`, `TcpGeneral443`, `TcpGeneral80`), caches results
+//! in [`CacheStore`] by `(canonical_hash, isp_key)`, and guarantees 100% valid genotypes
+//! without touching gaming UDP ports.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::Result;
+use zerodpi_engine::{
+    BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
+    import_zapret_seeds,
+};
+
+use crate::config::{AppConfig, InterfaceMode, TargetSpec};
+use crate::logging::AuditLogger;
+use crate::probe::model::{
+    AggregatedProbeResult, DomainReport, ProbeProtocol, ProbeVerdict, ScanReport,
+};
+use crate::probe::{compute_scan_report, summarize_domain};
+use crate::store::{CacheStore, RankedStrategy};
+
+/// Compact zero-dependency deterministic PRNG (SplitMix64 + Xoshiro256**).
+#[derive(Debug, Clone)]
+pub struct Rng64 {
+    s: [u64; 4],
+}
+
+impl Rng64 {
+    pub fn from_seed(mut seed: u64) -> Self {
+        let mut next_sm = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        Self {
+            s: [next_sm(), next_sm(), next_sm(), next_sm()],
+        }
+    }
+
+    pub fn from_time() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xCAFE_BABE_1234_5678);
+        Self::from_seed(nanos)
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let result = (self.s[1].wrapping_mul(5)).rotate_left(7).wrapping_mul(9);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    #[inline]
+    pub fn gen_range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+
+    #[inline]
+    pub fn gen_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    #[inline]
+    pub fn gen_bool(&mut self, prob: f64) -> bool {
+        self.gen_f64() < prob
+    }
+}
+
+pub trait StrategyEvaluator {
+    fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport;
+}
+
+/// Offline / dry-run evaluator modeling realistic DPI & 16KB freeze responses
+/// per branch policy + real `compute_scan_report` latency and complexity penalties.
+pub struct DryRunEvaluator {
+    pub app_cfg: AppConfig,
+}
+
+impl DryRunEvaluator {
+    pub fn new(app_cfg: AppConfig) -> Self {
+        Self { app_cfg }
+    }
+}
+
+impl StrategyEvaluator for DryRunEvaluator {
+    fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport {
+        let branch_map: HashMap<BranchKind, &BranchPolicy> = genome
+            .branches
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| (b.branch, b))
+            .collect();
+
+        let google_bp = branch_map
+            .get(&BranchKind::TcpGoogle)
+            .copied()
+            .or_else(|| branch_map.get(&BranchKind::TcpGeneral443).copied());
+        let general_bp = branch_map.get(&BranchKind::TcpGeneral443).copied();
+        let discord_media_bp = branch_map
+            .get(&BranchKind::TcpDiscordMedia)
+            .copied()
+            .or(general_bp);
+        let quic_bp = branch_map.get(&BranchKind::UdpQuic).copied();
+        let voice_bp = branch_map.get(&BranchKind::UdpDiscordVoice).copied();
+
+        let mut domain_reports: Vec<DomainReport> = Vec::with_capacity(targets.len());
+
+        for target in targets {
+            let host_l = target.host.to_ascii_lowercase();
+            let tcp_bp = if host_l.contains("youtube")
+                || host_l.contains("ytimg")
+                || host_l.contains("googlevideo")
+                || host_l.contains("google.")
+            {
+                google_bp
+            } else if host_l.contains("discord.media")
+                && matches!(target.port, 2053 | 2083 | 2087 | 2096 | 8443)
+            {
+                discord_media_bp
+            } else {
+                general_bp
+            };
+
+            let mut probes = Vec::new();
+            let tls_verdict = eval_tcp_tls_verdict(tcp_bp, &host_l);
+            let h2_verdict = eval_h2_bulk_verdict(tcp_bp, target.bulk_64kb, &host_l);
+            let quic_verdict = eval_quic_verdict(quic_bp);
+
+            let base_lat = estimate_branch_latency_ms(tcp_bp);
+            if target.tls12 {
+                probes.push(AggregatedProbeResult {
+                    protocol: ProbeProtocol::Tls12,
+                    verdict: if tcp_bp.is_some() {
+                        ProbeVerdict::Ok
+                    } else {
+                        ProbeVerdict::DpiRst
+                    },
+                    median_latency_ms: base_lat,
+                    median_bytes_read: 0,
+                    attempts: 3,
+                    successes: if tcp_bp.is_some() { 3 } else { 0 },
+                    alpn: Some("http/1.1".into()),
+                    http_status: None,
+                });
+            }
+            if target.tls13 {
+                probes.push(AggregatedProbeResult {
+                    protocol: ProbeProtocol::Tls13,
+                    verdict: tls_verdict,
+                    median_latency_ms: base_lat + 25,
+                    median_bytes_read: 0,
+                    attempts: 3,
+                    successes: if tls_verdict.is_ok() { 3 } else { 0 },
+                    alpn: Some("http/1.1".into()),
+                    http_status: None,
+                });
+            }
+            if target.http2 {
+                probes.push(AggregatedProbeResult {
+                    protocol: ProbeProtocol::Http2Bulk,
+                    verdict: h2_verdict,
+                    median_latency_ms: base_lat + 55,
+                    median_bytes_read: if h2_verdict.is_ok() {
+                        if target.bulk_64kb { 73727 } else { 8192 }
+                    } else if h2_verdict == ProbeVerdict::Dpi16KbFreeze {
+                        16384
+                    } else {
+                        0
+                    },
+                    attempts: 3,
+                    successes: if h2_verdict.is_ok() { 3 } else { 0 },
+                    alpn: if h2_verdict.is_ok() {
+                        Some("h2".into())
+                    } else {
+                        None
+                    },
+                    http_status: if h2_verdict.is_ok() { Some(200) } else { None },
+                });
+            }
+            if target.quic {
+                probes.push(AggregatedProbeResult {
+                    protocol: ProbeProtocol::Quic,
+                    verdict: quic_verdict,
+                    median_latency_ms: base_lat.saturating_sub(15).max(40),
+                    median_bytes_read: 0,
+                    attempts: 3,
+                    successes: if quic_verdict.is_ok() { 3 } else { 0 },
+                    alpn: if quic_verdict.is_ok() {
+                        Some("h3".into())
+                    } else {
+                        None
+                    },
+                    http_status: None,
+                });
+            }
+            if target.discord_udp {
+                let udp_verdict = if voice_bp.is_some() {
+                    ProbeVerdict::Ok
+                } else {
+                    ProbeVerdict::DpiTlsTimeout
+                };
+                probes.push(AggregatedProbeResult {
+                    protocol: ProbeProtocol::DiscordUdp,
+                    verdict: udp_verdict,
+                    median_latency_ms: 45,
+                    median_bytes_read: if udp_verdict.is_ok() { 32 } else { 0 },
+                    attempts: 3,
+                    successes: if udp_verdict.is_ok() { 3 } else { 0 },
+                    alpn: if udp_verdict.is_ok() {
+                        Some("stun".into())
+                    } else {
+                        None
+                    },
+                    http_status: None,
+                });
+            }
+            domain_reports.push(summarize_domain(target, probes));
+        }
+
+        compute_scan_report(
+            domain_reports,
+            InterfaceMode::System,
+            self.app_cfg.probe.direct_if_index,
+            genome.complexity_score(),
+            self.app_cfg.fitness.latency_penalty_per_sec,
+            self.app_cfg.fitness.complexity_penalty_per_unit,
+        )
+    }
+}
+
+fn eval_tcp_tls_verdict(bp: Option<&BranchPolicy>, host: &str) -> ProbeVerdict {
+    let Some(b) = bp else {
+        return ProbeVerdict::DpiTlsTimeout;
+    };
+    let has_split = b.actions.iter().any(|a| {
+        matches!(
+            a,
+            DesyncAction::Hostfakesplit
+                | DesyncAction::Multisplit
+                | DesyncAction::Multidisorder
+                | DesyncAction::Fakedsplit
+                | DesyncAction::Fakeddisorder
+                | DesyncAction::TlsRecordSplit
+        )
+    });
+    let has_fooling = b.fooling.iter().any(|f| *f != FoolingMode::None) || b.ttl.is_some() || b.autottl.is_some();
+
+    if host.contains("youtube") || host.contains("googlevideo") {
+        // Simulates harder TSPU on YouTube TLS 1.3: requires split + (fooling or TlsRecordSplit or Multidisorder+seqovl)
+        let strong = b.actions.contains(&DesyncAction::TlsRecordSplit)
+            || b.actions.contains(&DesyncAction::Hostfakesplit)
+            || (has_split && has_fooling)
+            || (b.actions.contains(&DesyncAction::Multidisorder) && b.seqovl.unwrap_or(0) > 0);
+        if strong {
+            ProbeVerdict::Ok
+        } else {
+            ProbeVerdict::DpiTlsTimeout
+        }
+    } else if has_split {
+        ProbeVerdict::Ok
+    } else {
+        ProbeVerdict::DpiRst
+    }
+}
+
+fn eval_h2_bulk_verdict(bp: Option<&BranchPolicy>, bulk_64kb: bool, host: &str) -> ProbeVerdict {
+    let tls = eval_tcp_tls_verdict(bp, host);
+    if !tls.is_ok() {
+        return tls;
+    }
+    let Some(b) = bp else {
+        return ProbeVerdict::Dpi16KbFreeze;
+    };
+    if !bulk_64kb {
+        return ProbeVerdict::Ok;
+    }
+    // Against 16KB freeze: Wssize / InboundRstShield / Hostfakesplit+Fake / TlsRecordSplit / Multisplit+seqovl
+    let defeats_16kb = b.actions.iter().any(|a| {
+        matches!(
+            a,
+            DesyncAction::Wssize { .. }
+                | DesyncAction::InboundRstShield
+                | DesyncAction::TlsRecordSplit
+                | DesyncAction::Hostfakesplit
+        )
+    }) || (b.actions.contains(&DesyncAction::Fake) && b.seqovl.unwrap_or(0) >= 400);
+
+    if defeats_16kb {
+        ProbeVerdict::Ok
+    } else {
+        ProbeVerdict::Dpi16KbFreeze
+    }
+}
+
+fn eval_quic_verdict(bp: Option<&BranchPolicy>) -> ProbeVerdict {
+    match bp {
+        Some(b) if b.actions.contains(&DesyncAction::Fake) && b.repeats >= 4 => ProbeVerdict::Ok,
+        _ => ProbeVerdict::DpiTlsTimeout,
+    }
+}
+
+fn estimate_branch_latency_ms(bp: Option<&BranchPolicy>) -> u64 {
+    let Some(b) = bp else {
+        return 250;
+    };
+    let mut ms = 85u64;
+    ms += (b.repeats as u64) * 3;
+    if b.actions.contains(&DesyncAction::Syndata) {
+        ms += 15;
+    }
+    ms
+}
+
+/// Builds initial seed population from all `.bat` files in `zapret_dir`,
+/// injects ZeroDPI-native Geneva presets, and pads/trims to `target_pop`.
+pub fn build_initial_population(
+    zapret_dir: &Path,
+    target_pop: usize,
+    rng: &mut Rng64,
+) -> Result<(Vec<StrategyGenome>, Vec<String>)> {
+    let lib = import_zapret_seeds(zapret_dir)?;
+    let bin_dir = zapret_dir.join("bin");
+    let payloads = lib.payloads;
+
+    let mut seen_hashes = HashSet::new();
+    let mut pop = Vec::new();
+
+    // 1. Add ZeroDPI native preset genomes derived from best seed + native actions
+    if let Some(base) = lib
+        .genomes
+        .iter()
+        .find(|g| g.name.contains("ALT13"))
+        .or_else(|| lib.genomes.first())
+    {
+        for native in synthesize_native_presets(base) {
+            if native.validate(Some(&bin_dir)).is_ok() && seen_hashes.insert(native.canonical_hash()) {
+                pop.push(native);
+            }
+        }
+    }
+
+    // 2. Add all imported .bat seeds
+    for g in lib.genomes {
+        if g.validate(Some(&bin_dir)).is_ok() && seen_hashes.insert(g.canonical_hash()) {
+            pop.push(g);
+        }
+    }
+
+    // 3. Pad up to target_pop via valid mutations if needed
+    let mut idx = 0usize;
+    while pop.len() < target_pop && !pop.is_empty() && idx < target_pop * 4 {
+        let parent = &pop[rng.gen_range(pop.len())];
+        let child = mutate_genome(parent, &payloads, Some(&bin_dir), rng, idx);
+        if child.validate(Some(&bin_dir)).is_ok() && seen_hashes.insert(child.canonical_hash()) {
+            pop.push(child);
+        }
+        idx += 1;
+    }
+
+    if pop.len() > target_pop {
+        pop.truncate(target_pop);
+    }
+
+    Ok((pop, payloads))
+}
+
+fn synthesize_native_presets(base: &StrategyGenome) -> Vec<StrategyGenome> {
+    let mut v1 = base.clone();
+    v1.id = "zerodpi-native-shield".into();
+    v1.name = "ZeroDPI (TlsRec+Wssize+RstShield)".into();
+    for b in &mut v1.branches {
+        if b.branch == BranchKind::TcpGoogle || b.branch == BranchKind::TcpGeneral443 {
+            if !b.actions.contains(&DesyncAction::TlsRecordSplit) {
+                b.actions.push(DesyncAction::TlsRecordSplit);
+            }
+            if !b.actions.contains(&DesyncAction::InboundRstShield) {
+                b.actions.push(DesyncAction::InboundRstShield);
+            }
+            if !b.actions.iter().any(|a| matches!(a, DesyncAction::Wssize { .. })) {
+                b.actions.push(DesyncAction::Wssize {
+                    window: 1024,
+                    scale: 0,
+                });
+            }
+        }
+    }
+
+    let mut v2 = base.clone();
+    v2.id = "zerodpi-lean-autottl".into();
+    v2.name = "ZeroDPI (Lean AutoTTL+Hostfake)".into();
+    for b in &mut v2.branches {
+        if matches!(b.branch, BranchKind::TcpGoogle | BranchKind::TcpGeneral443) {
+            b.repeats = 2;
+            b.ttl = None;
+            b.autottl = Some("2:3-20".into());
+            if !b.actions.contains(&DesyncAction::InboundRstShield) {
+                b.actions.push(DesyncAction::InboundRstShield);
+            }
+        }
+    }
+
+    vec![v1, v2]
+}
+
+pub fn tournament_select<'a>(
+    pop: &'a [RankedStrategy],
+    k: usize,
+    rng: &mut Rng64,
+) -> &'a RankedStrategy {
+    let mut best = &pop[rng.gen_range(pop.len())];
+    for _ in 1..k.max(1) {
+        let cand = &pop[rng.gen_range(pop.len())];
+        if cand.fitness > best.fitness {
+            best = cand;
+        }
+    }
+    best
+}
+
+/// Branch-by-branch uniform crossover between two parent genomes.
+pub fn crossover_genomes(
+    a: &StrategyGenome,
+    b: &StrategyGenome,
+    rng: &mut Rng64,
+    child_idx: usize,
+) -> StrategyGenome {
+    let all_kinds = [
+        BranchKind::UdpQuic,
+        BranchKind::UdpDiscordVoice,
+        BranchKind::TcpDiscordMedia,
+        BranchKind::TcpGoogle,
+        BranchKind::TcpGeneral443,
+        BranchKind::TcpGeneral80,
+    ];
+
+    let mut branches = Vec::new();
+    for kind in all_kinds {
+        let ba = a.branches.iter().find(|x| x.branch == kind);
+        let bb = b.branches.iter().find(|x| x.branch == kind);
+        let chosen = match (ba, bb) {
+            (Some(x), Some(y)) => {
+                if rng.gen_bool(0.5) {
+                    Some(x.clone())
+                } else {
+                    Some(y.clone())
+                }
+            }
+            (Some(x), None) => Some(x.clone()),
+            (None, Some(y)) => Some(y.clone()),
+            (None, None) => None,
+        };
+        if let Some(mut bp) = chosen {
+            repair_branch(&mut bp);
+            branches.push(bp);
+        }
+    }
+
+    StrategyGenome {
+        id: format!("evo-x-{child_idx:03}"),
+        name: format!("evo-x-{child_idx:03}"),
+        branches,
+    }
+}
+
+/// Mutates 1-2 branches while repairing flag compatibility invariants.
+pub fn mutate_genome(
+    genome: &StrategyGenome,
+    payloads: &[String],
+    bin_dir: Option<&Path>,
+    rng: &mut Rng64,
+    child_idx: usize,
+) -> StrategyGenome {
+    let mut out = genome.clone();
+    out.id = format!("evo-m-{child_idx:03}");
+    out.name = format!("evo-m-{child_idx:03}");
+
+    if out.branches.is_empty() {
+        return out;
+    }
+
+    let mutations = if rng.gen_bool(0.35) { 2 } else { 1 };
+    for _ in 0..mutations {
+        let b_idx = rng.gen_range(out.branches.len());
+        let bp = &mut out.branches[b_idx];
+        mutate_branch(bp, payloads, bin_dir, rng);
+        repair_branch(bp);
+    }
+
+    out
+}
+
+fn mutate_branch(
+    bp: &mut BranchPolicy,
+    payloads: &[String],
+    bin_dir: Option<&Path>,
+    rng: &mut Rng64,
+) {
+    if bp.branch == BranchKind::UdpQuic || bp.branch == BranchKind::UdpDiscordVoice {
+        match rng.gen_range(3) {
+            0 => bp.repeats = [3, 4, 6, 8, 11][rng.gen_range(5)],
+            1 => {
+                let quic_bins: Vec<&String> = payloads
+                    .iter()
+                    .filter(|p| p.starts_with("quic_initial_") && bin_exists(bin_dir, p))
+                    .collect();
+                if !quic_bins.is_empty() {
+                    bp.fake_payload = Some(quic_bins[rng.gen_range(quic_bins.len())].clone());
+                }
+            }
+            _ => {
+                bp.ttl = None;
+                bp.autottl = if rng.gen_bool(0.5) {
+                    Some("2:3-20".into())
+                } else {
+                    None
+                };
+            }
+        }
+        return;
+    }
+
+    match rng.gen_range(7) {
+        0 => {
+            // Mutate primary TCP split/fake action
+            let choices = [
+                vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+                vec![DesyncAction::Fake, DesyncAction::Multidisorder],
+                vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
+                vec![DesyncAction::Hostfakesplit, DesyncAction::TlsRecordSplit],
+                vec![DesyncAction::Multidisorder, DesyncAction::TlsRecordSplit],
+            ];
+            let mut next_actions = choices[rng.gen_range(choices.len())].clone();
+            if rng.gen_bool(0.5) {
+                next_actions.push(DesyncAction::InboundRstShield);
+            }
+            if rng.gen_bool(0.4) {
+                next_actions.push(DesyncAction::Wssize {
+                    window: if rng.gen_bool(0.5) { 1024 } else { 512 },
+                    scale: 0,
+                });
+            }
+            bp.actions = next_actions;
+        }
+        1 => {
+            // Mutate fooling mode
+            let f_choices = [
+                vec![FoolingMode::Ts],
+                vec![FoolingMode::BadSeq],
+                vec![FoolingMode::Ts, FoolingMode::Md5Sig],
+                vec![FoolingMode::BadSum],
+                vec![FoolingMode::DataNoAck],
+            ];
+            bp.fooling = f_choices[rng.gen_range(f_choices.len())].clone();
+        }
+        2 => {
+            // Mutate split positions
+            let sp_choices = [
+                vec![SplitPos::Abs(1)],
+                vec![
+                    SplitPos::Abs(1),
+                    SplitPos::MarkerOffset {
+                        marker: "midsld".into(),
+                        offset: 0,
+                    },
+                ],
+                vec![
+                    SplitPos::Abs(2),
+                    SplitPos::MarkerOffset {
+                        marker: "sniext".into(),
+                        offset: 1,
+                    },
+                ],
+            ];
+            bp.split_pos = sp_choices[rng.gen_range(sp_choices.len())].clone();
+        }
+        3 => {
+            // Mutate repeats (favor smaller/cleaner counts)
+            bp.repeats = [1, 2, 3, 5, 7][rng.gen_range(5)];
+        }
+        4 => {
+            // Mutate TTL / AutoTTL (mutually exclusive)
+            if rng.gen_bool(0.5) {
+                bp.ttl = None;
+                bp.autottl = Some("2:3-20".into());
+            } else {
+                bp.autottl = None;
+                bp.ttl = Some([4, 5, 6, 8][rng.gen_range(4)]);
+            }
+        }
+        5 => {
+            // Mutate fake TLS .bin payload
+            let tls_bins: Vec<&String> = payloads
+                .iter()
+                .filter(|p| p.starts_with("tls_clienthello_") && bin_exists(bin_dir, p))
+                .collect();
+            if !tls_bins.is_empty() {
+                bp.fake_payload = Some(tls_bins[rng.gen_range(tls_bins.len())].clone());
+            }
+        }
+        _ => {
+            // Mutate IP ID / seqovl / hostfakesplit mod
+            bp.ip_id = [None, Some(IpIdMode::Zero), Some(IpIdMode::Rnd)][rng.gen_range(3)];
+            bp.seqovl = [None, Some(336), Some(568), Some(681)][rng.gen_range(4)];
+            bp.hostfakesplit_mod = Some(if rng.gen_bool(0.5) {
+                "host=mail.ru,altorder=1".into()
+            } else {
+                "host=www.google.com".into()
+            });
+        }
+    }
+}
+
+fn bin_exists(bin_dir: Option<&Path>, name: &str) -> bool {
+    match bin_dir {
+        Some(d) => d.join(name).exists(),
+        None => true,
+    }
+}
+
+/// Repairs parameter invariants so every evolved branch always passes `BranchPolicy::validate`.
+pub fn repair_branch(bp: &mut BranchPolicy) {
+    if bp.actions.is_empty() {
+        bp.actions.push(DesyncAction::Multisplit);
+    }
+    if bp.ttl.is_some() && bp.autottl.is_some() {
+        bp.ttl = None;
+    }
+    bp.repeats = bp.repeats.clamp(1, 20);
+
+    let supports_seqovl = bp.actions.iter().any(|a| {
+        matches!(
+            a,
+            DesyncAction::Multisplit
+                | DesyncAction::Multidisorder
+                | DesyncAction::Fakedsplit
+                | DesyncAction::Fakeddisorder
+        )
+    });
+    if !supports_seqovl {
+        bp.seqovl = None;
+    }
+
+    let consumes_fooling = bp.actions.iter().any(|a| {
+        matches!(
+            a,
+            DesyncAction::Fake
+                | DesyncAction::Fakedsplit
+                | DesyncAction::Fakeddisorder
+                | DesyncAction::Hostfakesplit
+                | DesyncAction::Syndata
+        )
+    });
+    if !consumes_fooling {
+        bp.fooling.clear();
+    }
+    if !bp.fooling.contains(&FoolingMode::BadSeq) {
+        bp.badseq_increment = None;
+    }
+
+    let is_split_branch = bp.actions.iter().any(|a| {
+        matches!(
+            a,
+            DesyncAction::Multisplit
+                | DesyncAction::Multidisorder
+                | DesyncAction::Fakedsplit
+                | DesyncAction::Fakeddisorder
+        )
+    });
+    if is_split_branch && bp.split_pos.is_empty() {
+        bp.split_pos = vec![
+            SplitPos::Abs(1),
+            SplitPos::MarkerOffset {
+                marker: "midsld".into(),
+                offset: 0,
+            },
+        ];
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationStat {
+    pub generation: usize,
+    pub best_fitness: f64,
+    pub mean_fitness: f64,
+    pub best_name: String,
+    pub cache_hits: usize,
+    pub new_evals: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvolutionSummary {
+    pub isp_key: String,
+    pub generations_run: usize,
+    pub early_stopped: bool,
+    pub total_cache_hits: usize,
+    pub total_new_evals: usize,
+    pub history: Vec<GenerationStat>,
+    pub top5: Vec<RankedStrategy>,
+    pub needs_tunnel: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EvolutionProgressEvent<'a> {
+    Started {
+        isp_key: &'a str,
+        pop_size: usize,
+        max_gens: usize,
+    },
+    GenerationStart {
+        generation: usize,
+        max_gens: usize,
+        pop_size: usize,
+    },
+    Evaluating {
+        generation: usize,
+        max_gens: usize,
+        idx: usize,
+        pop_size: usize,
+        genome_name: &'a str,
+        hash12: &'a str,
+    },
+    CandidateDone {
+        generation: usize,
+        max_gens: usize,
+        idx: usize,
+        pop_size: usize,
+        genome_name: &'a str,
+        hash12: &'a str,
+        fitness: f64,
+        success_ratio: f64,
+        from_cache: bool,
+        elapsed_ms: u64,
+        best_so_far: f64,
+    },
+    GenerationDone {
+        stat: &'a GenerationStat,
+        max_gens: usize,
+        elapsed_secs: u64,
+    },
+    Cancelled {
+        generation: usize,
+    },
+}
+
+/// Returns `true` only if a cached `ScanReport` covers every target in `targets`
+/// (preventing stale cache hits after `targets.yaml` or probe upgrades).
+pub fn cached_report_covers_targets(report: &ScanReport, targets: &[TargetSpec]) -> bool {
+    targets.iter().all(|t| {
+        let expected_host = if t.port == 443 {
+            t.host.as_str()
+        } else {
+            // Non-443 targets are stored as `host:port`
+            return report.domains.iter().any(|d| {
+                d.host
+                    .eq_ignore_ascii_case(&format!("{}:{}", t.host, t.port))
+            });
+        };
+        report
+            .domains
+            .iter()
+            .any(|d| d.host.eq_ignore_ascii_case(expected_host))
+    })
+}
+
+pub fn run_evolution(
+    app_cfg: &AppConfig,
+    targets: &[TargetSpec],
+    store: &CacheStore,
+    evaluator: &mut dyn StrategyEvaluator,
+    isp_key: &str,
+    pop_override: Option<usize>,
+    gens_override: Option<usize>,
+    seed_override: Option<u64>,
+    audit: Option<&AuditLogger>,
+) -> Result<EvolutionSummary> {
+    run_evolution_with_progress(
+        app_cfg,
+        targets,
+        store,
+        evaluator,
+        isp_key,
+        pop_override,
+        gens_override,
+        seed_override,
+        audit,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_evolution_with_progress(
+    app_cfg: &AppConfig,
+    targets: &[TargetSpec],
+    store: &CacheStore,
+    evaluator: &mut dyn StrategyEvaluator,
+    isp_key: &str,
+    pop_override: Option<usize>,
+    gens_override: Option<usize>,
+    seed_override: Option<u64>,
+    audit: Option<&AuditLogger>,
+    cancel_check: Option<&dyn Fn() -> bool>,
+    mut on_progress: Option<&mut dyn FnMut(EvolutionProgressEvent<'_>)>,
+) -> Result<EvolutionSummary> {
+    let evo = &app_cfg.evolution;
+    let pop_size = pop_override.unwrap_or(evo.population_size).max(6);
+    let max_gens = gens_override.unwrap_or(evo.generations).max(1);
+    let mut rng = match seed_override {
+        Some(s) => Rng64::from_seed(s),
+        None => Rng64::from_time(),
+    };
+    let bin_dir = app_cfg.zapret_dir.join("bin");
+
+    let (mut current_genomes, payloads) =
+        build_initial_population(&app_cfg.zapret_dir, pop_size, &mut rng)?;
+
+    if let Some(log) = audit {
+        log.info(
+            "evolve",
+            &format!(
+                "start isp={} pop={} max_gens={} sqlite_ver={}",
+                isp_key,
+                current_genomes.len(),
+                max_gens,
+                store.sqlite_version()
+            ),
+        );
+    }
+
+    let evo_start = Instant::now();
+    if let Some(cb) = on_progress.as_deref_mut() {
+        cb(EvolutionProgressEvent::Started {
+            isp_key,
+            pop_size: current_genomes.len(),
+            max_gens,
+        });
+    }
+
+    let mut history = Vec::with_capacity(max_gens);
+    let mut total_cache_hits = 0usize;
+    let mut total_new_evals = 0usize;
+    let mut best_so_far = f64::NEG_INFINITY;
+    let mut best_seen_live = f64::NEG_INFINITY;
+    let mut stagnant_gens = 0usize;
+    let mut early_stopped = false;
+    let mut global_child_id = 1usize;
+
+    for generation in 1..=max_gens {
+        if cancel_check.is_some_and(|f| f()) {
+            early_stopped = true;
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(EvolutionProgressEvent::Cancelled { generation });
+            }
+            break;
+        }
+
+        let gen_pop = current_genomes.len();
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(EvolutionProgressEvent::GenerationStart {
+                generation,
+                max_gens,
+                pop_size: gen_pop,
+            });
+        }
+
+        let mut ranked = Vec::with_capacity(gen_pop);
+        let mut gen_hits = 0usize;
+        let mut gen_new = 0usize;
+        let mut cancelled = false;
+
+        for (idx, g) in current_genomes.iter().enumerate() {
+            if cancel_check.is_some_and(|f| f()) {
+                cancelled = true;
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb(EvolutionProgressEvent::Cancelled { generation });
+                }
+                break;
+            }
+
+            let hash = g.canonical_hash();
+            let hash12 = &hash[..hash.len().min(12)];
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(EvolutionProgressEvent::Evaluating {
+                    generation,
+                    max_gens,
+                    idx: idx + 1,
+                    pop_size: gen_pop,
+                    genome_name: &g.name,
+                    hash12,
+                });
+            }
+
+            let cand_start = Instant::now();
+            let (fitness, success_ratio, from_cache) = if let Some(cached) =
+                store.get_cached_eval(&hash, isp_key, evo.cache_max_age_hours)?
+                && cached_report_covers_targets(&cached.report, targets)
+            {
+                gen_hits += 1;
+                let fit = cached.fitness;
+                let sr = cached.success_ratio;
+                ranked.push(RankedStrategy {
+                    genome: g.clone(),
+                    genome_hash: hash.clone(),
+                    isp_key: isp_key.to_string(),
+                    fitness: cached.fitness,
+                    success_ratio: cached.success_ratio,
+                    complexity: g.complexity_score(),
+                    evaluated_at_unix: cached.evaluated_at_unix,
+                    report: cached.report,
+                });
+                (fit, sr, true)
+            } else {
+                let report = evaluator.evaluate(g, targets);
+                if cancel_check.is_some_and(|f| f()) {
+                    cancelled = true;
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(EvolutionProgressEvent::Cancelled { generation });
+                    }
+                    break;
+                }
+                store.save_evaluation(g, isp_key, &report)?;
+                gen_new += 1;
+                let fit = report.fitness;
+                let sr = report.raw_success_ratio;
+                ranked.push(RankedStrategy {
+                    genome: g.clone(),
+                    genome_hash: hash.clone(),
+                    isp_key: isp_key.to_string(),
+                    fitness: report.fitness,
+                    success_ratio: report.raw_success_ratio,
+                    complexity: g.complexity_score(),
+                    evaluated_at_unix: chrono::Utc::now().timestamp(),
+                    report,
+                });
+                (fit, sr, false)
+            };
+
+            best_seen_live = best_seen_live.max(fitness);
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(EvolutionProgressEvent::CandidateDone {
+                    generation,
+                    max_gens,
+                    idx: idx + 1,
+                    pop_size: gen_pop,
+                    genome_name: &g.name,
+                    hash12,
+                    fitness,
+                    success_ratio,
+                    from_cache,
+                    elapsed_ms: cand_start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    best_so_far: best_seen_live,
+                });
+            }
+        }
+
+        if cancelled {
+            total_cache_hits += gen_hits;
+            total_new_evals += gen_new;
+            early_stopped = true;
+            break;
+        }
+
+        if ranked.is_empty() {
+            break;
+        }
+
+        ranked.sort_by(|a, b| {
+            b.fitness
+                .total_cmp(&a.fitness)
+                .then_with(|| a.complexity.cmp(&b.complexity))
+        });
+
+        total_cache_hits += gen_hits;
+        total_new_evals += gen_new;
+
+        let best = &ranked[0];
+        let mean_fitness =
+            ranked.iter().map(|r| r.fitness).sum::<f64>() / ranked.len().max(1) as f64;
+
+        let stat = GenerationStat {
+            generation,
+            best_fitness: best.fitness,
+            mean_fitness,
+            best_name: best.genome.name.clone(),
+            cache_hits: gen_hits,
+            new_evals: gen_new,
+        };
+        history.push(stat);
+
+        if let Some(cb) = on_progress.as_deref_mut()
+            && let Some(last_stat) = history.last()
+        {
+            cb(EvolutionProgressEvent::GenerationDone {
+                stat: last_stat,
+                max_gens,
+                elapsed_secs: evo_start.elapsed().as_secs(),
+            });
+        }
+
+        if let Some(log) = audit {
+            log.info(
+                "evolve",
+                &format!(
+                    "gen={} best={:.4} mean={:.4} leader={} cache_hits={} new_evals={}",
+                    generation, best.fitness, mean_fitness, best.genome.name, gen_hits, gen_new
+                ),
+            );
+        }
+
+        if best.fitness >= best_so_far + 0.0005 {
+            best_so_far = best.fitness;
+            stagnant_gens = 0;
+        } else {
+            stagnant_gens += 1;
+        }
+
+        if best.fitness >= evo.early_stop_fitness || stagnant_gens >= evo.stagnation_generations {
+            early_stopped = true;
+            break;
+        }
+
+        if generation == max_gens {
+            break;
+        }
+
+        // Produce next generation: elitism + tournament selection + branch crossover + mutation
+        let mut next_gen = Vec::with_capacity(pop_size);
+        let mut seen = HashSet::new();
+        for elite in ranked.iter().take(evo.elitism_count.min(ranked.len())) {
+            if seen.insert(elite.genome_hash.clone()) {
+                next_gen.push(elite.genome.clone());
+            }
+        }
+
+        let mut attempts = 0usize;
+        while next_gen.len() < pop_size && attempts < pop_size * 6 {
+            attempts += 1;
+            let p1 = tournament_select(&ranked, evo.tournament_k, &mut rng);
+            let mut child = if rng.gen_bool(evo.crossover_rate) {
+                let p2 = tournament_select(&ranked, evo.tournament_k, &mut rng);
+                crossover_genomes(&p1.genome, &p2.genome, &mut rng, global_child_id)
+            } else {
+                p1.genome.clone()
+            };
+            if rng.gen_bool(evo.mutation_rate) {
+                child = mutate_genome(&child, &payloads, Some(&bin_dir), &mut rng, global_child_id);
+            }
+            global_child_id += 1;
+            if child.validate(Some(&bin_dir)).is_ok() && seen.insert(child.canonical_hash()) {
+                next_gen.push(child);
+            }
+        }
+        current_genomes = next_gen;
+    }
+
+    let top5 = store.top_strategies(isp_key, 5)?;
+    let needs_tunnel = top5
+        .first()
+        .map(|t| t.report.needs_tunnel.clone())
+        .unwrap_or_default();
+
+    if let Some(log) = audit {
+        for (idx, item) in top5.iter().enumerate() {
+            log.info(
+                "evolve",
+                &format!(
+                    "top{} name={} hash={} fitness={:.4} success={:.3} complexity={}",
+                    idx + 1,
+                    item.genome.name,
+                    &item.genome_hash[..12],
+                    item.fitness,
+                    item.success_ratio,
+                    item.complexity
+                ),
+            );
+        }
+        log.log_memory("evolve");
+    }
+
+    Ok(EvolutionSummary {
+        isp_key: isp_key.to_string(),
+        generations_run: history.len(),
+        early_stopped,
+        total_cache_hits,
+        total_new_evals,
+        history,
+        top5,
+        needs_tunnel,
+    })
+}

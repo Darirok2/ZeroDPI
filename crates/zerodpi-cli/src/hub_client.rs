@@ -443,20 +443,7 @@ pub async fn maybe_auto_report_evolution_winner(
             None => ("AS00000".to_string(), detected),
         };
         let (sr, lat, ggc_ok, voice_ok, stream_ok, cf_ok) = if let Some(rep) = report {
-            let group_ok = |keys: &[&str]| {
-                let matched: Vec<_> = rep
-                    .domains
-                    .iter()
-                    .filter(|d| keys.iter().any(|k| d.host.contains(k)))
-                    .collect();
-                if matched.is_empty() {
-                    true
-                } else {
-                    matched
-                        .iter()
-                        .all(|d| matches!(d.status, DomainStatus::Ok | DomainStatus::NeedsTunnel))
-                }
-            };
+            let (ggc_ok, voice_ok, stream_ok, cf_ok) = compute_hub_group_flags(rep);
             let mut lats: Vec<u64> = rep
                 .domains
                 .iter()
@@ -468,10 +455,10 @@ pub async fn maybe_auto_report_evolution_winner(
             (
                 rep.raw_success_ratio.clamp(0.0, 1.0),
                 med,
-                group_ok(&["youtube", "googlevideo", "ytimg"]),
-                group_ok(&["discord.media", "gateway.discord.gg"]),
-                group_ok(&["discord.com", "cdn.discordapp.com"]),
-                group_ok(&["cloudflare"]),
+                ggc_ok,
+                voice_ok,
+                stream_ok,
+                cf_ok,
             )
         } else {
             (fitness.clamp(0.0, 1.0), 120, true, true, true, true)
@@ -535,6 +522,112 @@ pub async fn maybe_auto_report_evolution_winner(
         )
         .await;
     }
+}
+
+pub(crate) fn compute_hub_group_flags(rep: &ScanReport) -> (bool, bool, bool, bool) {
+    let eval_group = |pred: &dyn Fn(&str) -> bool| -> bool {
+        let matched: Vec<_> = rep
+            .domains
+            .iter()
+            .filter(|d| pred(&d.host.to_ascii_lowercase()))
+            .collect();
+        if matched.is_empty() {
+            return true;
+        }
+        if matched
+            .iter()
+            .all(|d| matches!(d.status, DomainStatus::Ok | DomainStatus::NeedsTunnel))
+        {
+            return true;
+        }
+        let avg = matched.iter().map(|d| d.domain_score).sum::<f64>() / matched.len() as f64;
+        avg >= 0.85 && matched.iter().all(|d| d.domain_score >= 0.65)
+    };
+
+    let ggc_ok = eval_group(&|h| {
+        h.contains("youtube")
+            || h.contains("googlevideo")
+            || h.contains("ytimg")
+            || h.contains("ggpht")
+    });
+    let voice_ok = eval_group(&|h| {
+        h.contains("stun") || h.contains("gateway.discord.gg") || h == "discord.media"
+    });
+    let stream_ok = eval_group(&|h| {
+        h.starts_with("discord.media:")
+            || h.contains("discord.com")
+            || h.contains("cdn.discordapp.com")
+    });
+    let cf_ok = eval_group(&|h| h.contains("cloudflare"));
+
+    (ggc_ok, voice_ok, stream_ok, cf_ok)
+}
+
+/// Fetches Ed25519-verified Top-5 strategies for `isp_key` (with global fallback) to warm-start evolution.
+pub async fn fetch_hub_warm_start_genomes(
+    app_cfg: &AppConfig,
+    isp_key: &str,
+    audit: &AuditLogger,
+) -> Vec<StrategyGenome> {
+    let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
+    let asn = isp_key.split('_').next().unwrap_or("");
+    let url = if asn.starts_with("AS") && !asn.eq_ignore_ascii_case("AS00000") {
+        format!("{base}/api/top?asn={asn}&limit=5")
+    } else {
+        format!("{base}/api/top?limit=5")
+    };
+
+    let (st, headers, body) = match hub_http_with_timeout(&url, "GET", None, Duration::from_secs(3)).await {
+        Ok(r) => r,
+        Err(err) => {
+            audit.warn("hub_warm", &format!("skip err={err:#}"));
+            return Vec::new();
+        }
+    };
+    if st != 200 {
+        return Vec::new();
+    }
+    let Some(sig) = find_header(&headers, "X-ZeroDPI-Signature") else {
+        return Vec::new();
+    };
+    let pub_hdr = find_header(&headers, "X-ZeroDPI-PubKey").unwrap_or(OFFICIAL_HUB_PUBKEY_HEX);
+    if !pub_hdr.eq_ignore_ascii_case(OFFICIAL_HUB_PUBKEY_HEX)
+        || verify_hub_signature(&body, sig, OFFICIAL_HUB_PUBKEY_HEX).is_err()
+    {
+        audit.warn("hub_warm", "rejected_untrusted_signature");
+        return Vec::new();
+    }
+    let Ok(entries) = serde_json::from_slice::<Vec<HubRankedEntry>>(&body) else {
+        return Vec::new();
+    };
+    let mut genomes = Vec::with_capacity(entries.len());
+    for e in entries {
+        if let Ok(g) = StrategyGenome::from_share_code(&e.share_code) {
+            genomes.push(g);
+        }
+    }
+    audit.info(
+        "hub_warm",
+        &format!("loaded count={} asn={asn}", genomes.len()),
+    );
+    genomes
+}
+
+pub(crate) async fn check_hub_health(app_cfg: &AppConfig) -> Result<String> {
+    let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
+    let (st, _, body) = hub_http_with_timeout(
+        &format!("{base}/api/health"),
+        "GET",
+        None,
+        Duration::from_secs(3),
+    )
+    .await?;
+    if st != 200 {
+        bail!("{base} -> HTTP {st}");
+    }
+    let val: serde_json::Value = serde_json::from_slice(&body).context("invalid health json")?;
+    let ver = val["version"].as_str().unwrap_or("?");
+    Ok(format!("{base} (v{ver})"))
 }
 
 async fn hub_http(
@@ -739,5 +832,49 @@ mod tests {
         let (st2, _, body2) = parse_http_response(chunked).unwrap();
         assert_eq!(st2, 200);
         assert_eq!(body2, b"[{\"ok\":1}]");
+    }
+
+    #[test]
+    fn hub_group_flags_tolerance_and_failures() {
+        use super::compute_hub_group_flags;
+        use zerodpi_core::{DomainReport, DomainStatus, ScanReport};
+
+        let make_dom = |host: &str, status: DomainStatus, score: f64| DomainReport {
+            name: host.to_string(),
+            host: host.to_string(),
+            weight: 1.0,
+            status,
+            probes: vec![],
+            domain_score: score,
+            median_latency_ms: 100,
+        };
+        let make_rep = |domains: Vec<DomainReport>| ScanReport {
+            timestamp: String::new(),
+            interface_mode: "system".into(),
+            direct_if_index: None,
+            fitness: 0.9,
+            raw_success_ratio: 0.9,
+            latency_penalty: 0.0,
+            complexity_penalty: 0.0,
+            domains,
+            needs_tunnel: vec![],
+        };
+
+        // 1 slight partial among several OKs in YT GGC passes (>= 0.85 avg and >= 0.65 each),
+        // while Voice fails cleanly when stun fails (0.0).
+        let rep = make_rep(vec![
+            make_dom("www.youtube.com", DomainStatus::Ok, 1.0),
+            make_dom("i.ytimg.com", DomainStatus::Ok, 1.0),
+            make_dom("redirector.googlevideo.com", DomainStatus::Ok, 1.0),
+            make_dom("rr1.googlevideo.com", DomainStatus::PartialBypass, 0.75),
+            make_dom("stun.l.google.com:19302", DomainStatus::DpiBlocked, 0.0),
+            make_dom("discord.media:2053", DomainStatus::Ok, 1.0),
+            make_dom("cdnjs.cloudflare.com", DomainStatus::Ok, 1.0),
+        ]);
+        let (ggc, voice, stream, cf) = compute_hub_group_flags(&rep);
+        assert!(ggc);
+        assert!(!voice);
+        assert!(stream);
+        assert!(cf);
     }
 }

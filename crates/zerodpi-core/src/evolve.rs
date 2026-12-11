@@ -86,6 +86,15 @@ impl Rng64 {
 
 pub trait StrategyEvaluator {
     fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport;
+
+    /// Optional fast canary evaluation (e.g. 1 repeat on 2-3 key domains) for Successive Halving.
+    fn evaluate_canary(
+        &mut self,
+        _genome: &StrategyGenome,
+        _canary_targets: &[TargetSpec],
+    ) -> Option<ScanReport> {
+        None
+    }
 }
 
 /// Offline / dry-run evaluator modeling realistic DPI & 16KB freeze responses
@@ -336,12 +345,35 @@ pub fn build_initial_population(
     target_pop: usize,
     rng: &mut Rng64,
 ) -> Result<(Vec<StrategyGenome>, Vec<String>)> {
+    build_initial_population_with_seeds(zapret_dir, target_pop, rng, &[])
+}
+
+/// Same as [`build_initial_population`], prepending validated `extra_seeds` (e.g. Hub warm-start).
+pub fn build_initial_population_with_seeds(
+    zapret_dir: &Path,
+    target_pop: usize,
+    rng: &mut Rng64,
+    extra_seeds: &[StrategyGenome],
+) -> Result<(Vec<StrategyGenome>, Vec<String>)> {
     let lib = import_zapret_seeds(zapret_dir)?;
     let bin_dir = zapret_dir.join("bin");
     let payloads = lib.payloads;
 
     let mut seen_hashes = HashSet::new();
     let mut pop = Vec::new();
+
+    // 0. Prepend validated Hub warm-start seeds
+    for g in extra_seeds {
+        let mut repaired = g.clone();
+        for b in &mut repaired.branches {
+            repair_branch(b);
+        }
+        if repaired.validate(Some(&bin_dir)).is_ok()
+            && seen_hashes.insert(repaired.canonical_hash())
+        {
+            pop.push(repaired);
+        }
+    }
 
     // 1. Add ZeroDPI native preset genomes derived from best seed + native actions
     if let Some(base) = lib
@@ -570,6 +602,9 @@ fn mutate_branch(
                 vec![FoolingMode::DataNoAck],
             ];
             bp.fooling = f_choices[rng.gen_range(f_choices.len())].clone();
+            if bp.fooling.contains(&FoolingMode::BadSeq) {
+                bp.badseq_increment = Some([-10000, -66000, 1_000_000][rng.gen_range(3)]);
+            }
         }
         2 => {
             // Mutate split positions
@@ -674,6 +709,8 @@ pub fn repair_branch(bp: &mut BranchPolicy) {
     }
     if !bp.fooling.contains(&FoolingMode::BadSeq) {
         bp.badseq_increment = None;
+    } else if bp.badseq_increment.is_some_and(|v| v.abs() < 1000) {
+        bp.badseq_increment = Some(-10000);
     }
 
     let is_split_branch = bp.actions.iter().any(|a| {
@@ -761,6 +798,146 @@ pub enum EvolutionProgressEvent<'a> {
     },
 }
 
+/// Selects up to 3 representative high-weight targets (YouTube/GGC, Discord, Cloudflare)
+/// for fast Successive Halving canary screening when evaluating >= 6 total targets.
+pub fn select_canary_targets(targets: &[TargetSpec]) -> Vec<TargetSpec> {
+    if targets.len() < 6 {
+        return Vec::new();
+    }
+    let mut picked: Vec<TargetSpec> = Vec::with_capacity(3);
+    let mut used = HashSet::new();
+
+    let pick_best = |pred: &dyn Fn(&TargetSpec) -> bool,
+                     picked: &mut Vec<TargetSpec>,
+                     used: &mut HashSet<String>| {
+        if let Some(t) = targets
+            .iter()
+            .filter(|t| !used.contains(&format!("{}:{}", t.host, t.port)) && pred(t))
+            .max_by(|a, b| a.weight.total_cmp(&b.weight))
+        {
+            used.insert(format!("{}:{}", t.host, t.port));
+            picked.push(t.clone());
+        }
+    };
+
+    pick_best(
+        &|t| {
+            let h = t.host.to_ascii_lowercase();
+            h.contains("googlevideo") || h.contains("youtube")
+        },
+        &mut picked,
+        &mut used,
+    );
+    pick_best(
+        &|t| t.host.to_ascii_lowercase().contains("discord"),
+        &mut picked,
+        &mut used,
+    );
+    pick_best(
+        &|t| t.host.to_ascii_lowercase().contains("cloudflare"),
+        &mut picked,
+        &mut used,
+    );
+
+    if picked.len() < 3 {
+        let mut rem: Vec<&TargetSpec> = targets
+            .iter()
+            .filter(|t| !used.contains(&format!("{}:{}", t.host, t.port)))
+            .collect();
+        rem.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        for t in rem {
+            if picked.len() >= 3 {
+                break;
+            }
+            used.insert(format!("{}:{}", t.host, t.port));
+            picked.push(t.clone());
+        }
+    }
+    picked
+}
+
+/// Classifies a genome into a structural technique niche for MAP-Elites diversity preservation.
+pub fn classify_strategy_niche(genome: &StrategyGenome) -> &'static str {
+    let bp = genome
+        .branches
+        .iter()
+        .find(|b| b.enabled && b.branch == BranchKind::TcpGoogle)
+        .or_else(|| {
+            genome
+                .branches
+                .iter()
+                .find(|b| b.enabled && b.branch == BranchKind::TcpGeneral443)
+        })
+        .or_else(|| genome.branches.iter().find(|b| b.enabled));
+
+    let Some(b) = bp else {
+        return "multisplit";
+    };
+    if b.actions.contains(&DesyncAction::Hostfakesplit) {
+        "hostfakesplit"
+    } else if b.actions.contains(&DesyncAction::Multidisorder) {
+        "multidisorder"
+    } else if b.actions.contains(&DesyncAction::TlsRecordSplit) {
+        "tlsrec_split"
+    } else if b.seqovl.unwrap_or(0) > 0 {
+        "seqovl"
+    } else if b.actions.contains(&DesyncAction::Fakedsplit)
+        || b.actions.contains(&DesyncAction::Fakeddisorder)
+    {
+        "fakedsplit"
+    } else {
+        "multisplit"
+    }
+}
+
+fn select_diverse_top5(mut pool: Vec<RankedStrategy>) -> Vec<RankedStrategy> {
+    pool.sort_by(|a, b| {
+        b.fitness
+            .total_cmp(&a.fitness)
+            .then_with(|| a.complexity.cmp(&b.complexity))
+    });
+    if pool.len() <= 1 {
+        return pool;
+    }
+
+    let mut chosen = Vec::with_capacity(5);
+    let mut used_hashes = HashSet::new();
+    let mut used_niches = HashSet::new();
+
+    if let Some(first) = pool.first() {
+        used_hashes.insert(first.genome_hash.clone());
+        used_niches.insert(classify_strategy_niche(&first.genome));
+        chosen.push(first.clone());
+    }
+
+    for cand in &pool {
+        if chosen.len() >= 4 {
+            break;
+        }
+        let niche = classify_strategy_niche(&cand.genome);
+        if !used_hashes.contains(&cand.genome_hash) && used_niches.insert(niche) {
+            used_hashes.insert(cand.genome_hash.clone());
+            chosen.push(cand.clone());
+        }
+    }
+
+    for cand in pool {
+        if chosen.len() >= 5 {
+            break;
+        }
+        if used_hashes.insert(cand.genome_hash.clone()) {
+            chosen.push(cand);
+        }
+    }
+
+    chosen.sort_by(|a, b| {
+        b.fitness
+            .total_cmp(&a.fitness)
+            .then_with(|| a.complexity.cmp(&b.complexity))
+    });
+    chosen
+}
+
 /// Returns `true` only if a cached `ScanReport` covers every target in `targets`
 /// (preventing stale cache hits after `targets.yaml` or probe upgrades).
 pub fn cached_report_covers_targets(report: &ScanReport, targets: &[TargetSpec]) -> bool {
@@ -819,6 +996,37 @@ pub fn run_evolution_with_progress(
     seed_override: Option<u64>,
     audit: Option<&AuditLogger>,
     cancel_check: Option<&dyn Fn() -> bool>,
+    on_progress: Option<&mut dyn FnMut(EvolutionProgressEvent<'_>)>,
+) -> Result<EvolutionSummary> {
+    run_evolution_with_seeds(
+        app_cfg,
+        targets,
+        store,
+        evaluator,
+        isp_key,
+        pop_override,
+        gens_override,
+        seed_override,
+        &[],
+        audit,
+        cancel_check,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_evolution_with_seeds(
+    app_cfg: &AppConfig,
+    targets: &[TargetSpec],
+    store: &CacheStore,
+    evaluator: &mut dyn StrategyEvaluator,
+    isp_key: &str,
+    pop_override: Option<usize>,
+    gens_override: Option<usize>,
+    seed_override: Option<u64>,
+    extra_seeds: &[StrategyGenome],
+    audit: Option<&AuditLogger>,
+    cancel_check: Option<&dyn Fn() -> bool>,
     mut on_progress: Option<&mut dyn FnMut(EvolutionProgressEvent<'_>)>,
 ) -> Result<EvolutionSummary> {
     let evo = &app_cfg.evolution;
@@ -831,16 +1039,19 @@ pub fn run_evolution_with_progress(
     let bin_dir = app_cfg.zapret_dir.join("bin");
 
     let (mut current_genomes, payloads) =
-        build_initial_population(&app_cfg.zapret_dir, pop_size, &mut rng)?;
+        build_initial_population_with_seeds(&app_cfg.zapret_dir, pop_size, &mut rng, extra_seeds)?;
+    let canary_targets = select_canary_targets(targets);
 
     if let Some(log) = audit {
         log.info(
             "evolve",
             &format!(
-                "start isp={} pop={} max_gens={} sqlite_ver={}",
+                "start isp={} pop={} max_gens={} warm_seeds={} canary_targets={} sqlite_ver={}",
                 isp_key,
                 current_genomes.len(),
                 max_gens,
+                extra_seeds.len(),
+                canary_targets.len(),
                 store.sqlite_version()
             ),
         );
@@ -863,6 +1074,7 @@ pub fn run_evolution_with_progress(
     let mut stagnant_gens = 0usize;
     let mut early_stopped = false;
     let mut global_child_id = 1usize;
+    let mut map_elites: HashMap<&'static str, RankedStrategy> = HashMap::new();
 
     for generation in 1..=max_gens {
         if cancel_check.is_some_and(|f| f()) {
@@ -929,29 +1141,61 @@ pub fn run_evolution_with_progress(
                 });
                 (fit, sr, true)
             } else {
-                let report = evaluator.evaluate(g, targets);
-                if cancel_check.is_some_and(|f| f()) {
-                    cancelled = true;
-                    if let Some(cb) = on_progress.as_deref_mut() {
-                        cb(EvolutionProgressEvent::Cancelled { generation });
+                let canary_rejected = if canary_targets.len() >= 2 && best_seen_live > 0.55 {
+                    evaluator
+                        .evaluate_canary(g, &canary_targets)
+                        .filter(|rep| rep.raw_success_ratio < 0.45)
+                } else {
+                    None
+                };
+
+                if let Some(canary_rep) = canary_rejected {
+                    if cancel_check.is_some_and(|f| f()) {
+                        cancelled = true;
+                        if let Some(cb) = on_progress.as_deref_mut() {
+                            cb(EvolutionProgressEvent::Cancelled { generation });
+                        }
+                        break;
                     }
-                    break;
+                    gen_new += 1;
+                    let fit = (canary_rep.fitness * 0.5).max(0.0);
+                    let sr = canary_rep.raw_success_ratio;
+                    ranked.push(RankedStrategy {
+                        genome: g.clone(),
+                        genome_hash: hash.clone(),
+                        isp_key: isp_key.to_string(),
+                        fitness: fit,
+                        success_ratio: sr,
+                        complexity: g.complexity_score(),
+                        evaluated_at_unix: chrono::Utc::now().timestamp(),
+                        report: canary_rep,
+                    });
+                    (fit, sr, false)
+                } else {
+                    let report = evaluator.evaluate(g, targets);
+                    if cancel_check.is_some_and(|f| f()) {
+                        cancelled = true;
+                        if let Some(cb) = on_progress.as_deref_mut() {
+                            cb(EvolutionProgressEvent::Cancelled { generation });
+                        }
+                        break;
+                    }
+                    store.save_evaluation(g, isp_key, &report)?;
+                    gen_new += 1;
+                    let fit = report.fitness;
+                    let sr = report.raw_success_ratio;
+                    ranked.push(RankedStrategy {
+                        genome: g.clone(),
+                        genome_hash: hash.clone(),
+                        isp_key: isp_key.to_string(),
+                        fitness: report.fitness,
+                        success_ratio: report.raw_success_ratio,
+                        complexity: g.complexity_score(),
+                        evaluated_at_unix: chrono::Utc::now().timestamp(),
+                        report,
+                    });
+                    (fit, sr, false)
                 }
-                store.save_evaluation(g, isp_key, &report)?;
-                gen_new += 1;
-                let fit = report.fitness;
-                let sr = report.raw_success_ratio;
-                ranked.push(RankedStrategy {
-                    genome: g.clone(),
-                    genome_hash: hash.clone(),
-                    isp_key: isp_key.to_string(),
-                    fitness: report.fitness,
-                    success_ratio: report.raw_success_ratio,
-                    complexity: g.complexity_score(),
-                    evaluated_at_unix: chrono::Utc::now().timestamp(),
-                    report,
-                });
-                (fit, sr, false)
             };
 
             best_seen_live = best_seen_live.max(fitness);
@@ -988,6 +1232,17 @@ pub fn run_evolution_with_progress(
                 .total_cmp(&a.fitness)
                 .then_with(|| a.complexity.cmp(&b.complexity))
         });
+
+        for cand in &ranked {
+            let niche = classify_strategy_niche(&cand.genome);
+            let replace = match map_elites.get(niche) {
+                Some(prev) => cand.fitness > prev.fitness + 1e-6,
+                None => true,
+            };
+            if replace {
+                map_elites.insert(niche, cand.clone());
+            }
+        }
 
         total_cache_hits += gen_hits;
         total_new_evals += gen_new;
@@ -1042,12 +1297,25 @@ pub fn run_evolution_with_progress(
             break;
         }
 
-        // Produce next generation: elitism + tournament selection + branch crossover + mutation
+        // Produce next generation: elitism + MAP-Elites niche champions + tournament + crossover + mutation
         let mut next_gen = Vec::with_capacity(pop_size);
         let mut seen = HashSet::new();
         for elite in ranked.iter().take(evo.elitism_count.min(ranked.len())) {
             if seen.insert(elite.genome_hash.clone()) {
                 next_gen.push(elite.genome.clone());
+            }
+        }
+        let mut niches: Vec<(&'static str, &RankedStrategy)> =
+            map_elites.iter().map(|(&k, v)| (k, v)).collect();
+        niches.sort_by(|a, b| b.1.fitness.total_cmp(&a.1.fitness));
+        for (_, niche_champ) in niches {
+            if next_gen.len() >= pop_size {
+                break;
+            }
+            if niche_champ.genome.validate(Some(&bin_dir)).is_ok()
+                && seen.insert(niche_champ.genome_hash.clone())
+            {
+                next_gen.push(niche_champ.genome.clone());
             }
         }
 
@@ -1072,7 +1340,17 @@ pub fn run_evolution_with_progress(
         current_genomes = next_gen;
     }
 
-    let top5 = store.top_strategies(isp_key, 5)?;
+    let mut pool = store.top_strategies(isp_key, 200)?;
+    let mut pool_hashes: HashSet<String> =
+        pool.iter().map(|r| r.genome_hash.clone()).collect();
+    for (_, item) in map_elites {
+        if cached_report_covers_targets(&item.report, targets)
+            && pool_hashes.insert(item.genome_hash.clone())
+        {
+            pool.push(item);
+        }
+    }
+    let top5 = select_diverse_top5(pool);
     let needs_tunnel = top5
         .first()
         .map(|t| t.report.needs_tunnel.clone())

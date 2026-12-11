@@ -27,6 +27,9 @@ ZeroDPI работает **сразу из коробки** — даже есл�
 ## PRO CLI-режим
 Через `ZeroDPI.bat <команда>` или `zerodpi.exe <команда>`:
 - `zerodpi scan [--iface system|direct] [--repeats 3] [--json]`
+- `zerodpi test <domain> [--repeats 2]`
+- `zerodpi doctor`
+- `zerodpi export-tunnel [--format happ|singbox|txt] [-o file]`
 - `zerodpi seeds --validate`
 - `zerodpi engine-check --benchmark-packets 10000`
 - `zerodpi evolve [--pop 24] [--gens 8] [--dry-run]`

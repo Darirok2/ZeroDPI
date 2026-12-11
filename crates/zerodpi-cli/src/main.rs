@@ -20,7 +20,7 @@ use zerodpi_core::{
     EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict, ReportContext, ScanProgressEvent,
     ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig, append_local_youtube_ggc_targets,
     current_memory_stats, detect_isp_key, generate_html_report, run_evolution_with_progress,
-    run_scan_with_progress,
+    run_evolution_with_seeds, run_scan_with_progress,
 };
 use progress::{
     EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_line,
@@ -189,6 +189,32 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Probe a single domain (TLS 1.2/1.3, H2/64KB, QUIC) to diagnose OK vs DPI vs IP-block
+    Test {
+        host: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        repeats: usize,
+    },
+    /// Check system environment for WinDivert, conflicting DPI tools, VPN/DNS & Riot safety
+    Doctor {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+    },
+    /// Export `needs_tunnel` IP-blocked domains for Happ / sing-box split-tunnel rules
+    ExportTunnel {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        isp: Option<String>,
+        #[arg(long, default_value = "happ")]
+        format: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Stop/disable ZeroDPI and restore original `zapret` service configuration from backup
     Rollback {
         timestamp: Option<String>,
@@ -310,10 +336,23 @@ enum HubAction {
 
 #[cfg(windows)]
 fn enable_utf8_console() {
-    use windows_sys::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+    };
     unsafe {
         let _ = SetConsoleCP(65001);
         let _ = SetConsoleOutputCP(65001);
+        for std_id in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let h = GetStdHandle(std_id);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                let mut mode = 0u32;
+                if GetConsoleMode(h, &mut mode) != 0 {
+                    let _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                }
+            }
+        }
     }
 }
 
@@ -383,6 +422,9 @@ async fn main() -> Result<()> {
         Commands::Import { .. } => "import",
         Commands::Hub { .. } => "hub",
         Commands::CheckUpdate { .. } => "check-update",
+        Commands::Test { .. } => "test",
+        Commands::Doctor { .. } => "doctor",
+        Commands::ExportTunnel { .. } => "export-tunnel",
         Commands::Rollback { .. } => "rollback",
         Commands::UninstallService { .. } => "uninstall-service",
         Commands::RunPolicy { .. } => "run-policy",
@@ -981,6 +1023,34 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Test {
+            host,
+            config,
+            repeats,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_test_domain_command(&host, &app_cfg, repeats, &audit).await?;
+        }
+        Commands::Doctor { config } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_doctor_command(&app_cfg, &audit).await?;
+        }
+        Commands::ExportTunnel {
+            config,
+            db,
+            isp,
+            format,
+            output,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_export_tunnel_command(
+                &app_cfg,
+                db.as_deref(),
+                isp.as_deref(),
+                &format,
+                output.as_deref(),
+            )?;
+        }
         Commands::Watchdog { .. } => unreachable!(),
     }
 
@@ -1062,6 +1132,35 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
             })
         })
     }
+
+    fn evaluate_canary(
+        &mut self,
+        genome: &StrategyGenome,
+        canary_targets: &[TargetSpec],
+    ) -> Option<ScanReport> {
+        if let Ok(compiled) = CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
+            self.hot_swap.swap(Arc::new(compiled));
+        }
+        let cfg = self.app_cfg.clone();
+        let t = canary_targets.to_vec();
+        let complexity = genome.complexity_score();
+        let rep = tokio::task::block_in_place(|| {
+            self.rt_handle.block_on(async move {
+                run_scan_with_progress(
+                    &cfg,
+                    &t,
+                    complexity,
+                    None,
+                    Some(1),
+                    None,
+                    Some(&is_ctrl_cancelled),
+                    None,
+                )
+                .await
+            })
+        });
+        Some(rep)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1136,6 +1235,18 @@ pub(crate) async fn run_live_evolution(
     let worker = std::thread::spawn(move || worker_api.run_loop(worker_handle, &worker_stop, &worker_swap));
 
     let isp_key = detect_isp_key(app_cfg.storage.offline_asn, isp_override).await;
+    let warm_seeds = if !no_hub_report {
+        let seeds = hub_client::fetch_hub_warm_start_genomes(app_cfg, &isp_key, audit).await;
+        if !seeds.is_empty() && !json {
+            status_line(&format!(
+                "[Hub] Warm-Start: добавлено {} проверенных стратегий для {isp_key}",
+                seeds.len()
+            ));
+        }
+        seeds
+    } else {
+        Vec::new()
+    };
     let current_label = Arc::new(Mutex::new("Инициализация".to_string()));
     let mut eval = LiveWinDivertEvaluator {
         app_cfg: app_cfg.clone(),
@@ -1146,7 +1257,7 @@ pub(crate) async fn run_live_evolution(
     };
 
     let res = if json {
-        run_evolution_with_progress(
+        run_evolution_with_seeds(
             app_cfg,
             targets,
             store,
@@ -1155,6 +1266,7 @@ pub(crate) async fn run_live_evolution(
             pop,
             gens,
             seed,
+            &warm_seeds,
             Some(audit),
             Some(&is_ctrl_cancelled),
             None,
@@ -1162,7 +1274,7 @@ pub(crate) async fn run_live_evolution(
     } else {
         let mut printer = EvolutionProgressPrinter::new(Some(current_label));
         let mut cb = |ev: EvolutionProgressEvent<'_>| printer.on_event(ev);
-        run_evolution_with_progress(
+        run_evolution_with_seeds(
             app_cfg,
             targets,
             store,
@@ -1171,6 +1283,7 @@ pub(crate) async fn run_live_evolution(
             pop,
             gens,
             seed,
+            &warm_seeds,
             Some(audit),
             Some(&is_ctrl_cancelled),
             Some(&mut cb),
@@ -1490,10 +1603,10 @@ pub(crate) fn print_scan_report(report: &ScanReport, cfg: &AppConfig, repeats: u
     );
     println!();
     println!(
-        "{:<28} {:<9} {:<9} {:<17} {:<9} {:>7} {:<12}",
+        "{:<28} {:<9} {:<9} {:<20} {:<9} {:>7} {:<12}",
         "Host", "TLS1.2", "TLS1.3", "H2/64KB", "QUIC", "Med(ms)", "Status"
     );
-    println!("{}", "-".repeat(97));
+    println!("{}", "-".repeat(100));
 
     for d in &report.domains {
         let tls12 = find_badge(d, ProbeProtocol::Tls12);
@@ -1501,7 +1614,7 @@ pub(crate) fn print_scan_report(report: &ScanReport, cfg: &AppConfig, repeats: u
         let h2 = format_h2_cell(d);
         let quic = find_badge(d, ProbeProtocol::Quic);
         println!(
-            "{:<28} {:<9} {:<9} {:<17} {:<9} {:>7} {:<12}",
+            "{:<28} {:<9} {:<9} {:<20} {:<9} {:>7} {:<12}",
             truncate(&d.host, 27),
             tls12,
             tls13,
@@ -1544,7 +1657,18 @@ fn format_h2_cell(d: &DomainReport) -> String {
         None => "-".to_string(),
         Some(p) => {
             if p.verdict == ProbeVerdict::Ok {
-                format!("OK({}B)", p.median_bytes_read)
+                if p.median_bytes_read >= 16_384 && p.median_latency_ms > 0 {
+                    let kb = p.median_bytes_read / 1024;
+                    let kbps = (p.median_bytes_read as f64 / 1024.0)
+                        / (p.median_latency_ms as f64 / 1000.0);
+                    if kbps >= 1024.0 {
+                        format!("OK({kb}KB {:.1}MB/s)", kbps / 1024.0)
+                    } else {
+                        format!("OK({kb}KB {:.0}KB/s)", kbps)
+                    }
+                } else {
+                    format!("OK({}B)", p.median_bytes_read)
+                }
             } else {
                 format!("{}({}B)", p.verdict.badge(), p.median_bytes_read)
             }
@@ -1863,4 +1987,238 @@ fn summarize_genome_techniques(genome: &StrategyGenome) -> String {
         })
         .collect();
     format!("{} (r={})", acts.join("+"), b.repeats)
+}
+
+pub(crate) fn clean_domain_and_port(raw: &str) -> Result<(String, u16)> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest;
+    }
+    let host_port = s.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        bail!("Укажите корректный домен (например: twitch.tv)");
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.contains(']')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return Ok((h.to_ascii_lowercase(), port));
+    }
+    Ok((host_port.to_ascii_lowercase(), 443))
+}
+
+pub(crate) async fn run_test_domain_command(
+    host_raw: &str,
+    app_cfg: &AppConfig,
+    repeats: usize,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let (host, port) = clean_domain_and_port(host_raw)?;
+    let target = TargetSpec {
+        name: format!("Custom ({host})"),
+        host: host.clone(),
+        port,
+        path: "/".to_string(),
+        weight: 1.0,
+        tls12: true,
+        tls13: true,
+        http2: true,
+        bulk_64kb: true,
+        quic: true,
+        discord_udp: false,
+    };
+    let actual_repeats = repeats.max(1);
+    let mut printer = ScanProgressPrinter::new_full();
+    let mut cb = |ev: ScanProgressEvent<'_>| printer.on_event(ev);
+    let report = run_scan_with_progress(
+        app_cfg,
+        &[target],
+        0,
+        None,
+        Some(actual_repeats),
+        Some(audit),
+        None,
+        Some(&mut cb),
+    )
+    .await;
+    printer.finish();
+    println!();
+    print_scan_report(&report, app_cfg, actual_repeats);
+
+    if let Some(d) = report.domains.first() {
+        println!();
+        match d.status {
+            zerodpi_core::DomainStatus::Ok => {
+                println!("[Вердикт] {host} открывается стабильно (прямой обход/сеть ОК).");
+            }
+            zerodpi_core::DomainStatus::NeedsTunnel => {
+                println!(
+                    "[Вердикт] {host} недоступен напрямую (жёсткий IP-блок / недоступен). DPI-обход не поможет — добавьте домен в Happ / VPN (`zerodpi export-tunnel`)."
+                );
+            }
+            _ => {
+                println!(
+                    "[Вердикт] На {host} обнаружена блокировка DPI ({}). Добавьте домен в `lists\\list-general-user.txt` (пункт [D] -> [3] в меню) или запустите `zerodpi evolve`.",
+                    d.status.label()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
+    use zerodpi_core::DomainStatus;
+
+    let admin = is_elevated_admin();
+    let zd_run = query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false);
+    let zap_run = query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+    let conflict_procs = win::process::find_running_processes(&[
+        "winws.exe".to_string(),
+        "winws2.exe".to_string(),
+        "goodbyedpi.exe".to_string(),
+    ]);
+    let games = win::process::find_running_processes(&app_cfg.safety.blocked_game_processes);
+
+    println!("=== ZeroDPI Doctor (Диагностика среды) ===");
+    println!(
+        "{:<7} Права Администратора: {}",
+        if admin { "[OK]" } else { "[WARN]" },
+        if admin {
+            "Да"
+        } else {
+            "Нет (для WinDivert и служб нужен запуск от Админа)"
+        }
+    );
+
+    if zd_run && zap_run {
+        println!("[FAIL] Конфликт служб: одновременно запущены `ZeroDPI` и `zapret`!");
+    } else if !conflict_procs.is_empty() && zd_run {
+        println!(
+            "[WARN] Помимо службы `ZeroDPI` найдены процессы: {}",
+            conflict_procs.join(", ")
+        );
+    } else {
+        println!(
+            "[OK]   Службы DPI без конфликтов (ZeroDPI={}, zapret={})",
+            if zd_run { "RUN" } else { "STOP" },
+            if zap_run { "RUN" } else { "STOP" }
+        );
+    }
+
+    match find_windivert_dll(app_cfg) {
+        Ok(dll) => match WinDivertApi::load(&dll) {
+            Ok(api) => {
+                let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+                match api.compile_filter_dry_run(&filter) {
+                    Ok(_) => println!("[OK]   WinDivert.dll ({}) + фильтр скомпилирован", dll.display()),
+                    Err(e) => println!("[FAIL] Ошибка компиляции фильтра WinDivert: {e:#}"),
+                }
+            }
+            Err(e) => println!("[FAIL] Не удалось загрузить {}: {e:#}", dll.display()),
+        },
+        Err(e) => println!("[FAIL] {e:#}"),
+    }
+
+    let gf = app_cfg.safety.game_filter_locked_port;
+    println!(
+        "{:<7} Безопасность игр: GameFilter={gf} зафиксирован | процессы Riot: {}",
+        if gf == 12 && games.is_empty() {
+            "[OK]"
+        } else {
+            "[WARN]"
+        },
+        if games.is_empty() {
+            "чисто".to_string()
+        } else {
+            games.join(", ")
+        }
+    );
+
+    match hub_client::check_hub_health(app_cfg).await {
+        Ok(info) => println!("[OK]   ZeroDPI Hub доступен: {info}"),
+        Err(e) => println!("[WARN] ZeroDPI Hub недоступен: {e:#}"),
+    }
+
+    match updater::check_for_updates(std::time::Duration::from_secs(3)).await {
+        updater::UpdateStatus::UpToDate { current, latest } => {
+            println!("[OK]   Версия ZeroDPI актуальна: v{current} (GitHub: v{latest})");
+        }
+        updater::UpdateStatus::UpdateAvailable {
+            current,
+            latest,
+            release_url,
+        } => {
+            println!(
+                "[WARN] Доступно обновление: v{latest} (текущая v{current}) -> {release_url}"
+            );
+        }
+        updater::UpdateStatus::Failed { current, error } => {
+            println!("[WARN] GitHub check-update для v{current} не удался: {error}");
+        }
+    }
+
+    let _ = DomainStatus::Ok;
+    audit.info(
+        "doctor",
+        &format!("admin={admin} zd_run={zd_run} zap_run={zap_run}"),
+    );
+    Ok(())
+}
+
+pub(crate) fn run_export_tunnel_command(
+    app_cfg: &AppConfig,
+    db: Option<&Path>,
+    isp_override: Option<&str>,
+    format: &str,
+    output: Option<&Path>,
+) -> Result<()> {
+    let db_path = db.unwrap_or(&app_cfg.storage.cache_db_path);
+    let store = CacheStore::open(db_path)?;
+    let isp_key = match isp_override {
+        Some(s) => s.to_string(),
+        None => store
+            .latest_real_isp_key()?
+            .unwrap_or_else(|| "dryrun-sim".to_string()),
+    };
+
+    let mut domains = Vec::<String>::new();
+    let top = store.top_strategies(&isp_key, 5)?;
+    for item in top {
+        for h in item.report.needs_tunnel {
+            if !domains.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+                domains.push(h);
+            }
+        }
+    }
+
+    let content = match format.trim().to_ascii_lowercase().as_str() {
+        "txt" | "plain" => domains.join("\n"),
+        "happ" | "singbox" | "sing-box" | "json" => {
+            serde_json::to_string_pretty(&serde_json::json!({
+                "isp": isp_key,
+                "domain_suffix": domains,
+            }))?
+        }
+        other => bail!("Неизвестный формат '{other}'. Используйте: happ | singbox | txt"),
+    };
+
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, &content)?;
+        println!(
+            "Экспортировано {} доменов needs_tunnel ({format}) -> {}",
+            domains.len(),
+            out_path.display()
+        );
+    } else {
+        println!("{content}");
+    }
+    Ok(())
 }

@@ -48,19 +48,46 @@ pub fn status_step_done(msg: &str) {
     let _ = err.flush();
 }
 
+#[cfg(windows)]
+fn console_width() -> usize {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE,
+    };
+    unsafe {
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return 80;
+        }
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+        if GetConsoleScreenBufferInfo(h, &mut info) != 0 {
+            let w = (info.srWindow.Right - info.srWindow.Left + 1) as isize;
+            if w > 0 {
+                return (w as usize).max(40);
+            }
+        }
+        80
+    }
+}
+
+#[cfg(not(windows))]
+fn console_width() -> usize {
+    80
+}
+
 fn write_inline(last_len: &mut usize, text: &str) {
-    let cur_chars = text.chars().count();
-    let pad = last_len.saturating_sub(cur_chars);
+    let max_cols = console_width().saturating_sub(1).max(30);
+    let clipped = truncate_chars(text, max_cols);
     let mut err = io::stderr();
-    let _ = write!(err, "\r{text}{}", " ".repeat(pad));
+    let _ = write!(err, "\r\x1b[2K{clipped}");
     let _ = err.flush();
-    *last_len = cur_chars;
+    *last_len = clipped.chars().count();
 }
 
 pub fn clear_inline_raw(last_len: &mut usize) {
     if *last_len > 0 {
         let mut err = io::stderr();
-        let _ = write!(err, "\r{}\r", " ".repeat(*last_len));
+        let _ = write!(err, "\r\x1b[2K");
         let _ = err.flush();
         *last_len = 0;
     }

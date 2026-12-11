@@ -1,19 +1,20 @@
 //! Interactive user-friendly wizard mode (`zerodpi.exe` / `ZeroDPI.bat`),
 //! while keeping every PRO CLI subcommand 100% non-interactive and intact.
 
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvolutionProgressEvent,
     ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets,
     detect_isp_key, generate_html_report, run_evolution_with_progress, run_scan_with_progress,
     set_hub_auto_report,
 };
-use zerodpi_engine::import_zapret_seeds;
+use zerodpi_engine::{StrategyGenome, import_zapret_seeds};
 
 use crate::backup::{
     create_backup, execute_rollback, find_latest_original_zapret_backup, list_backups,
@@ -33,8 +34,9 @@ use crate::win::scm::{
     stop_service,
 };
 use crate::{
-    current_active_strategy_pair, print_evolution_summary, print_scan_report, run_apply_command,
-    run_live_evolution,
+    clean_domain_and_port, current_active_strategy_pair, print_evolution_summary,
+    print_scan_report, run_apply_command, run_doctor_command, run_export_tunnel_command,
+    run_live_evolution, run_test_domain_command,
 };
 
 pub async fn run_wizard(
@@ -82,7 +84,23 @@ pub async fn run_wizard(
         print_status_banner(&app_cfg, Path::new("backups"), update_status.as_ref());
         print_menu(app_cfg.hub.auto_report);
 
-        let input = prompt_line("Выберите действие [0-9, U]: ")?;
+        let input = prompt_line("Выберите действие [0-9, I, D, U]: ")?;
+        if is_import_shortcut(&input) {
+            audit.info("wizard", "menu_choice=import");
+            if let Err(err) = handle_import_share_code(&app_cfg, audit).await {
+                audit.error("wizard", &format!("import_err: {err:#}"));
+                eprintln!("\n[Ошибка импорта] {err:#}");
+            }
+            continue;
+        }
+        if is_tools_shortcut(&input) {
+            audit.info("wizard", "menu_choice=tools");
+            if let Err(err) = handle_tools_submenu(&app_cfg, audit).await {
+                audit.error("wizard", &format!("tools_err: {err:#}"));
+                eprintln!("\n[Ошибка] {err:#}");
+            }
+            continue;
+        }
         if is_update_shortcut(&input) {
             audit.info("wizard", "menu_choice=update");
             status_inline_step("\n[U] Проверка обновлений ZeroDPI на GitHub Releases...");
@@ -132,7 +150,7 @@ pub async fn run_wizard(
             continue;
         }
         let Some(choice) = parse_menu_choice(&input) else {
-            println!("Неизвестный пункт '{input}'. Введите 0-9 или U.");
+            println!("Неизвестный пункт '{input}'. Введите 0-9, I, D или U.");
             continue;
         };
 
@@ -409,6 +427,8 @@ fn print_menu(auto_report: bool) {
         "  [9] Автоотправка отчётов на Hub: {} (переключить)",
         if auto_report { "ВКЛ" } else { "ВЫКЛ" }
     );
+    println!("  [I] Импортировать стратегию от друга / с сайта (zdpi1:...)");
+    println!("  [D] Инструменты: Doctor, тест сайта, свои списки, экспорт в Happ");
     println!("  [U] Проверить обновления / открыть страницу скачивания");
     println!("  [0] Выход");
     println!("------------------------------------------------------------------------");
@@ -929,9 +949,145 @@ pub fn is_update_shortcut(input: &str) -> bool {
     matches!(input.trim(), "u" | "U" | "г" | "Г")
 }
 
+pub fn is_import_shortcut(input: &str) -> bool {
+    matches!(input.trim(), "i" | "I" | "ш" | "Ш")
+}
+
+pub fn is_tools_shortcut(input: &str) -> bool {
+    matches!(input.trim(), "d" | "D" | "в" | "В")
+}
+
+async fn handle_import_share_code(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
+    let raw = prompt_line("\nВставьте код стратегии (zdpi1:...): ")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        println!("Импорт отменён.");
+        return Ok(());
+    }
+    let genome = StrategyGenome::from_share_code(trimmed)
+        .map_err(|e| anyhow::anyhow!("Некорректный код стратегии: {e}"))?;
+    let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
+    store.upsert_strategy(&genome)?;
+    let hash12: String = genome.canonical_hash().chars().take(12).collect();
+    audit.info("wizard_import", &format!("name={} hash={hash12}", genome.name));
+    println!(
+        "\n[OK] Стратегия '{}' ({hash12}, веток: {}, сложность: {}) сохранена в кэш.",
+        genome.name,
+        genome.branches.len(),
+        genome.complexity_score()
+    );
+
+    if is_elevated_admin() {
+        let apply_now = prompt_line(&format!(
+            "Установить/обновить службу ZeroDPI со стратегией '{}' прямо сейчас? [y/N]: ",
+            genome.name
+        ))?;
+        if parse_yes_no(&apply_now, false) {
+            run_apply_command(
+                app_cfg,
+                &app_cfg.storage.cache_db_path,
+                Path::new("backups"),
+                &hash12,
+                true,
+                false,
+                None,
+                true,
+                audit,
+            )
+            .await?;
+        }
+    } else {
+        println!(
+            "Чтобы применить стратегию к системе, запустите ZeroDPI от Администратора (пункт [3] или `zerodpi apply {hash12} --apply`)."
+        );
+    }
+    Ok(())
+}
+
+async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
+    loop {
+        println!("\n--- Инструменты и обслуживание ---");
+        println!("  [1] Doctor — диагностика конфликтов (zapret, WinDivert, Hub, игры)");
+        println!("  [2] Проверить конкретный сайт (zerodpi test <домен>)");
+        println!("  [3] Добавить сайт в свой список обхода (lists\\list-general-user.txt)");
+        println!("  [4] Добавить сайт в исключения (lists\\list-exclude-user.txt)");
+        println!("  [5] Экспорт заблокированных по IP (needs_tunnel) для Happ / sing-box");
+        println!("  [0] Назад в главное меню");
+        let sub = prompt_line("Выбор [0-5]: ")?;
+        match sub.trim() {
+            "0" | "" => break,
+            "1" => run_doctor_command(app_cfg, audit).await?,
+            "2" => {
+                let dom = prompt_line("Введите домен (например, twitch.tv): ")?;
+                if !dom.trim().is_empty() {
+                    run_test_domain_command(&dom, app_cfg, 2, audit).await?;
+                }
+            }
+            "3" => {
+                let dom = prompt_line("Добавить домен в list-general-user.txt: ")?;
+                if !dom.trim().is_empty() {
+                    match append_user_hostlist_domain(&app_cfg.zapret_dir, "list-general-user.txt", &dom)? {
+                        true => println!("[OK] Домен добавлен. При следующем запуске/перезапуске службы будет обходиться."),
+                        false => println!("[INFO] Этот домен уже есть в списке."),
+                    }
+                }
+            }
+            "4" => {
+                let dom = prompt_line("Добавить домен в list-exclude-user.txt: ")?;
+                if !dom.trim().is_empty() {
+                    match append_user_hostlist_domain(&app_cfg.zapret_dir, "list-exclude-user.txt", &dom)? {
+                        true => println!("[OK] Домен добавлен в исключения."),
+                        false => println!("[INFO] Этот домен уже есть в исключениях."),
+                    }
+                }
+            }
+            "5" => {
+                let fmt = prompt_line("Формат [happ / singbox / txt, Enter=happ]: ")?;
+                let fmt_use = if fmt.trim().is_empty() { "happ" } else { fmt.trim() };
+                run_export_tunnel_command(app_cfg, None, None, fmt_use, None)?;
+            }
+            other => println!("Неизвестный пункт '{other}'."),
+        }
+    }
+    Ok(())
+}
+
+/// Appends a cleaned domain to `zapret_dir/lists/<filename>` without duplicating or deleting existing entries.
+pub fn append_user_hostlist_domain(
+    zapret_dir: &Path,
+    filename: &str,
+    domain_raw: &str,
+) -> Result<bool> {
+    let (host, _) = clean_domain_and_port(domain_raw)?;
+    if host.contains(char::is_whitespace) {
+        bail!("Некорректное имя домена: '{host}'");
+    }
+    let lists_dir = zapret_dir.join("lists");
+    fs::create_dir_all(&lists_dir)?;
+    let path = lists_dir.join(filename);
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    if existing
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case(&host))
+    {
+        return Ok(false);
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&host);
+    updated.push('\n');
+    fs::write(&path, updated)?;
+    Ok(true)
+}
+
 pub fn format_pro_cheatsheet() -> &'static str {
     "=== ZeroDPI PRO CLI Режим ===\n\
      zerodpi scan [--iface system|direct] [--repeats 3] [--json] [--no-hub-report]\n\
+     zerodpi test <domain> [--repeats 2]\n\
+     zerodpi doctor\n\
+     zerodpi export-tunnel [--format happ|singbox|txt] [-o file]\n\
      zerodpi seeds --validate\n\
      zerodpi engine-check --benchmark-packets 10000\n\
      zerodpi evolve [--pop 24] [--gens 8] [--dry-run] [--no-hub-report]\n\
@@ -980,6 +1136,27 @@ mod tests {
         assert!(is_update_shortcut("г"));
         assert!(!is_update_shortcut("9"));
         assert!(!is_update_shortcut(""));
+        assert!(is_import_shortcut("i"));
+        assert!(is_import_shortcut("Ш"));
+        assert!(is_tools_shortcut("d"));
+        assert!(is_tools_shortcut("В"));
+    }
+
+    #[test]
+    fn test_append_user_hostlist_domain_preserves_existing_and_dedups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lists = dir.path().join("lists");
+        fs::create_dir_all(&lists).unwrap();
+        let file = lists.join("list-exclude-user.txt");
+        fs::write(&file, "riotgames.com\nplayvalorant.com\n").unwrap();
+
+        assert!(append_user_hostlist_domain(dir.path(), "list-exclude-user.txt", "https://Example.COM/path").unwrap());
+        assert!(!append_user_hostlist_domain(dir.path(), "list-exclude-user.txt", "example.com").unwrap());
+
+        let content = fs::read_to_string(&file).unwrap();
+        assert!(content.contains("riotgames.com"));
+        assert!(content.contains("playvalorant.com"));
+        assert!(content.contains("example.com"));
     }
 
     #[test]
@@ -987,6 +1164,9 @@ mod tests {
         let cs = format_pro_cheatsheet();
         for cmd in [
             "scan",
+            "test",
+            "doctor",
+            "export-tunnel",
             "seeds",
             "engine-check",
             "evolve",

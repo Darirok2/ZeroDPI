@@ -366,3 +366,198 @@ fn test_cached_report_covers_targets_invalidates_stale_target_set() {
     );
     assert!(cached_report_covers_targets(&report_new, &new_targets));
 }
+
+#[test]
+fn test_badseq_repair_clamps_small_increment() {
+    use zerodpi_core::evolve::repair_branch;
+    use zerodpi_engine::FoolingMode;
+
+    let mut bp = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+        fooling: vec![FoolingMode::BadSeq],
+        badseq_increment: Some(2),
+        repeats: 4,
+        ..Default::default()
+    };
+    repair_branch(&mut bp);
+    assert_eq!(bp.badseq_increment, Some(-10000));
+}
+
+#[test]
+fn test_select_canary_targets_and_niche_diversity() {
+    use zerodpi_core::evolve::{classify_strategy_niche, select_canary_targets};
+    use zerodpi_core::TargetSpec;
+
+    let mut ts = Vec::new();
+    for (name, host, w) in [
+        ("YT Web", "www.youtube.com", 1.5),
+        ("YT GGC", "rr1---sn-4g5ednsz.googlevideo.com", 2.0),
+        ("YT API", "youtubei.googleapis.com", 1.3),
+        ("Discord", "discord.com", 1.5),
+        ("Discord CDN", "cdn.discordapp.com", 1.2),
+        ("CF CDN", "cdnjs.cloudflare.com", 1.0),
+    ] {
+        ts.push(TargetSpec {
+            name: name.into(),
+            host: host.into(),
+            port: 443,
+            path: "/".into(),
+            weight: w,
+            tls12: true,
+            tls13: true,
+            http2: true,
+            bulk_64kb: false,
+            quic: false,
+            discord_udp: false,
+        });
+    }
+    let can = select_canary_targets(&ts);
+    assert_eq!(can.len(), 3);
+    assert_eq!(can[0].host, "rr1---sn-4g5ednsz.googlevideo.com");
+    assert_eq!(can[1].host, "discord.com");
+    assert_eq!(can[2].host, "cdnjs.cloudflare.com");
+
+    let g_hf = StrategyGenome {
+        id: "hf".into(),
+        name: "hf".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+            ..Default::default()
+        }],
+    };
+    let g_md = StrategyGenome {
+        id: "md".into(),
+        name: "md".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Multidisorder],
+            ..Default::default()
+        }],
+    };
+    assert_eq!(classify_strategy_niche(&g_hf), "hostfakesplit");
+    assert_eq!(classify_strategy_niche(&g_md), "multidisorder");
+}
+
+#[test]
+fn test_canary_early_rejection_skips_full_eval_and_cache() {
+    struct CanaryRejectEval {
+        full_calls: usize,
+        canary_calls: usize,
+    }
+    impl StrategyEvaluator for CanaryRejectEval {
+        fn evaluate_canary(
+            &mut self,
+            genome: &StrategyGenome,
+            canary_targets: &[zerodpi_core::TargetSpec],
+        ) -> Option<zerodpi_core::probe::ScanReport> {
+            self.canary_calls += 1;
+            let pass = genome.branches.iter().any(|b| b.repeats > 1);
+            let domains = canary_targets
+                .iter()
+                .map(|t| DomainReport {
+                    name: t.name.clone(),
+                    host: t.host.clone(),
+                    weight: t.weight,
+                    status: if pass {
+                        DomainStatus::Ok
+                    } else {
+                        DomainStatus::DpiBlocked
+                    },
+                    probes: vec![],
+                    domain_score: if pass { 1.0 } else { 0.0 },
+                    median_latency_ms: 80,
+                })
+                .collect();
+            Some(compute_scan_report(
+                domains,
+                InterfaceMode::System,
+                None,
+                genome.complexity_score(),
+                0.05,
+                0.002,
+            ))
+        }
+
+        fn evaluate(
+            &mut self,
+            genome: &StrategyGenome,
+            targets: &[zerodpi_core::TargetSpec],
+        ) -> zerodpi_core::probe::ScanReport {
+            self.full_calls += 1;
+            let domains = targets
+                .iter()
+                .map(|t| DomainReport {
+                    name: t.name.clone(),
+                    host: t.host.clone(),
+                    weight: t.weight,
+                    status: DomainStatus::Ok,
+                    probes: vec![],
+                    domain_score: 1.0,
+                    median_latency_ms: 80,
+                })
+                .collect();
+            compute_scan_report(
+                domains,
+                InterfaceMode::System,
+                None,
+                genome.complexity_score(),
+                0.05,
+                0.002,
+            )
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut app_cfg =
+        AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
+    app_cfg.evolution.early_stop_fitness = 0.99;
+    if !app_cfg.zapret_dir.is_dir() {
+        return;
+    }
+    let targets = TargetsConfig::load(&root.join("targets.yaml"))
+        .expect("load targets")
+        .resolved_targets(&app_cfg.zapret_dir);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = CacheStore::open(&dir.path().join("canary.db")).expect("open db");
+    let good = make_dummy_genome("good-seed", 3);
+    let bad = make_dummy_genome("bad-canary", 1);
+    let mut eval = CanaryRejectEval {
+        full_calls: 0,
+        canary_calls: 0,
+    };
+
+    let _sum = zerodpi_core::run_evolution_with_seeds(
+        &app_cfg,
+        &targets,
+        &store,
+        &mut eval,
+        "canary-isp",
+        Some(8),
+        Some(1),
+        Some(5),
+        &[good, bad.clone()],
+        None,
+        None,
+        None,
+    )
+    .expect("evolution with canary");
+
+    assert!(eval.canary_calls >= 1, "expected canary evaluations");
+    let bad_cached = store
+        .get_cached_eval(&bad.canonical_hash(), "canary-isp", 24)
+        .expect("query bad");
+    assert!(
+        bad_cached.is_none(),
+        "canary-rejected strategy must not pollute full SQLite eval cache"
+    );
+}

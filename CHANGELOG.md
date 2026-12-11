@@ -1,0 +1,44 @@
+# История изменений (Changelog)
+
+Все заметные изменения в **ZeroDPI** документируются в этом файле.
+
+## [0.3.7] — 2026-12-11
+### Исправлено
+- **Пробы YouTube GGC (`HTTP 204`/`304`):** ответ без тела теперь корректно засчитывается как `OK`, убран ложный вердикт `DPI_RST` на `rr*---sn-*.googlevideo.com/generate_204`.
+- **Discord Media Stream (`2053`/`8443`):** отключена некорректная HTTP/2-проба на медиа-портах (`tls12` и `tls13` сохранены), убраны ложные 5-секундные таймауты и занижение `DS VOICE` до `0%` на Хабе.
+- **Метрики групп в ZeroDPI Hub:** `YT GGC`, `DS VOICE` (`stun` + `gateway` + `discord.media:443`) и `DS STREAM` (`2053`/`8443` + `cdn`) разделены и считают устойчивые оценки вместо сброса всей группы из-за одного хоста.
+- **Отрисовка консоли Windows:** включён `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, прогресс-бар считывает реальную ширину окна через `GetConsoleScreenBufferInfo` и очищает строку (`\r\x1b[2K`) — текст больше не «плывёт» при изменении размера окна.
+
+### Улучшено (Генетический алгоритм v2)
+- **Successive Halving (канареечная фильтрация):** слабые стратегии отсекаются на 2–3 ключевых доменах до полного прогона и не засоряют SQLite-кэш.
+- **Hub Warm-Start:** перед стартом эволюции клиент подмешивает Ed25519-подписанные Топ-5 стратегий с `https://zerodpi.space` для вашего ASN.
+- **MAP-Elites (разнообразие Топ-5):** итоговая пятёрка сохраняет лучших представителей разных семейств техник (`hostfakesplit`, `multidisorder`, `tlsrec_split`, `seqovl`, `fakedsplit`, `multisplit`) вместо клонов.
+- **Безопасный `badseq_increment`:** мутации и `repair_branch` удерживают сдвиг вне TCP-окна сервера.
+
+### Добавлено
+- Показ реальной пропускной способности (`KB/s` / `MB/s`) в таблице `zerodpi scan` на пробах ≥ 16 КБ.
+- Команда `zerodpi test <домен>` — точечная диагностика любого сайта за пару секунд.
+- Команда `zerodpi doctor` — проверка конфликтов служб/процессов (`zapret`/`GoodbyeDPI`/`WinDivert`), прав админа, защиты игр Riot и связи с `zerodpi.space`/GitHub.
+- Команда `zerodpi export-tunnel --format happ|singbox|txt` — экспорт доменов `needs_tunnel` для split-tunnel.
+- Пункты интерактивного меню **`[I]`** (импорт кода `zdpi1:...`) и **`[D]`** (инструменты, Doctor, тест сайта и менеджер `list-general-user.txt` / `list-exclude-user.txt`).
+- Автоматическое заполнение описания релизов на GitHub из `CHANGELOG.md`.
+
+## [0.3.6] — 2026-12-11
+### Добавлено
+- Встроенная read-only проверка обновлений на GitHub Releases (`zerodpi check-update [--json]`, пункт **`[U]`** в меню и проверка при старте Мастера).
+- Настройка `hub.check_updates` в `config.yaml` и флаг `--no-update-check`.
+
+## [0.3.5] — 2026-12-11
+### Исправлено
+- Поддержка декодирования `Transfer-Encoding: chunked` и корректная обработка TLS EOF в клиенте `ZeroDPI Hub` для работы через Cloudflare.
+- Переключение URL Хаба по умолчанию (`hub.txt`) на `https://zerodpi.space`.
+
+## [0.3.4] — 2026-12-11
+### Добавлено
+- Обезличенная автоотправка отчётов диагностик и победивших стратегий на `ZeroDPI Hub` (`hub.auto_report`, флаг `--no-hub-report` и переключатель `[9]` в меню).
+- Команды `zerodpi share`, `zerodpi import`, `zerodpi hub top` и `zerodpi hub submit` с проверкой Ed25519-подписи.
+
+## [0.3.3] — 2026-12-10
+### Добавлено
+- Первый автономный релиз на Rust (`zerodpi-engine`, `zerodpi-core`, `zerodpi-cli`) поверх `WinDivert 2.2.2`.
+- Нативный Packet Desync Engine (`Fake`, `Hostfakesplit`, `Multisplit`, `Multidisorder`, `TlsRecordSplit`, `Wssize`, `InboundRstShield`), генетический оптимизатор в стиле Geneva, SQLite-кэш, отдельная служба Windows `ZeroDPI`, `backup`/`rollback`/`watch`/`report.html`.

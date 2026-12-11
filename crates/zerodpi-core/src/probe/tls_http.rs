@@ -478,6 +478,17 @@ async fn read_via_h2(
     };
 
     let status_code = resp.status();
+    if !require_64kb && is_no_body_http_status(status_code.as_u16()) {
+        driver.abort();
+        return SingleProbeSample {
+            verdict: ProbeVerdict::Ok,
+            latency_ms: elapsed_ms(start),
+            bytes_read: 0,
+            http_status: Some(status_code.as_u16()),
+            alpn,
+            error_code: None,
+        };
+    }
     let mut body = resp.into_body();
     let mut total_bytes = 0usize;
     let deadline = Instant::now() + read_tmo;
@@ -686,6 +697,16 @@ async fn read_via_http11(
                         http_status = parse_http11_status(&header_buf[..pos]);
                         total_bytes += header_buf.len().saturating_sub(pos + 4);
                         header_buf.clear();
+                        if !require_64kb && http_status.is_some_and(is_no_body_http_status) {
+                            return SingleProbeSample {
+                                verdict: ProbeVerdict::Ok,
+                                latency_ms: elapsed_ms(start),
+                                bytes_read: total_bytes,
+                                http_status,
+                                alpn,
+                                error_code: None,
+                            };
+                        }
                     } else if header_buf.len() > 32768 {
                         return SingleProbeSample {
                             verdict: ProbeVerdict::OtherError,
@@ -701,6 +722,23 @@ async fn read_via_http11(
                 }
             }
             Ok(Err(e)) => {
+                if headers_done
+                    && http_status.is_some()
+                    && !require_64kb
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    )
+                {
+                    return SingleProbeSample {
+                        verdict: ProbeVerdict::Ok,
+                        latency_ms: elapsed_ms(start),
+                        bytes_read: total_bytes,
+                        http_status,
+                        alpn,
+                        error_code: None,
+                    };
+                }
                 let verdict = classify_io_error(
                     ProbePhase::HttpBodyRead,
                     e.kind(),
@@ -755,6 +793,10 @@ fn parse_http11_status(header_bytes: &[u8]) -> Option<u16> {
 fn is_acceptable_http_status(status: StatusCode) -> bool {
     let code = status.as_u16();
     (100..600).contains(&code)
+}
+
+fn is_no_body_http_status(code: u16) -> bool {
+    matches!(code, 204 | 304)
 }
 
 /// Extracts unique ISP-assigned `rr*---sn-*.googlevideo.com` media hosts from YouTube watch HTML.
@@ -871,4 +913,17 @@ pub async fn discover_local_youtube_ggc_targets(
             discord_udp: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_body_http_status;
+
+    #[test]
+    fn no_body_http_statuses_recognized() {
+        assert!(is_no_body_http_status(204));
+        assert!(is_no_body_http_status(304));
+        assert!(!is_no_body_http_status(200));
+        assert!(!is_no_body_http_status(404));
+    }
 }

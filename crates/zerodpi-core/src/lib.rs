@@ -17,8 +17,10 @@ pub use config::{
 };
 pub use evolve::{
     DryRunEvaluator, EvolutionProgressEvent, EvolutionSummary, GenerationStat, Rng64,
-    StrategyEvaluator, build_initial_population, crossover_genomes, mutate_genome, repair_branch,
-    run_evolution, run_evolution_with_progress, tournament_select,
+    StrategyEvaluator, build_initial_population, build_initial_population_with_seeds,
+    classify_strategy_niche, crossover_genomes, mutate_genome, repair_branch, run_evolution,
+    run_evolution_with_progress, run_evolution_with_seeds, select_canary_targets,
+    tournament_select,
 };
 pub use isp::detect_isp_key;
 pub use logging::{AuditLogger, MemoryStats, current_memory_stats};

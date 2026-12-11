@@ -2,6 +2,12 @@
 
 Все заметные изменения в **ZeroDPI** документируются в этом файле.
 
+## [0.4.1] — 2026-12-11
+### Исправлено
+- **Совместимость с `zapret-discord-youtube 2.0.0` и автономность WinDivert:** добавлен проверенный SHA-256 хеш `WinDivert.dll` из `zapret-win-bundle` / Flowseal `2.0.0` в `ALLOWED_WINDIVERT_DLL_SHA256`, чтобы ZeroDPI работал поверх сборок 2.0.0 без ошибки `WinDivert.dll SHA-256 mismatch`.
+- **Приоритет локальной папки `bin\`:** `find_windivert_dll` и `service_host` теперь в первую очередь ищут и проверяют целостность `WinDivert.dll` + `WinDivert64.sys` в папке `bin\` рядом с `zerodpi.exe`, а затем в `zapret_dir\bin\`.
+- **Автономная упаковка релиза:** GitHub Actions скачивает официальный `WinDivert-2.2.2-A.zip`, проверяет SHA-256 архива и извлечённых `WinDivert.dll` / `WinDivert64.sys` и включает `bin\` напрямую в `ZeroDPI-*-win64-portable.zip`.
+
 ## [0.4.0] — 2026-12-11
 ### Безопасность
 - **Целостность WinDivert и системных библиотек:** добавлена проверка pinned SHA-256 хешей `WinDivert.dll` / `WinDivert64.sys` с отклонением symlink/reparse-точек, усилен порядок поиска DLL (`SetDefaultDllDirectories` + `LoadLibraryExW`), загрузка `winsqlite3.dll` зафиксирована в `System32`.

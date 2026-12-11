@@ -231,12 +231,13 @@ fn run_engine_for_service(
     };
 
     let mut dll_path = app_cfg.zapret_dir.join("bin").join("WinDivert.dll");
-    if !dll_path.is_file()
-        && let Ok(exe) = std::env::current_exe()
+    if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
         let bundled = exe_dir.join("bin").join("WinDivert.dll");
-        if bundled.is_file() {
+        if bundled.is_file()
+            && zerodpi_engine::windivert::verify_windivert_integrity(&bundled).is_ok()
+        {
             dll_path = bundled;
         }
     }

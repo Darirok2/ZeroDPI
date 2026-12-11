@@ -38,6 +38,34 @@ jobs:
           Copy-Item targets.yaml dist/ZeroDPI/
           Copy-Item hub.txt dist/ZeroDPI/
           Copy-Item config.example.yaml dist/ZeroDPI/config.yaml
+
+          # Download and SHA-256 verify official WinDivert 2.2.2-A binaries so ZeroDPI is standalone
+          $wdZip = "$env:RUNNER_TEMP\WinDivert-2.2.2-A.zip"
+          $wdOut = "$env:RUNNER_TEMP\WinDivert-extract"
+          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile $wdZip
+          $wdZipHash = (Get-FileHash $wdZip -Algorithm SHA256).Hash.ToLower()
+          if ($wdZipHash -ne "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15") {
+            throw "WinDivert-2.2.2-A.zip SHA-256 mismatch: $wdZipHash"
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $wdOut
+          Expand-Archive -Path $wdZip -DestinationPath $wdOut -Force
+          $dllSrc = Get-ChildItem -Path $wdOut -Recurse -Filter "WinDivert.dll" | Where-Object { $_.DirectoryName -match 'x64|amd64' } | Select-Object -First 1
+          $sysSrc = Get-ChildItem -Path $wdOut -Recurse -Filter "WinDivert64.sys" | Where-Object { $_.DirectoryName -match 'x64|amd64' } | Select-Object -First 1
+          if (-not $dllSrc -or -not $sysSrc) {
+            throw "Failed to locate x64 WinDivert.dll / WinDivert64.sys in WinDivert-2.2.2-A.zip"
+          }
+          New-Item -ItemType Directory -Force -Path dist/ZeroDPI/bin | Out-Null
+          Copy-Item $dllSrc.FullName dist/ZeroDPI/bin/WinDivert.dll
+          Copy-Item $sysSrc.FullName dist/ZeroDPI/bin/WinDivert64.sys
+          $dllHash = (Get-FileHash dist/ZeroDPI/bin/WinDivert.dll -Algorithm SHA256).Hash.ToLower()
+          $sysHash = (Get-FileHash dist/ZeroDPI/bin/WinDivert64.sys -Algorithm SHA256).Hash.ToLower()
+          if ($dllHash -ne "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2") {
+            throw "Extracted WinDivert.dll SHA-256 mismatch: $dllHash"
+          }
+          if ($sysHash -ne "8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2") {
+            throw "Extracted WinDivert64.sys SHA-256 mismatch: $sysHash"
+          }
+
           $zip = "dist/ZeroDPI-$tag-win64-portable.zip"
           Compress-Archive -Path dist/ZeroDPI -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()

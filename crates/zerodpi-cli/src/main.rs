@@ -378,20 +378,31 @@ fn harden_dll_search_order() {
 fn harden_dll_search_order() {}
 
 pub(crate) fn find_windivert_dll(app_cfg: &AppConfig) -> Result<PathBuf> {
-    let mut candidates = vec![app_cfg.zapret_dir.join("bin").join("WinDivert.dll")];
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
         candidates.push(exe_dir.join("bin").join("WinDivert.dll"));
     }
+    candidates.push(app_cfg.zapret_dir.join("bin").join("WinDivert.dll"));
 
+    let mut verify_errors: Vec<String> = Vec::new();
     for c in &candidates {
         if c.is_file() {
-            return Ok(c.clone());
+            match zerodpi_engine::windivert::verify_windivert_integrity(c) {
+                Ok(_) => return Ok(c.clone()),
+                Err(err) => verify_errors.push(format!("{}: {err:#}", c.display())),
+            }
         }
     }
+    if !verify_errors.is_empty() {
+        bail!(
+            "Найдены файлы WinDivert.dll, но проверка целостности (SHA-256) не пройдена:\n  - {}\nРаспакуйте полный архив ZeroDPI (вместе с папкой bin\\WinDivert.dll и bin\\WinDivert64.sys).",
+            verify_errors.join("\n  - ")
+        );
+    }
     bail!(
-        "WinDivert.dll не найден ни в {}, ни в папке bin\\ рядом с zerodpi.exe. Проверьте zapret_dir в config.yaml или распакуйте автономный архив полностью.",
+        "WinDivert.dll не найден ни в папке bin\\ рядом с zerodpi.exe, ни в {}. Проверьте zapret_dir в config.yaml или распакуйте автономный архив полностью.",
         app_cfg.zapret_dir.join("bin").display()
     );
 }

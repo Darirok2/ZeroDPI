@@ -15,8 +15,12 @@ use anyhow::{Context, Result, bail};
 use ring::digest::{Context as Sha256Context, SHA256};
 
 /// Pinned SHA-256 hashes of verified WinDivert 2.2.2 x64 user-mode DLL and kernel driver.
-pub const ALLOWED_WINDIVERT_DLL_SHA256: &[&str] =
-    &["c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"];
+pub const ALLOWED_WINDIVERT_DLL_SHA256: &[&str] = &[
+    // Official WinDivert-2.2.2-A (basil00/WinDivert MSVC x64)
+    "c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2",
+    // Flowseal zapret-discord-youtube 2.0.0 / bol-van zapret-win-bundle WinDivert 2.2.2 x64
+    "16abd6a029e65557c6a309bea7b13bf81fff4e193567582e1cddbf6719f323e0",
+];
 pub const ALLOWED_WINDIVERT_SYS_SHA256: &[&str] =
     &["8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"];
 

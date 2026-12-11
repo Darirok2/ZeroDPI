@@ -1,8 +1,12 @@
 # ZeroDPI
 
-Нативный **Rust** движок обхода DPI (`WinDivert 2.2.2`) и генетический оптимизатор стратегий в стиле **Geneva** (UMD), работающий поверх уже установленного `zapret-discord-youtube`.
+Нативный **Rust** движок обхода DPI (`WinDivert 2.2.2`) и генетический оптимизатор стратегий в стиле **Geneva** (UMD), работающий поверх уже установленного `zapret-discord-youtube` или полностью автономно.
+
+- **Официальный сайт и рейтинг стратегий (ZeroDPI Hub):** https://zerodpi.space
+- **Скачать последнюю сборку (Windows):** https://github.com/Darirok2/ZeroDPI/releases/latest
 
 ## Возможности
+- **ZeroDPI Hub (`https://zerodpi.space`)**: Ed25519-подписанный рейтинг рабочих стратегий по провайдерам (ASN), отзывы и публичные отчёты диагностик (`/r/<id>`). При желании анонимную авто-отправку диагностик можно отключить флагом `--no-hub-report` или пунктом `[9]` в интерактивном меню.
 - **Собственный быстрый Packet Desync Engine** на Rust (~3.6 МБ exe, минимальный расход ОЗУ): `TlsRecordSplit`, `InboundRstShield`, `Wssize` clamp, `Hostfakesplit`, `Multisplit` (`seqovl`), `Multidisorder`, `Fake`, `Fakedsplit`, `Syndata`, QUIC/TLS fake payloads.
 - **Низкоуровневые пробы и детектор «зависания на 16 КБ»**: проверка TLS 1.2 / TLS 1.3 с SNI, HTTP/2 GET с вычиткой ≥ 64 КБ, QUIC/HTTP3 и опционально Discord UDP (STUN). Отделяет DPI-блокировку от IP-блока (`needs_tunnel`).
 - **Эволюция стратегий (Geneva GA) + SQLite-кэш**: импортирует `.bat`-стратегии `zapret` как стартовую популяцию, скрещивает ветки (`TcpGoogle`, `TcpDiscordMedia`, `TcpGeneral443`, `UdpQuic`, `UdpDiscordVoice`) и сохраняет результаты по каждому провайдеру (ASN) в `data/cache.db`.
@@ -31,7 +35,10 @@ ZeroDPI работает **сразу из коробки** — даже есл�
 - `zerodpi rollback [timestamp] [--remove-zerodpi] [--dry-run]`
 - `zerodpi uninstall-service [--restore-zapret]`
 - `zerodpi watch [--interval 20m] [--threshold 0.75] [--once] [--dry-run]`
-- `zerodpi report [-o data/report.html]`
+- `zerodpi report [-o data/report.html] [--no-hub-report]`
+- `zerodpi share [id_or_hash]`
+- `zerodpi hub top [--asn AS...] [--import-rank 1]`
+- `zerodpi hub submit [id_or_hash]`
 - `zerodpi wizard [--status-only]`
 
 ## Сборка из исходников

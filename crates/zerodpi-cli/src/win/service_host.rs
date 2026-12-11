@@ -40,6 +40,7 @@ struct ServiceLaunchConfig {
     config_path: PathBuf,
     policy_path: PathBuf,
     logs_dir: PathBuf,
+    allow_coexist: bool,
 }
 
 struct ActiveServiceControl {
@@ -274,6 +275,21 @@ fn run_engine_for_service(
         .direct_if_index
         .or_else(detect_physical_if_index);
     let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+    let conflicts = crate::win::process::check_conflicting_engines_live();
+    if !conflicts.is_empty() {
+        if !cfg.allow_coexist {
+            bail!(
+                "conflicting desync engine(s) active: {} (stop them first or pass --allow-coexist)",
+                conflicts.join(", ")
+            );
+        }
+        if let Some(log) = audit {
+            log.warn(
+                "run_policy",
+                &format!("coexist_override conflicts={}", conflicts.join(",")),
+            );
+        }
+    }
     let session = open_windivert_with_retry(&api, &filter, 6, Duration::from_millis(350))?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -360,6 +376,7 @@ pub fn run_policy_service(
     config_path: &Path,
     policy_path: &Path,
     logs_dir: &Path,
+    allow_coexist: bool,
 ) -> Result<()> {
     let clean_cfg = strip_verbatim_prefix(config_path);
     let clean_pol = strip_verbatim_prefix(policy_path);
@@ -370,6 +387,7 @@ pub fn run_policy_service(
         config_path: clean_cfg,
         policy_path: clean_pol,
         logs_dir: resolved_logs,
+        allow_coexist,
     };
     let _ = SERVICE_CONFIG.set(launch.clone());
 

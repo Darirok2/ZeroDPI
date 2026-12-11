@@ -241,6 +241,8 @@ enum Commands {
         policy: PathBuf,
         #[arg(long, default_value = "ZeroDPI")]
         service_name: String,
+        #[arg(long)]
+        allow_coexist: bool,
     },
     /// Run background health monitor and self-healing watcher
     Watch {
@@ -421,10 +423,11 @@ async fn main() -> Result<()> {
         config,
         policy,
         service_name,
+        allow_coexist,
     } = command
     {
         let resolved_logs = resolve_service_logs_dir(&cli.logs_dir, &config);
-        return run_policy_service(&service_name, &config, &policy, &resolved_logs);
+        return run_policy_service(&service_name, &config, &policy, &resolved_logs, allow_coexist);
     }
 
     let action_name = match &command {
@@ -1709,6 +1712,12 @@ pub(crate) async fn run_apply_command(
         return Err(err);
     }
     restore_guard.commit();
+    let local_paths = zerodpi_core::AppPaths::from_root(Path::new("."));
+    win::acl::save_validated_policy_atomic(
+        &local_paths.active_policy_json,
+        &genome,
+        &app_cfg.zapret_dir,
+    )?;
     status_step_done("OK");
 
     audit.info(

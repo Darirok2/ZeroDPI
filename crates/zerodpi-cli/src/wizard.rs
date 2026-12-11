@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvolutionProgressEvent,
-    ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets,
+    ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets, atomic_write,
     detect_isp_key, generate_html_report, run_evolution_with_progress, run_scan_with_progress,
     set_hub_auto_report,
 };
@@ -1170,7 +1170,7 @@ pub fn append_user_hostlist_domain(
     }
     updated.push_str(&host);
     updated.push('\n');
-    fs::write(&path, updated)?;
+    atomic_write(&path, updated.as_bytes())?;
     Ok(true)
 }
 

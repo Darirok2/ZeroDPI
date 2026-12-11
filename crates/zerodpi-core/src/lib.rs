@@ -11,7 +11,7 @@ pub mod report;
 pub mod store;
 
 pub use config::{
-    AppConfig, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, IspLookupMode,
+    AppConfig, AppPaths, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, IspLookupMode,
     ProbeConfig, SafetyConfig, StorageConfig, TargetSpec, TargetsConfig, ZapretDirSource,
     atomic_write, is_valid_zapret_dir, read_zapret_hostlist, set_hub_auto_report,
 };

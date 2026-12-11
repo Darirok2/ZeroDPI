@@ -129,6 +129,27 @@ pub async fn wait_for_games_to_exit(
     }
 }
 
+pub const CONFLICTING_DESYNC_PROCESSES: &[&str] =
+    &["winws.exe", "winws2.exe", "goodbyedpi.exe"];
+
+pub fn detect_conflicting_desync_engines(service_running_fn: impl Fn(&str) -> bool) -> Vec<String> {
+    let targets: Vec<String> = CONFLICTING_DESYNC_PROCESSES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut found = find_running_processes(&targets);
+    if service_running_fn("zapret") {
+        found.push("service:zapret".to_string());
+    }
+    found
+}
+
+pub fn check_conflicting_engines_live() -> Vec<String> {
+    detect_conflicting_desync_engines(|svc| {
+        crate::win::scm::query_service_running(svc).unwrap_or(false)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +197,15 @@ mod tests {
         .await
         .unwrap();
         assert!(clear);
+    }
+
+    #[test]
+    fn test_detect_conflicting_desync_engines_flags_active_zapret_service() {
+        let conflicts = detect_conflicting_desync_engines(|svc| svc == "zapret");
+        assert!(conflicts.iter().any(|c| c == "service:zapret"));
+
+        let no_svc = detect_conflicting_desync_engines(|_| false);
+        assert!(!no_svc.iter().any(|c| c == "service:zapret"));
     }
 
     #[test]

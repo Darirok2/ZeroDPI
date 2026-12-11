@@ -344,8 +344,7 @@ pub fn stage_service_files_with_roots(
     let policy_path = data_dir.join("active_policy.json");
 
     svc_cfg.save_yaml_atomic(&cfg_path)?;
-    let pol_json = serde_json::to_vec_pretty(genome)?;
-    atomic_write(&policy_path, &pol_json)?;
+    save_validated_policy_atomic(&policy_path, genome, program_files_app_dir)?;
 
     acl.apply_admin_only_dacl(program_files_app_dir, true)?;
     acl.apply_admin_only_dacl(&dst_exe, true)?;
@@ -371,6 +370,20 @@ pub fn stage_service_files_with_roots(
         policy_path,
         logs_dir,
     })
+}
+
+/// Validates and pre-compiles a policy genome before atomically writing `active_policy.json`.
+pub fn save_validated_policy_atomic(
+    policy_path: &Path,
+    genome: &StrategyGenome,
+    zapret_dir: &Path,
+) -> Result<()> {
+    if let Err(errs) = genome.validate(None) {
+        bail!("policy validation failed: {}", errs.join("; "));
+    }
+    let _compiled = zerodpi_engine::CompiledPolicy::compile(genome, zapret_dir)?;
+    let pol_json = serde_json::to_vec_pretty(genome)?;
+    atomic_write(policy_path, &pol_json)
 }
 
 #[cfg(test)]
@@ -438,5 +451,23 @@ mod tests {
             .apply_admin_only_dacl(Path::new(r"C:\Program Files\ZeroDPI"), true)
             .unwrap();
         assert_eq!(guard.applied.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_save_validated_policy_atomic_rejects_invalid_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pol_path = dir.path().join("active_policy.json");
+        let invalid = StrategyGenome {
+            id: "bad-policy".into(),
+            name: "Bad Policy".into(),
+            branches: vec![zerodpi_engine::BranchPolicy {
+                branch: zerodpi_engine::BranchKind::TcpGoogle,
+                enabled: true,
+                actions: vec![], // invalid: enabled branch with no actions
+                ..Default::default()
+            }],
+        };
+        assert!(save_validated_policy_atomic(&pol_path, &invalid, dir.path()).is_err());
+        assert!(!pol_path.exists());
     }
 }

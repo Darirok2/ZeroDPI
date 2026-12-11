@@ -711,6 +711,43 @@ impl AppConfig {
     }
 }
 
+/// Centralized filesystem paths layout for ZeroDPI config, targets, active policy, cache, backups, and logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    pub root: PathBuf,
+    pub config_yaml: PathBuf,
+    pub targets_yaml: PathBuf,
+    pub active_policy_json: PathBuf,
+    pub cache_db: PathBuf,
+    pub backups_dir: PathBuf,
+    pub logs_dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn from_root(root: &Path) -> Self {
+        let r = root.to_path_buf();
+        Self {
+            config_yaml: r.join("config.yaml"),
+            targets_yaml: r.join("targets.yaml"),
+            active_policy_json: r.join("data").join("active_policy.json"),
+            cache_db: r.join("data").join("cache.db"),
+            backups_dir: r.join("backups"),
+            logs_dir: r.join("logs"),
+            root: r,
+        }
+    }
+
+    pub fn from_config_path(config_path: &Path) -> Self {
+        let root = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut p = Self::from_root(root);
+        p.config_yaml = config_path.to_path_buf();
+        p
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetSpec {
     pub name: String,
@@ -937,6 +974,16 @@ impl TargetsConfig {
         }
         out
     }
+
+    pub fn save_yaml_atomic(&self, path: &Path) -> Result<()> {
+        let yaml = serde_yaml::to_string(self).with_context(|| {
+            format!(
+                "failed to serialize YAML targets config for {}",
+                path.display()
+            )
+        })?;
+        atomic_write(path, yaml.as_bytes())
+    }
 }
 
 /// Reads domains from a zapret hostlist file (read-only).
@@ -1026,5 +1073,32 @@ mod tests {
         assert!(reloaded2.hub.auto_report);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_app_paths_layout_and_atomic_targets_save() {
+        let paths = AppPaths::from_config_path(Path::new(r"C:\ZeroDPI\config.yaml"));
+        assert_eq!(paths.config_yaml, PathBuf::from(r"C:\ZeroDPI\config.yaml"));
+        assert_eq!(
+            paths.targets_yaml,
+            PathBuf::from(r"C:\ZeroDPI\targets.yaml")
+        );
+        assert_eq!(
+            paths.active_policy_json,
+            PathBuf::from(r"C:\ZeroDPI\data\active_policy.json")
+        );
+        assert_eq!(
+            paths.cache_db,
+            PathBuf::from(r"C:\ZeroDPI\data\cache.db")
+        );
+        assert_eq!(paths.backups_dir, PathBuf::from(r"C:\ZeroDPI\backups"));
+        assert_eq!(paths.logs_dir, PathBuf::from(r"C:\ZeroDPI\logs"));
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let t_path = tmp_dir.path().join("targets.yaml");
+        let t_cfg = TargetsConfig::default();
+        t_cfg.save_yaml_atomic(&t_path).unwrap();
+        let reloaded = TargetsConfig::load(&t_path).unwrap();
+        assert_eq!(reloaded.targets.len(), t_cfg.targets.len());
     }
 }

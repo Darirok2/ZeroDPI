@@ -157,7 +157,7 @@ fn reg_query_string(hkey: HKEY, value_name: &str) -> Result<String> {
     if rc != 0 || byte_len == 0 {
         bail!("RegQueryValueExW({value_name}) size query failed: {rc}");
     }
-    let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
     let rc2 = unsafe {
         RegQueryValueExW(
             hkey,

@@ -427,7 +427,13 @@ async fn main() -> Result<()> {
     } = command
     {
         let resolved_logs = resolve_service_logs_dir(&cli.logs_dir, &config);
-        return run_policy_service(&service_name, &config, &policy, &resolved_logs, allow_coexist);
+        return run_policy_service(
+            &service_name,
+            &config,
+            &policy,
+            &resolved_logs,
+            allow_coexist,
+        );
     }
 
     let action_name = match &command {
@@ -2002,7 +2008,7 @@ fn run_engine_check(
     println!(
         "Engine Policy: {} (hash={})",
         seed.name,
-        &compiled_shield_hash_preview(&hot_swap)
+        compiled_shield_hash_preview(&hot_swap)
     );
     println!(
         "Hot-Swap Latency: {} ns | Conntrack Entries: {}",
@@ -2031,6 +2037,7 @@ fn compiled_shield_hash_preview(slot: &PolicyHotSwap) -> String {
     snap.genome_hash.chars().take(12).collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_bench_tcp(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
@@ -2138,8 +2145,8 @@ pub(crate) fn print_evolution_summary(
     println!();
     println!("=== TOP-5 STRATEGIES ===");
     println!(
-        "{:<3} {:<34} {:>8} {:>8} {:>10} {:<13} {}",
-        "#", "Name", "Fitness", "Success", "Complexity", "Hash", "Key Techniques"
+        "{:<3} {:<34} {:>8} {:>8} {:>10} {:<13} Key Techniques",
+        "#", "Name", "Fitness", "Success", "Complexity", "Hash"
     );
     println!("{}", "-".repeat(108));
     for (idx, item) in summary.top5.iter().enumerate() {
@@ -2342,10 +2349,10 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
         Ok(dll) => match WinDivertApi::load(&dll) {
             Ok(api) => {
                 let phys_if = app_cfg
-        .probe
-        .direct_if_index
-        .or_else(detect_physical_if_index);
-    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+                    .probe
+                    .direct_if_index
+                    .or_else(detect_physical_if_index);
+                let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
                 match api.compile_filter_dry_run(&filter) {
                     Ok(_) => println!(
                         "[OK]   WinDivert.dll ({}) + фильтр скомпилирован",

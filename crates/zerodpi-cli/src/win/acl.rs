@@ -245,6 +245,7 @@ pub fn default_service_roots() -> (PathBuf, PathBuf) {
     (pf.join("ZeroDPI"), pd.join("ZeroDPI"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stage_service_files_with_roots(
     program_files_app_dir: &Path,
     program_data_app_dir: &Path,

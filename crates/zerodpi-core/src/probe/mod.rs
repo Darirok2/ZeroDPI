@@ -280,8 +280,14 @@ pub async fn run_scan_with_progress(
 
 async fn check_control_connectivity(connect_timeout: Duration) -> bool {
     let (r1, r2) = tokio::join!(
-        tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect("1.1.1.1:443")),
-        tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect("77.88.8.8:443")),
+        tokio::time::timeout(
+            connect_timeout,
+            tokio::net::TcpStream::connect("1.1.1.1:443")
+        ),
+        tokio::time::timeout(
+            connect_timeout,
+            tokio::net::TcpStream::connect("77.88.8.8:443")
+        ),
     );
     matches!(r1, Ok(Ok(_))) || matches!(r2, Ok(Ok(_)))
 }

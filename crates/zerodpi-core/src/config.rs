@@ -1087,10 +1087,7 @@ mod tests {
             paths.active_policy_json,
             PathBuf::from(r"C:\ZeroDPI\data\active_policy.json")
         );
-        assert_eq!(
-            paths.cache_db,
-            PathBuf::from(r"C:\ZeroDPI\data\cache.db")
-        );
+        assert_eq!(paths.cache_db, PathBuf::from(r"C:\ZeroDPI\data\cache.db"));
         assert_eq!(paths.backups_dir, PathBuf::from(r"C:\ZeroDPI\backups"));
         assert_eq!(paths.logs_dir, PathBuf::from(r"C:\ZeroDPI\logs"));
 

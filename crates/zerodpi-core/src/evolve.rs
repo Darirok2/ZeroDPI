@@ -974,6 +974,7 @@ pub fn cached_report_covers_targets(report: &ScanReport, targets: &[TargetSpec])
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_evolution(
     app_cfg: &AppConfig,
     targets: &[TargetSpec],

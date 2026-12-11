@@ -757,7 +757,11 @@ mod tests {
                     let hi = part
                         .split("udp.DstPort <= ")
                         .nth(1)
-                        .map(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                        .map(|s| {
+                            s.chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                        })
                         .unwrap()
                         .parse::<u16>()
                         .unwrap();

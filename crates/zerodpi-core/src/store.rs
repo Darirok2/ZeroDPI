@@ -625,7 +625,10 @@ impl CacheStore {
                 return Ok(Some(g));
             }
             if rc != SQLITE_DONE {
-                bail!("sqlite3_step(get_strategy exact) failed: {}", self.last_err());
+                bail!(
+                    "sqlite3_step(get_strategy exact) failed: {}",
+                    self.last_err()
+                );
             }
         }
 
@@ -650,7 +653,10 @@ impl CacheStore {
                 break;
             }
             if rc != SQLITE_ROW {
-                bail!("sqlite3_step(get_strategy prefix) failed: {}", self.last_err());
+                bail!(
+                    "sqlite3_step(get_strategy prefix) failed: {}",
+                    self.last_err()
+                );
             }
             let json = self.col_text(&guard, 0)?;
             matches.push(serde_json::from_str(&json)?);
@@ -659,7 +665,9 @@ impl CacheStore {
         match matches.len() {
             0 => Ok(None),
             1 => Ok(matches.into_iter().next()),
-            n => bail!("ambiguous strategy hash prefix '{query}' matched {n} entries; provide a longer prefix"),
+            n => bail!(
+                "ambiguous strategy hash prefix '{query}' matched {n} entries; provide a longer prefix"
+            ),
         }
     }
 
@@ -849,6 +857,20 @@ impl Drop for CacheStore {
     }
 }
 
+fn escape_like_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,7 +1034,9 @@ mod tests {
         );
 
         let upd = store
-            .prepare("UPDATE evaluations SET engine_version = '0.0.1-legacy' WHERE genome_hash = ?1")
+            .prepare(
+                "UPDATE evaluations SET engine_version = '0.0.1-legacy' WHERE genome_hash = ?1",
+            )
             .unwrap();
         store.bind_text(&upd, 1, &hash).unwrap();
         store.step_done(&upd, "downgrade_version").unwrap();
@@ -1026,18 +1050,4 @@ mod tests {
         );
         assert!(store.top_strategies("AS12345_Test", 5).unwrap().is_empty());
     }
-}
-
-fn escape_like_prefix(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }

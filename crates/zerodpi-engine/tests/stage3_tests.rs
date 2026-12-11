@@ -19,6 +19,7 @@ use zerodpi_engine::{
     BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
 };
 
+#[allow(clippy::too_many_arguments)]
 fn build_synthetic_ipv4_tcp_packet(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
@@ -123,8 +124,10 @@ fn make_in_memory_policy(branches: Vec<BranchPolicy>, included_host: &str) -> Co
 #[test]
 fn test_windivert_address_abi_size_80() {
     assert_eq!(std::mem::size_of::<WinDivertAddress>(), 80);
-    let mut addr = WinDivertAddress::default();
-    addr.flags = (1 << 17) | (1 << 22);
+    let mut addr = WinDivertAddress {
+        flags: (1 << 17) | (1 << 22),
+        ..Default::default()
+    };
     addr.data[0..4].copy_from_slice(&22u32.to_le_bytes());
     assert!(addr.is_outbound());
     assert_eq!(addr.if_idx(), 22);
@@ -576,6 +579,7 @@ fn test_discord_voice_udp_ip_discovery_and_stun_desync() {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_synthetic_ipv4_tcp_packet_no_opts(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],

@@ -167,25 +167,25 @@ fn handle_outbound_tcp(
         }
 
         let mut reasm_owned: Option<Vec<u8>> = None;
-        if entry.cached_branch.is_none() && parse_tls_client_hello(payload).is_none() {
-            if entry.reassembler.is_some()
-                || crate::parser::tls::is_tls_client_hello_prefix(payload)
-            {
-                let reasm = entry
-                    .reassembler
-                    .get_or_insert_with(ClientHelloReassembler::new);
-                match reasm.push_chunk(payload) {
-                    ReasmFeed::Ready => {
-                        reasm_owned = Some(reasm.buffer().to_vec());
-                        entry.reassembler = None;
-                    }
-                    ReasmFeed::NeedMore => {
-                        stats.packets_passed += 1;
-                        return PacketAction::Pass;
-                    }
-                    ReasmFeed::NotTls | ReasmFeed::Overflow => {
-                        entry.reassembler = None;
-                    }
+        if entry.cached_branch.is_none()
+            && parse_tls_client_hello(payload).is_none()
+            && (entry.reassembler.is_some()
+                || crate::parser::tls::is_tls_client_hello_prefix(payload))
+        {
+            let reasm = entry
+                .reassembler
+                .get_or_insert_with(ClientHelloReassembler::new);
+            match reasm.push_chunk(payload) {
+                ReasmFeed::Ready => {
+                    reasm_owned = Some(reasm.buffer().to_vec());
+                    entry.reassembler = None;
+                }
+                ReasmFeed::NeedMore => {
+                    stats.packets_passed += 1;
+                    return PacketAction::Pass;
+                }
+                ReasmFeed::NotTls | ReasmFeed::Overflow => {
+                    entry.reassembler = None;
                 }
             }
         }
@@ -367,43 +367,39 @@ fn craft_tcp_desync_sequence(
     let is_disorder = bp.actions.contains(&DesyncAction::Multidisorder)
         || bp.actions.contains(&DesyncAction::Fakeddisorder);
 
-    if has_hostfake {
-        if let Some((host_start, host_end)) = resolve_host_bounds(l7, payload.len()) {
-            let fake_host = branch.fake_host_name.as_deref().unwrap_or("www.google.com");
-            let fake_slice = craft_fake_host_slice(host_end - host_start, fake_host);
+    if has_hostfake && let Some((host_start, host_end)) = resolve_host_bounds(l7, payload.len()) {
+        let fake_host = branch.fake_host_name.as_deref().unwrap_or("www.google.com");
+        let fake_slice = craft_fake_host_slice(host_end - host_start, fake_host);
 
-            let seg0 = &payload[..host_start];
-            let seg_host = &payload[host_start..host_end];
-            let seg2 = &payload[host_end..];
+        let seg0 = &payload[..host_start];
+        let seg_host = &payload[host_start..host_end];
+        let seg2 = &payload[host_end..];
 
-            let mut fake_host_opts = fake_opts.clone();
-            fake_host_opts.seq_delta = fake_opts.seq_delta.wrapping_add(host_start as i64);
+        let mut fake_host_opts = fake_opts.clone();
+        fake_host_opts.seq_delta = fake_opts.seq_delta.wrapping_add(host_start as i64);
 
-            if branch.fake_host_altorder {
-                push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
-                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone())
-                {
-                    out.push(p);
-                }
-                push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
-                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
-                    out.push(p);
-                }
-                push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
-            } else {
-                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone())
-                {
-                    out.push(p);
-                }
-                push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
-                push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
-                push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
-                if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
-                    out.push(p);
-                }
+        if branch.fake_host_altorder {
+            push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
+            if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone()) {
+                out.push(p);
             }
-            return out;
+            push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
+            if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
+                out.push(p);
+            }
+            push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
+        } else {
+            if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone()) {
+                out.push(p);
+            }
+            push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
+            push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
+            push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
+            if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
+                out.push(p);
+            }
         }
+        return out;
     }
 
     if has_multisplit || has_fakedsplit {

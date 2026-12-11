@@ -375,7 +375,8 @@ async fn handle_degradation(
                             false,
                             Some(audit),
                         ) {
-                            audit.error("watch", &format!("auto_apply_rollback_failed: {rb_err:#}"));
+                            audit
+                                .error("watch", &format!("auto_apply_rollback_failed: {rb_err:#}"));
                         } else {
                             let _ = send_windows_toast(
                                 "ZeroDPI: Recovery Rolled Back",

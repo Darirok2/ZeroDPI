@@ -196,14 +196,8 @@ pub async fn run_hub_top(
     let endpoint = format!("{base}{target_path}");
     let nonce = generate_nonce_hex();
 
-    let (status, headers, body) = hub_http_with_options(
-        &endpoint,
-        "GET",
-        None,
-        Duration::from_secs(6),
-        Some(&nonce),
-    )
-    .await?;
+    let (status, headers, body) =
+        hub_http_with_options(&endpoint, "GET", None, Duration::from_secs(6), Some(&nonce)).await?;
     if status != 200 {
         bail!(
             "Hub returned HTTP {status}: {}",
@@ -462,6 +456,7 @@ pub async fn upload_scan_diagnostic(
     Ok(format!("{base}{}", ok.url_path))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn maybe_auto_report_scan(
     report: &ScanReport,
     source: &str,
@@ -668,19 +663,29 @@ pub async fn fetch_hub_warm_start_genomes(
     let url = format!("{base}{target_path}");
     let nonce = generate_nonce_hex();
 
-    let (st, headers, body) =
-        match hub_http_with_options(&url, "GET", None, Duration::from_secs(3), Some(&nonce)).await {
-            Ok(r) => r,
-            Err(err) => {
-                audit.warn("hub_warm", &format!("skip err={err:#}"));
-                return Vec::new();
-            }
-        };
+    let (st, headers, body) = match hub_http_with_options(
+        &url,
+        "GET",
+        None,
+        Duration::from_secs(3),
+        Some(&nonce),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            audit.warn("hub_warm", &format!("skip err={err:#}"));
+            return Vec::new();
+        }
+    };
     if st != 200 {
         return Vec::new();
     }
     if let Err(err) = verify_hub_top_headers(&target_path, &nonce, &headers, &body) {
-        audit.warn("hub_warm", &format!("rejected_untrusted_signature: {err:#}"));
+        audit.warn(
+            "hub_warm",
+            &format!("rejected_untrusted_signature: {err:#}"),
+        );
         return Vec::new();
     }
     let Ok(entries) = serde_json::from_slice::<Vec<HubRankedEntry>>(&body) else {
@@ -716,7 +721,12 @@ pub(crate) async fn check_hub_health(app_cfg: &AppConfig) -> Result<String> {
     Ok(format!("{base} (v{ver})"))
 }
 
-fn verify_hub_top_headers(target_path: &str, nonce: &str, headers: &str, body: &[u8]) -> Result<()> {
+fn verify_hub_top_headers(
+    target_path: &str,
+    nonce: &str,
+    headers: &str,
+    body: &[u8],
+) -> Result<()> {
     let pub_hdr = find_header(headers, "X-ZeroDPI-PubKey").unwrap_or(OFFICIAL_HUB_PUBKEY_HEX);
     if !is_trusted_hub_pubkey(pub_hdr) {
         bail!(

@@ -129,8 +129,7 @@ pub async fn wait_for_games_to_exit(
     }
 }
 
-pub const CONFLICTING_DESYNC_PROCESSES: &[&str] =
-    &["winws.exe", "winws2.exe", "goodbyedpi.exe"];
+pub const CONFLICTING_DESYNC_PROCESSES: &[&str] = &["winws.exe", "winws2.exe", "goodbyedpi.exe"];
 
 pub fn detect_conflicting_desync_engines(service_running_fn: impl Fn(&str) -> bool) -> Vec<String> {
     let targets: Vec<String> = CONFLICTING_DESYNC_PROCESSES

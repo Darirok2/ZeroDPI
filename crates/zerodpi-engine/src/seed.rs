@@ -367,10 +367,10 @@ fn parse_bat_file(path: &Path, name: &str) -> Result<Option<StrategyGenome>> {
     let mut seen_kinds = HashSet::new();
 
     for raw_branch in args_str_split_new(&tokens) {
-        if let Some(policy) = parse_branch_tokens(&raw_branch) {
-            if seen_kinds.insert(policy.branch) {
-                branches.push(policy);
-            }
+        if let Some(policy) = parse_branch_tokens(&raw_branch)
+            && seen_kinds.insert(policy.branch)
+        {
+            branches.push(policy);
         }
     }
 

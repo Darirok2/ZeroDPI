@@ -2,13 +2,16 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 
-use crate::genome::{BranchKind, BranchPolicy, DesyncAction, StrategyGenome};
+use crate::genome::{
+    BranchKind, BranchPolicy, DesyncAction, MAX_PAYLOAD_BYTES, StrategyGenome, validate_payload_ref,
+};
 use crate::matcher::{HostMatcher, IpMatcher, RuleMatcher};
 
 #[derive(Debug, Clone)]
@@ -76,6 +79,9 @@ pub struct CompiledPolicy {
 
 impl CompiledPolicy {
     pub fn compile(genome: &StrategyGenome, zapret_dir: &Path) -> Result<Self> {
+        if let Err(errs) = genome.validate(None) {
+            bail!("invalid strategy genome: {}", errs.join("; "));
+        }
         let bin_dir = zapret_dir.join("bin");
         let lists_dir = zapret_dir.join("lists");
 
@@ -260,10 +266,7 @@ impl PolicyHotSwap {
     }
 
     pub fn snapshot(&self) -> Arc<CompiledPolicy> {
-        self.current
-            .read()
-            .expect("policy rwlock poisoned")
-            .clone()
+        self.current.read().expect("policy rwlock poisoned").clone()
     }
 
     /// Atomically publishes a new compiled policy and increments generation counter.
@@ -308,7 +311,10 @@ fn load_host_matcher(paths: &[&Path]) -> HostMatcher {
         if let Ok(raw) = fs::read_to_string(p) {
             for line in raw.lines() {
                 let t = line.trim();
-                if t.is_empty() || t.starts_with('#') || t.eq_ignore_ascii_case("domain.example.abc") {
+                if t.is_empty()
+                    || t.starts_with('#')
+                    || t.eq_ignore_ascii_case("domain.example.abc")
+                {
                     continue;
                 }
                 m.insert(t);
@@ -331,8 +337,63 @@ fn load_ip_matcher(paths: &[&Path]) -> IpMatcher {
     m
 }
 
-fn load_payload_bytes_multi(spec: &str, bin_dirs: &[std::path::PathBuf]) -> Option<Vec<u8>> {
+/// Safely resolves a `.bin` payload filename inside `bin_dir`, blocking traversal, symlinks,
+/// NTFS reparse points, and files larger than `MAX_PAYLOAD_BYTES`.
+pub fn resolve_payload_path(bin_dir: &Path, name: &str) -> Result<PathBuf> {
+    let trimmed = name.trim();
+    validate_payload_ref(trimmed).map_err(|e| anyhow::anyhow!(e))?;
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.starts_with('!') {
+        bail!("not a payload file reference: {trimmed}");
+    }
+
+    let canon_dir = fs::canonicalize(bin_dir)
+        .with_context(|| format!("failed to resolve bin_dir {}", bin_dir.display()))?;
+    let candidate = canon_dir.join(trimmed);
+
+    let meta = fs::symlink_metadata(&candidate)
+        .with_context(|| format!("missing payload file {}", candidate.display()))?;
+    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+        bail!(
+            "refusing symlink/reparse payload path {}",
+            candidate.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("payload path is not a regular file {}", candidate.display());
+    }
+    if meta.len() > MAX_PAYLOAD_BYTES as u64 {
+        bail!(
+            "payload file {} ({} bytes) exceeds limit {MAX_PAYLOAD_BYTES}",
+            candidate.display(),
+            meta.len()
+        );
+    }
+
+    let canon_file = fs::canonicalize(&candidate)
+        .with_context(|| format!("failed to canonicalize {}", candidate.display()))?;
+    if !canon_file.starts_with(&canon_dir) || canon_file.parent() != Some(canon_dir.as_path()) {
+        bail!("payload path escaped bin_dir {}", canon_file.display());
+    }
+    Ok(canon_file)
+}
+
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn load_payload_bytes_multi(spec: &str, bin_dirs: &[PathBuf]) -> Option<Vec<u8>> {
     let s = spec.trim();
+    if validate_payload_ref(s).is_err() {
+        return None;
+    }
     if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return decode_hex(hex_str);
     }
@@ -340,20 +401,32 @@ fn load_payload_bytes_multi(spec: &str, bin_dirs: &[std::path::PathBuf]) -> Opti
         return None;
     }
     for dir in bin_dirs {
-        if let Ok(bytes) = fs::read(dir.join(s)) {
-            return Some(bytes);
+        let Ok(safe_path) = resolve_payload_path(dir, s) else {
+            continue;
+        };
+        let Ok(file) = fs::File::open(safe_path) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take((MAX_PAYLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && buf.len() <= MAX_PAYLOAD_BYTES
+        {
+            return Some(buf);
         }
     }
     None
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if hex.is_empty() || hex.len() % 2 != 0 {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() > MAX_PAYLOAD_BYTES * 2 {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    let (chunks, _) = hex.as_bytes().as_chunks::<2>();
+    for pair in chunks {
         let s = std::str::from_utf8(pair).ok()?;
         let val = u8::from_str_radix(s, 16).ok()?;
         out.push(val);
@@ -434,5 +507,46 @@ fn default_fake_payload_for(branch: BranchKind) -> Vec<u8> {
         }
         BranchKind::TcpGeneral80 => b"GET / HTTP/1.1\r\nHost: www.google.com\r\n\r\n".to_vec(),
         _ => default_tls_client_hello(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_payload_path_blocks_traversal_and_oversized_files() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zerodpi_payload_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("ok.bin"), [0x16u8, 0x03, 0x01]).unwrap();
+        fs::write(
+            bin_dir.join("big.bin"),
+            vec![0xAAu8; MAX_PAYLOAD_BYTES + 10],
+        )
+        .unwrap();
+        fs::write(base.join("outside.bin"), [0x01u8]).unwrap();
+
+        assert!(resolve_payload_path(&bin_dir, "ok.bin").is_ok());
+        assert!(resolve_payload_path(&bin_dir, "big.bin").is_err());
+        assert!(resolve_payload_path(&bin_dir, r"..\outside.bin").is_err());
+        assert!(resolve_payload_path(&bin_dir, r"C:\Windows\win.ini").is_err());
+
+        let loaded = load_payload_bytes_multi("ok.bin", std::slice::from_ref(&bin_dir));
+        assert_eq!(loaded, Some(vec![0x16, 0x03, 0x01]));
+        assert_eq!(
+            load_payload_bytes_multi("big.bin", std::slice::from_ref(&bin_dir)),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

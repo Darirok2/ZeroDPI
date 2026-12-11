@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::genome::BranchKind;
+use crate::genome::{BranchKind, validate_autottl_spec};
 use crate::matcher::MatchDecision;
 use crate::packet::FlowKey;
 use crate::parser::tls::ClientHelloReassembler;
@@ -37,36 +37,18 @@ pub fn estimate_hops_from_ttl(observed_ttl: u8) -> u8 {
     initial.saturating_sub(observed_ttl)
 }
 
-/// Computes fake packet TTL from observed SYN-ACK TTL using zapret autottl spec `[delta[:min[-max]]]`.
+/// Computes fake packet TTL from observed SYN-ACK TTL using zapret autottl spec `delta:min-max`.
+/// Never panics even on malformed specs or swapped min/max bounds.
 pub fn compute_autottl(observed_synack_ttl: u8, spec: &str) -> u8 {
-    let mut delta: u8 = 2;
-    let mut min_ttl: u8 = 3;
-    let mut max_ttl: u8 = 20;
-
-    let clean = spec.trim().trim_start_matches(['+', '-']);
-    if !clean.is_empty() {
-        let mut parts = clean.split(':');
-        if let Some(d_str) = parts.next()
-            && let Ok(d) = d_str.parse::<u8>()
-        {
-            delta = d;
-        }
-        if let Some(range_str) = parts.next() {
-            if let Some((min_s, max_s)) = range_str.split_once('-') {
-                if let Ok(mn) = min_s.parse::<u8>() {
-                    min_ttl = mn;
-                }
-                if let Ok(mx) = max_s.parse::<u8>() {
-                    max_ttl = mx.max(min_ttl);
-                }
-            } else if let Ok(mn) = range_str.parse::<u8>() {
-                min_ttl = mn;
-            }
-        }
-    }
-
-    let hops = estimate_hops_from_ttl(observed_synack_ttl);
-    hops.saturating_sub(delta).clamp(min_ttl, max_ttl)
+    let (delta, min_ttl, max_ttl) = validate_autottl_spec(spec).unwrap_or((2, 3, 20));
+    let (lo, hi) = if min_ttl <= max_ttl {
+        (min_ttl, max_ttl)
+    } else {
+        (max_ttl, min_ttl)
+    };
+    let hops = estimate_hops_from_ttl(observed_synack_ttl) as i32;
+    let raw = hops - (delta as i32);
+    raw.max(lo as i32).min(hi as i32).clamp(1, 255) as u8
 }
 
 /// Detects forged DPI RST packets whose IP TTL significantly diverges from the server's SYN-ACK TTL.
@@ -133,5 +115,35 @@ impl ConntrackTable {
 impl Default for ConntrackTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_autottl_validation_and_panic_free_computation() {
+        assert!(validate_autottl_spec("2:3-20").is_ok());
+        assert!(validate_autottl_spec("-2:3-20").is_ok());
+        assert!(validate_autottl_spec("1:1-255").is_ok());
+
+        for bad in ["2:30", "2:30-10", "0:0", "-5:300", "", "abc", "2:3-20:9"] {
+            assert!(
+                validate_autottl_spec(bad).is_err(),
+                "expected autottl '{bad}' to be rejected"
+            );
+            for synack in [0u8, 1, 50, 64, 128, 255] {
+                let ttl = compute_autottl(synack, bad);
+                assert!((1..=255).contains(&ttl));
+            }
+        }
+
+        // Hops for SYN-ACK TTL 50 -> initial 64 - 50 = 14 hops; 14 - 2 = 12 in [3, 20]
+        assert_eq!(compute_autottl(50, "2:3-20"), 12);
+        // Clamped to lower bound 3
+        assert_eq!(compute_autottl(63, "2:3-20"), 3);
+        // Clamped to upper bound 20
+        assert_eq!(compute_autottl(1, "2:3-20"), 20);
     }
 }

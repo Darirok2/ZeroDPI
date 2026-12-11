@@ -24,7 +24,8 @@ pub mod windivert;
 pub use conntrack::ConntrackTable;
 pub use desync::{DesyncStats, PacketAction, process_packet};
 pub use genome::{
-    BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
+    BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, MAX_PAYLOAD_BYTES, SplitPos,
+    StrategyGenome, validate_autottl_spec, validate_payload_ref,
 };
 pub use hub_auth::{OFFICIAL_HUB_PUBKEY_HEX, solve_pow_nonce, verify_hub_signature};
 pub use matcher::{HostMatcher, IpMatcher, MatchDecision, RuleMatcher};

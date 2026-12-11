@@ -2,6 +2,18 @@
 
 Все заметные изменения в **ZeroDPI** документируются в этом файле.
 
+## [0.4.0] — 2026-12-11
+### Безопасность
+- **Целостность WinDivert и системных библиотек:** добавлена проверка pinned SHA-256 хешей `WinDivert.dll` / `WinDivert64.sys` с отклонением symlink/reparse-точек, усилен порядок поиска DLL (`SetDefaultDllDirectories` + `LoadLibraryExW`), загрузка `winsqlite3.dll` зафиксирована в `System32`.
+- **Изоляция SCM-службы (`SYSTEM`):** бинарники, конфиг и `active_policy.json` копируются в защищённые `%ProgramFiles%\ZeroDPI` и `%ProgramData%\ZeroDPI` с проверкой DACL (`Win32AclGuard`) от записи непривилегированными пользователями; в режиме службы отключён поиск по CWD/диску.
+- **Проверка политик, `autottl` и бэкапов:** строгая валидация путей payload-файлов (только `*.bin`/hex до 4096 байт, защита от traversal), лимит `zdpi1:` 16 КБ, безопасный разбор `autottl`, SHA-256 манифест бэкапов (`manifest.sha256`), валидация timestamp и `ImagePath`, лимит удержания (20 копий).
+- **Усиленный клиент Хаба (`G-08`, `G-15`):** поддержка `X-ZeroDPI-Sig-V2` + `X-ZeroDPI-Timestamp` + `X-ZeroDPI-Nonce` и ротации ключей, принудительный HTTPS (кроме loopback), лимит ответа 1 МБ, фильтрация приватных/пользовательских доменов из телеметрии (allowlist публичных хостов) и режим `storage.isp_lookup: manual`.
+
+### Надёжность и движок
+- **Устойчивый WinDivert-цикл и SCM (`G-06`, `G-07`):** обработка ошибок `RecvEx`/`SendEx` с fail-open реинжектом, защита от LSO нулевой длины, зависимость службы от `BFE` и автоперезапуск при сбоях; `ServiceRestoreGuard` и улучшенный `ServicePauseGuard` с гарантированным откатом при частичной остановке и защитой от `ERROR_ACCESS_DENIED` в watchdog.
+- **Разделение кэша и улучшение эволюции (`G-05`, `G-09`, `G-13`, `G-22`):** изоляция `live` vs `sim` и версий движка (`engine_version`) в SQLite; запрет кэширования невалидных политик (`invalid_policy`); контрольная проверка доступности сети (`network_down`); повторная верификация Топ-3 финалистов в live-эволюции и экранирование LIKE-запросов в `get_strategy`.
+- **Watch, игры и изоляция потока (`G-10`, `G-11`, `G-12`, `G-14`, `G-20`, `G-21`):** автоматический проверенный откат при деградации в `watch --auto-apply`, расширенный список процессов Riot/Vanguard и отмена по Ctrl+C/таймауту, автодетект физического `ifIdx` (в обход VPN/TUN), настраиваемый `probe.enable_discord_voice`, строгий scope `InboundRstShield`/`wssize` + `rst_ttl_threshold`, очистка кэша conntrack при hot-swap, атомарная запись конфигов (`AppPaths`) и защита `run-policy` от конфликта с `winws`/`GoodbyeDPI` (`--allow-coexist`).
+
 ## [0.3.7] — 2026-12-11
 ### Исправлено
 - **Пробы YouTube GGC (`HTTP 204`/`304`):** ответ без тела теперь корректно засчитывается как `OK`, убран ложный вердикт `DPI_RST` на `rr*---sn-*.googlevideo.com/generate_204`.

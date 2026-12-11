@@ -1343,7 +1343,9 @@ pub(crate) async fn run_live_evolution(
     }
     stop_flag.store(true, Ordering::SeqCst);
     session.shutdown();
-    let _ = worker.join();
+    if let Ok(Err(err)) = worker.join() {
+        audit.error("evolve", &format!("windivert_worker_error={err:#}"));
+    }
     drop(session);
     drop(_service_guard);
     if !json {

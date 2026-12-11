@@ -15,12 +15,15 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG,
-    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_DELAYED_AUTO_START_INFO,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
 
 pub const ZERODPI_SERVICE_NAME: &str = "ZeroDPI";
@@ -41,7 +44,10 @@ pub struct ZapretServiceSnapshot {
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 struct RegKeyGuard(HKEY);
@@ -70,14 +76,23 @@ pub fn read_service_registry_snapshot(service_name: &str) -> Result<ZapretServic
     let subkey = format!("SYSTEM\\CurrentControlSet\\Services\\{service_name}");
     let wide_subkey = to_wide(&subkey);
     let mut hkey: HKEY = null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
     if rc != 0 || hkey.is_null() {
         bail!("RegOpenKeyExW({subkey}) failed with code {rc}");
     }
     let _guard = RegKeyGuard(hkey);
 
     let image_path = reg_query_string(hkey, "ImagePath")?;
-    let display_name = reg_query_string(hkey, "DisplayName").unwrap_or_else(|_| service_name.to_string());
+    let display_name =
+        reg_query_string(hkey, "DisplayName").unwrap_or_else(|_| service_name.to_string());
     let start_type = reg_query_dword(hkey, "Start").unwrap_or(2);
     let strategy_tag = reg_query_string(hkey, "zerodpi-strategy")
         .or_else(|_| reg_query_string(hkey, "zapret-discord-youtube"))
@@ -192,7 +207,10 @@ pub fn query_service_running(service_name: &str) -> Result<bool> {
     let wide_svc = to_wide(service_name);
     let svc = unsafe { OpenServiceW(scm, wide_svc.as_ptr(), SERVICE_QUERY_STATUS) };
     if svc.is_null() {
-        bail!("OpenServiceW({service_name}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenServiceW({service_name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _svc_g = ScHandleGuard(svc);
 
@@ -208,7 +226,10 @@ pub fn query_service_running(service_name: &str) -> Result<bool> {
         )
     };
     if ok == 0 {
-        bail!("QueryServiceStatusEx failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "QueryServiceStatusEx failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     Ok(ssp.dwCurrentState == SERVICE_RUNNING)
 }
@@ -223,7 +244,10 @@ pub fn stop_service(service_name: &str, timeout: Duration) -> Result<()> {
     let wide_svc = to_wide(service_name);
     let svc = unsafe { OpenServiceW(scm, wide_svc.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS) };
     if svc.is_null() {
-        bail!("OpenServiceW({service_name}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenServiceW({service_name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _svc_g = ScHandleGuard(svc);
 
@@ -261,7 +285,10 @@ pub fn start_service(service_name: &str, timeout: Duration) -> Result<()> {
     let wide_svc = to_wide(service_name);
     let svc = unsafe { OpenServiceW(scm, wide_svc.as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS) };
     if svc.is_null() {
-        bail!("OpenServiceW({service_name}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenServiceW({service_name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _svc_g = ScHandleGuard(svc);
 
@@ -327,7 +354,10 @@ pub fn install_or_update_service(
 ) -> Result<()> {
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
-        bail!("OpenSCManagerW(ALL_ACCESS) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenSCManagerW(ALL_ACCESS) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _scm_g = ScHandleGuard(scm);
 
@@ -335,7 +365,20 @@ pub fn install_or_update_service(
     let wide_disp = to_wide(display_name);
     let wide_bin = to_wide(image_path);
 
-    let svc = unsafe { OpenServiceW(scm, wide_svc.as_ptr(), SERVICE_CHANGE_CONFIG) };
+    let wide_deps: Option<Vec<u16>> = if service_name.eq_ignore_ascii_case(ZERODPI_SERVICE_NAME) {
+        Some("BFE\0\0".encode_utf16().collect())
+    } else {
+        None
+    };
+    let deps_ptr = wide_deps.as_ref().map_or(null(), |v| v.as_ptr());
+
+    let svc = unsafe {
+        OpenServiceW(
+            scm,
+            wide_svc.as_ptr(),
+            SERVICE_CHANGE_CONFIG | SERVICE_START,
+        )
+    };
     if !svc.is_null() {
         let _svc_g = ScHandleGuard(svc);
         let ok = unsafe {
@@ -347,15 +390,19 @@ pub fn install_or_update_service(
                 wide_bin.as_ptr(),
                 null(),
                 null_mut(),
-                null(),
+                deps_ptr,
                 null(),
                 null(),
                 wide_disp.as_ptr(),
             )
         };
         if ok == 0 {
-            bail!("ChangeServiceConfigW({service_name}) failed: {}", std::io::Error::last_os_error());
+            bail!(
+                "ChangeServiceConfigW({service_name}) failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
+        configure_zerodpi_scm_metadata(svc, service_name, start_type);
     } else {
         let mut last_err = None;
         let mut created_handle: SC_HANDLE = null_mut();
@@ -372,7 +419,7 @@ pub fn install_or_update_service(
                     wide_bin.as_ptr(),
                     null(),
                     null_mut(),
-                    null(),
+                    deps_ptr,
                     null(),
                     null(),
                 )
@@ -394,13 +441,16 @@ pub fn install_or_update_service(
         if created_handle.is_null() {
             if let Some(err) = last_err {
                 if err.raw_os_error() == Some(1072) {
-                    bail!("Служба {service_name} помечена на удаление Windows (код 1072) — закройте services.msc (если открыт) и повторите попытку.");
+                    bail!(
+                        "Служба {service_name} помечена на удаление Windows (код 1072) — закройте services.msc (если открыт) и повторите попытку."
+                    );
                 }
                 bail!("CreateServiceW({service_name}) failed: {err}");
             }
             bail!("CreateServiceW({service_name}) failed");
         }
         let _svc_g = ScHandleGuard(created_handle);
+        configure_zerodpi_scm_metadata(created_handle, service_name, start_type);
     }
 
     if let Some(tag) = strategy_tag {
@@ -409,17 +459,82 @@ pub fn install_or_update_service(
     Ok(())
 }
 
+fn configure_zerodpi_scm_metadata(svc: SC_HANDLE, service_name: &str, start_type: u32) {
+    if !service_name.eq_ignore_ascii_case(ZERODPI_SERVICE_NAME) {
+        return;
+    }
+    let mut wide_desc = to_wide("ZeroDPI WinDivert DPI bypass service");
+    let desc = SERVICE_DESCRIPTIONW {
+        lpDescription: wide_desc.as_mut_ptr(),
+    };
+    unsafe {
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_DESCRIPTION,
+            &desc as *const _ as *const _,
+        );
+    }
+
+    let mut actions = [
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 30_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 60_000,
+        },
+    ];
+    let fa = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 86_400,
+        lpRebootMsg: null_mut(),
+        lpCommand: null_mut(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    unsafe {
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            &fa as *const _ as *const _,
+        );
+    }
+
+    if start_type == START_TYPE_AUTO {
+        let delayed = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: 1,
+        };
+        unsafe {
+            let _ = ChangeServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                &delayed as *const _ as *const _,
+            );
+        }
+    }
+}
+
 pub fn set_service_start_type(service_name: &str, start_type: u32) -> Result<()> {
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
-        bail!("OpenSCManagerW(ALL_ACCESS) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenSCManagerW(ALL_ACCESS) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _scm_g = ScHandleGuard(scm);
 
     let wide_svc = to_wide(service_name);
     let svc = unsafe { OpenServiceW(scm, wide_svc.as_ptr(), SERVICE_CHANGE_CONFIG) };
     if svc.is_null() {
-        bail!("OpenServiceW({service_name}, CHANGE_CONFIG) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenServiceW({service_name}, CHANGE_CONFIG) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _svc_g = ScHandleGuard(svc);
 
@@ -439,7 +554,10 @@ pub fn set_service_start_type(service_name: &str, start_type: u32) -> Result<()>
         )
     };
     if ok == 0 {
-        bail!("ChangeServiceConfigW({service_name}, start_type={start_type}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "ChangeServiceConfigW({service_name}, start_type={start_type}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }
@@ -452,7 +570,10 @@ pub fn delete_service(service_name: &str) -> Result<()> {
 
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
-        bail!("OpenSCManagerW(ALL_ACCESS) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenSCManagerW(ALL_ACCESS) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _scm_g = ScHandleGuard(scm);
 
@@ -485,14 +606,20 @@ pub fn update_service_config(
 ) -> Result<()> {
     let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
-        bail!("OpenSCManagerW(ALL_ACCESS) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenSCManagerW(ALL_ACCESS) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _scm_g = ScHandleGuard(scm);
 
     let wide_svc = to_wide(service_name);
     let svc = unsafe { OpenServiceW(scm, wide_svc.as_ptr(), SERVICE_CHANGE_CONFIG) };
     if svc.is_null() {
-        bail!("OpenServiceW(CHANGE_CONFIG) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "OpenServiceW(CHANGE_CONFIG) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let _svc_g = ScHandleGuard(svc);
 
@@ -513,7 +640,10 @@ pub fn update_service_config(
         )
     };
     if ok == 0 {
-        bail!("ChangeServiceConfigW failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "ChangeServiceConfigW failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     if let Some(tag) = strategy_tag {

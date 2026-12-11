@@ -82,11 +82,14 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
+const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066;
+
 fn set_status(
     handle: SERVICE_STATUS_HANDLE,
     current_state: u32,
     controls_accepted: u32,
     win32_exit_code: u32,
+    service_specific_exit_code: u32,
     check_point: u32,
     wait_hint: u32,
 ) {
@@ -95,7 +98,7 @@ fn set_status(
         dwCurrentState: current_state,
         dwControlsAccepted: controls_accepted,
         dwWin32ExitCode: win32_exit_code,
-        dwServiceSpecificExitCode: 0,
+        dwServiceSpecificExitCode: service_specific_exit_code,
         dwCheckPoint: check_point,
         dwWaitHint: wait_hint,
     };
@@ -116,7 +119,7 @@ unsafe extern "system" fn service_ctrl_handler(
                 && let Some(ctrl) = guard.as_ref()
             {
                 let h = ctrl.status_handle as SERVICE_STATUS_HANDLE;
-                set_status(h, SERVICE_STOP_PENDING, 0, 0, 1, 5_000);
+                set_status(h, SERVICE_STOP_PENDING, 0, 0, 0, 1, 5_000);
                 ctrl.stop_flag.store(true, Ordering::SeqCst);
                 ctrl.session.shutdown();
             }
@@ -140,7 +143,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         return;
     }
 
-    set_status(status_handle, SERVICE_START_PENDING, 0, 0, 1, 10_000);
+    set_status(status_handle, SERVICE_START_PENDING, 0, 0, 0, 1, 10_000);
 
     let err_marker_path = cfg.logs_dir.join("service_last_error.txt");
     let _ = fs::remove_file(&err_marker_path);
@@ -163,7 +166,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             if let Some(log) = audit.as_ref() {
                 log.flush();
             }
-            set_status(status_handle, SERVICE_STOPPED, 0, 0, 0, 0);
+            set_status(status_handle, SERVICE_STOPPED, 0, 0, 0, 0, 0);
         }
         Err(err) => {
             let _ = fs::create_dir_all(&cfg.logs_dir);
@@ -172,7 +175,15 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
                 log.error("service_host", &format!("service_failed: {err:#}"));
                 log.flush();
             }
-            set_status(status_handle, SERVICE_STOPPED, 0, 1, 0, 0);
+            set_status(
+                status_handle,
+                SERVICE_STOPPED,
+                0,
+                ERROR_SERVICE_SPECIFIC_ERROR,
+                1,
+                0,
+                0,
+            );
         }
     }
 }
@@ -275,6 +286,7 @@ fn run_engine_for_service(
             0,
             0,
             0,
+            0,
         );
     } else {
         install_ctrl_handler();
@@ -304,7 +316,7 @@ fn run_engine_for_service(
         );
     }
 
-    let stats = api.run_loop(session.handle(), &stop, &hot_swap);
+    let loop_res = api.run_loop(session.handle(), &stop, &hot_swap);
 
     if status_handle.is_some()
         && let Ok(mut guard) = ACTIVE_CONTROL.lock()
@@ -313,16 +325,19 @@ fn run_engine_for_service(
     }
     drop(session);
 
+    let stats = loop_res?;
     if let Some(log) = audit {
         log.info(
             "run_policy",
             &format!(
-                "engine_stopped seen={} desynced={} rsts_dropped={} quic={} discord_voice={}",
+                "engine_stopped seen={} desynced={} rsts_dropped={} quic={} discord_voice={} recv_err={} send_err={}",
                 stats.packets_seen,
                 stats.packets_desynced,
                 stats.fake_rsts_dropped,
                 stats.quic_desynced,
-                stats.discord_voice_desynced
+                stats.discord_voice_desynced,
+                stats.recv_errors,
+                stats.send_errors
             ),
         );
         log.log_memory("run_policy");

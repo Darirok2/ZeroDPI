@@ -28,6 +28,8 @@ pub struct DesyncStats {
     pub wssize_clamped: u64,
     pub quic_desynced: u64,
     pub discord_voice_desynced: u64,
+    pub recv_errors: u64,
+    pub send_errors: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -258,7 +260,10 @@ fn handle_outbound_tcp(
     // Apply optional TLS record-level split first
     let mut working_payload: Cow<'_, [u8]> = Cow::Borrowed(payload);
     let mut active_l7 = l7;
-    if branch.policy.actions.contains(&DesyncAction::TlsRecordSplit)
+    if branch
+        .policy
+        .actions
+        .contains(&DesyncAction::TlsRecordSplit)
         && let L7Metadata::Tls(ref tls) = active_l7
         && reasm_buf_opt.is_none()
         && let Some(split_recs) = split_tls_into_two_records(payload, tls.midsld_offset)
@@ -345,12 +350,9 @@ fn craft_tcp_desync_sequence(
         && !branch.fake_payload_bytes.is_empty()
     {
         for _ in 0..bp.repeats.max(1) {
-            if let Some(pkt) = build_tcp_packet(
-                raw,
-                parsed,
-                &branch.fake_payload_bytes,
-                fake_opts.clone(),
-            ) {
+            if let Some(pkt) =
+                build_tcp_packet(raw, parsed, &branch.fake_payload_bytes, fake_opts.clone())
+            {
                 out.push(pkt);
             }
         }
@@ -367,10 +369,7 @@ fn craft_tcp_desync_sequence(
 
     if has_hostfake {
         if let Some((host_start, host_end)) = resolve_host_bounds(l7, payload.len()) {
-            let fake_host = branch
-                .fake_host_name
-                .as_deref()
-                .unwrap_or("www.google.com");
+            let fake_host = branch.fake_host_name.as_deref().unwrap_or("www.google.com");
             let fake_slice = craft_fake_host_slice(host_end - host_start, fake_host);
 
             let seg0 = &payload[..host_start];

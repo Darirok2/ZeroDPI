@@ -339,24 +339,31 @@ impl WinDivertApi {
         Ok(handle)
     }
 
-    /// Runs a batched WinDivertRecvEx / WinDivertSendEx loop until `stop` becomes true.
+    /// Runs a batched WinDivertRecvEx / WinDivertSendEx loop until `stop` becomes true
+    /// or `WinDivertShutdown` signals clean stop. Returns `Err` on fatal driver failures.
     pub fn run_loop(
         &self,
         handle: isize,
         stop: &AtomicBool,
         hot_swap: &PolicyHotSwap,
-    ) -> DesyncStats {
+    ) -> Result<DesyncStats> {
+        const ERROR_NO_DATA: i32 = 232;
+        const ERROR_OPERATION_ABORTED: i32 = 995;
+        const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+        const ERROR_IO_PENDING: i32 = 997;
+
         let mut recv_buf = vec![0u8; RECV_BUF_BYTES];
         let mut addrs = [WinDivertAddress::default(); BATCH_CAP];
         let mut conntrack = ConntrackTable::new();
         let mut stats = DesyncStats::default();
         let mut cache = LocalPolicyCache::new(hot_swap);
         let started = Instant::now();
+        let mut consecutive_transient = 0u32;
 
         let mut pass_buf = Vec::with_capacity(RECV_BUF_BYTES);
         let mut pass_addrs = Vec::with_capacity(BATCH_CAP);
 
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Acquire) {
             let mut read_len: u32 = 0;
             let mut addr_len: u32 = (BATCH_CAP * size_of::<WinDivertAddress>()) as u32;
             let ok = unsafe {
@@ -372,8 +379,33 @@ impl WinDivertApi {
                 )
             };
             if ok == 0 {
-                break;
+                let os_err = std::io::Error::last_os_error();
+                let raw = os_err.raw_os_error();
+                if stop.load(Ordering::Acquire)
+                    || matches!(raw, Some(ERROR_NO_DATA) | Some(ERROR_OPERATION_ABORTED))
+                {
+                    break;
+                }
+                if matches!(
+                    raw,
+                    Some(ERROR_INSUFFICIENT_BUFFER) | Some(ERROR_IO_PENDING)
+                ) {
+                    stats.recv_errors += 1;
+                    consecutive_transient += 1;
+                    if consecutive_transient > 8 {
+                        bail!("WinDivertRecvEx exceeded max transient retries: {os_err}");
+                    }
+                    let delay_ms = (5u64 << (consecutive_transient - 1)).min(100);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    continue;
+                }
+                stats.recv_errors += 1;
+                bail!(
+                    "WinDivertRecvEx failed fatally (recv_errors={}): {os_err}",
+                    stats.recv_errors
+                );
             }
+            consecutive_transient = 0;
 
             let pkt_count = (addr_len as usize) / size_of::<WinDivertAddress>();
             let now_ms = started.elapsed().as_millis() as u64;
@@ -384,16 +416,23 @@ impl WinDivertApi {
             pass_buf.clear();
             pass_addrs.clear();
 
-            for idx in 0..pkt_count {
+            for &raw_addr in addrs.iter().take(pkt_count) {
                 if offset >= total_bytes {
                     break;
                 }
-                let pkt_len =
-                    packet_wire_len(&recv_buf[offset..total_bytes]).unwrap_or(total_bytes - offset);
+                let rem = &recv_buf[offset..total_bytes];
+                let Some(pkt_len) = packet_wire_len(rem) else {
+                    if pkt_count == 1 {
+                        // Likely LSO/TSO jumbo segment: pass untouched without splitting.
+                        pass_buf.extend_from_slice(rem);
+                        pass_addrs.push(raw_addr);
+                    }
+                    break;
+                };
                 let pkt = &recv_buf[offset..offset + pkt_len];
                 offset += pkt_len;
 
-                let mut addr = addrs[idx];
+                let mut addr = raw_addr;
                 match process_packet(
                     pkt,
                     addr.is_outbound(),
@@ -410,60 +449,55 @@ impl WinDivertApi {
                     PacketAction::Replace(crafted) => {
                         // Preserve strict FIFO wire order when Pass packets precede Replace in the same batch
                         if !pass_addrs.is_empty() {
-                            let mut sent: u32 = 0;
-                            unsafe {
-                                let _ = (self.send_ex)(
-                                    handle,
-                                    pass_buf.as_ptr() as *const c_void,
-                                    pass_buf.len() as u32,
-                                    &mut sent,
-                                    0,
-                                    pass_addrs.as_ptr(),
-                                    (pass_addrs.len() * size_of::<WinDivertAddress>()) as u32,
-                                    null_mut(),
-                                );
+                            if !self.send_batch(handle, &pass_buf, &pass_addrs) {
+                                stats.send_errors += 1;
                             }
                             pass_buf.clear();
                             pass_addrs.clear();
                         }
                         addr.clear_checksum_flags();
-                        for cp in crafted {
-                            let mut sent: u32 = 0;
-                            unsafe {
-                                let _ = (self.send_ex)(
-                                    handle,
-                                    cp.as_ptr() as *const c_void,
-                                    cp.len() as u32,
-                                    &mut sent,
-                                    0,
-                                    &addr,
-                                    size_of::<WinDivertAddress>() as u32,
-                                    null_mut(),
-                                );
+                        let mut any_send_failed = false;
+                        for cp in &crafted {
+                            if !self.send_batch(handle, cp, std::slice::from_ref(&addr)) {
+                                any_send_failed = true;
+                                break;
                             }
+                        }
+                        if any_send_failed {
+                            stats.send_errors += 1;
+                            // Fail-open: re-inject original unmodified packet so connection is not blackholed.
+                            let _ = self.send_batch(handle, pkt, std::slice::from_ref(&raw_addr));
                         }
                     }
                 }
             }
 
-            if !pass_addrs.is_empty() {
-                let mut sent: u32 = 0;
-                unsafe {
-                    let _ = (self.send_ex)(
-                        handle,
-                        pass_buf.as_ptr() as *const c_void,
-                        pass_buf.len() as u32,
-                        &mut sent,
-                        0,
-                        pass_addrs.as_ptr(),
-                        (pass_addrs.len() * size_of::<WinDivertAddress>()) as u32,
-                        null_mut(),
-                    );
-                }
+            if !pass_addrs.is_empty() && !self.send_batch(handle, &pass_buf, &pass_addrs) {
+                stats.send_errors += 1;
             }
         }
 
-        stats
+        Ok(stats)
+    }
+
+    fn send_batch(&self, handle: isize, buf: &[u8], addrs: &[WinDivertAddress]) -> bool {
+        if addrs.is_empty() || buf.is_empty() {
+            return true;
+        }
+        let mut sent: u32 = 0;
+        let ok = unsafe {
+            (self.send_ex)(
+                handle,
+                buf.as_ptr() as *const c_void,
+                buf.len() as u32,
+                &mut sent,
+                0,
+                addrs.as_ptr(),
+                std::mem::size_of_val(addrs) as u32,
+                null_mut(),
+            )
+        };
+        ok != 0
     }
 
     pub fn shutdown_and_close(&self, handle: isize) {
@@ -522,11 +556,20 @@ fn packet_wire_len(buf: &[u8]) -> Option<usize> {
     let first = *buf.first()?;
     match first >> 4 {
         4 if buf.len() >= 20 => {
-            Some((u16::from_be_bytes([buf[2], buf[3]]) as usize).min(buf.len()))
+            let total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            if total < 20 || total > buf.len() {
+                None
+            } else {
+                Some(total)
+            }
         }
         6 if buf.len() >= 40 => {
             let plen = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-            Some((40 + plen).min(buf.len()))
+            if plen == 0 || 40 + plen > buf.len() {
+                None
+            } else {
+                Some(40 + plen)
+            }
         }
         _ => None,
     }
@@ -535,6 +578,30 @@ fn packet_wire_len(buf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_packet_wire_len_rejects_lso_zero_and_truncated() {
+        let mut ipv4_ok = vec![0u8; 40];
+        ipv4_ok[0] = 0x45;
+        ipv4_ok[2..4].copy_from_slice(&40u16.to_be_bytes());
+        assert_eq!(packet_wire_len(&ipv4_ok), Some(40));
+
+        // LSO / TSO offloaded IPv4 packet has total_len == 0
+        let mut ipv4_lso = vec![0u8; 64];
+        ipv4_lso[0] = 0x45;
+        assert_eq!(packet_wire_len(&ipv4_lso), None);
+
+        // Truncated IPv4 total_len < 20
+        ipv4_lso[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert_eq!(packet_wire_len(&ipv4_lso), None);
+
+        // Valid IPv6 vs LSO/jumbogram IPv6 plen == 0
+        let mut ipv6 = vec![0u8; 60];
+        ipv6[0] = 0x60;
+        assert_eq!(packet_wire_len(&ipv6), None);
+        ipv6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        assert_eq!(packet_wire_len(&ipv6), Some(60));
+    }
 
     #[test]
     fn test_verify_windivert_integrity_rejects_tampered_binaries() {

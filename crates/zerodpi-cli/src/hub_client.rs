@@ -555,7 +555,7 @@ async fn hub_http_with_timeout(
     let addr_str = format!("{host}:{port}");
     let payload_len = body.map_or(0, |b| b.len());
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI/{}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         env!("CARGO_PKG_VERSION")
     );
     if body.is_some() {
@@ -590,9 +590,14 @@ async fn hub_http_with_timeout(
             tls.write_all(b).await?;
         }
         let mut buf = Vec::with_capacity(16 * 1024);
-        timeout(Duration::from_secs(8), tls.read_to_end(&mut buf))
+        match timeout(Duration::from_secs(8), tls.read_to_end(&mut buf))
             .await
-            .context("Hub TLS read timed out")??;
+            .context("Hub TLS read timed out")?
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => {}
+            Err(e) => return Err(e).context("Hub TLS read failed"),
+        }
         buf
     } else {
         let mut tcp = tcp;
@@ -607,6 +612,10 @@ async fn hub_http_with_timeout(
         buf
     };
 
+    parse_http_response(&raw_resp)
+}
+
+fn parse_http_response(raw_resp: &[u8]) -> Result<(u16, String, Vec<u8>)> {
     let sep = raw_resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -618,7 +627,48 @@ async fn hub_http_with_timeout(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .context("missing HTTP status code from Hub")?;
-    Ok((status, headers, raw_resp[sep + 4..].to_vec()))
+    let raw_body = &raw_resp[sep + 4..];
+    let is_chunked = find_header(&headers, "Transfer-Encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, headers, body))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    loop {
+        let rest = &raw[pos..];
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .context("malformed chunked response: missing chunk size CRLF")?;
+        let size_line = std::str::from_utf8(&rest[..line_end])
+            .context("malformed chunked response: non-UTF8 chunk size")?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .with_context(|| format!("invalid chunked size '{hex_part}'"))?;
+        pos += line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .context("chunked size overflow")?;
+        if end + 2 > raw.len() {
+            bail!("truncated chunked response body");
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        if &raw[end..end + 2] != b"\r\n" {
+            bail!("malformed chunked response: missing CRLF after chunk payload");
+        }
+        pos = end + 2;
+    }
+    Ok(out)
 }
 
 fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
@@ -649,4 +699,45 @@ fn find_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_chunked_body, parse_http_response};
+
+    #[test]
+    fn decode_chunked_single_and_multi() {
+        let single = b"5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(single).unwrap(), b"hello");
+
+        let multi = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(multi).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn decode_chunked_with_extension() {
+        let ext = b"5;foo=bar\r\nhello\r\n0;last=1\r\n\r\n";
+        assert_eq!(decode_chunked_body(ext).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn decode_chunked_rejects_truncated_and_invalid() {
+        assert!(decode_chunked_body(b"a\r\nshort\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"zzz\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"5\r\nhello").is_err());
+    }
+
+    #[test]
+    fn parse_http_response_handles_content_length_and_chunked() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world";
+        let (st, _, body) = parse_http_response(plain).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, b"hello world");
+
+        let chunked =
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n6\r\n[{\"ok\"\r\n4\r\n:1}]\r\n0\r\n\r\n";
+        let (st2, _, body2) = parse_http_response(chunked).unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(body2, b"[{\"ok\":1}]");
+    }
 }

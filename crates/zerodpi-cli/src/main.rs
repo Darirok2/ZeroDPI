@@ -1512,6 +1512,10 @@ pub(crate) async fn run_apply_command(
     )
     .await;
 
+    let mut restore_guard = win::scm::ServiceRestoreGuard::new(Arc::new(win::scm::Win32ServiceApi));
+    restore_guard.capture(ZAPRET_SERVICE_NAME);
+    restore_guard.capture(ZERODPI_SERVICE_NAME);
+
     let zapret_installed = service_exists(ZAPRET_SERVICE_NAME);
     let zapret_running =
         zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
@@ -1634,16 +1638,13 @@ pub(crate) async fn run_apply_command(
             "apply",
             &format!("start_zerodpi_failed err={err} detail={:?}", svc_detail),
         );
-        let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
-        if should_stop_zapret && zapret_running {
-            eprintln!(
-                "[ZeroDPI] Не удалось запустить `{ZERODPI_SERVICE_NAME}` ({err}). Возвращаю `{ZAPRET_SERVICE_NAME}`..."
-            );
-            let _ = set_service_start_type(ZAPRET_SERVICE_NAME, START_TYPE_AUTO);
-            let _ = start_service(ZAPRET_SERVICE_NAME, std::time::Duration::from_secs(15));
-        }
+        eprintln!(
+            "[ZeroDPI] Не удалось запустить `{ZERODPI_SERVICE_NAME}` ({err}). Восстанавливаю исходное состояние служб..."
+        );
+        drop(restore_guard);
         return Err(err);
     }
+    restore_guard.commit();
     status_step_done("OK");
 
     audit.info(

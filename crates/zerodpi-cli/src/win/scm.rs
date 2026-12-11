@@ -6,6 +6,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -653,9 +654,183 @@ pub fn update_service_config(
     Ok(())
 }
 
+/// Abstract service control interface enabling deterministic offline unit tests for restore/watchdog guards.
+pub trait ServiceApi: Send + Sync {
+    fn service_exists(&self, service_name: &str) -> bool;
+    fn query_running(&self, service_name: &str) -> Result<bool>;
+    fn read_start_type(&self, service_name: &str) -> Option<u32>;
+    fn start_service(&self, service_name: &str, timeout: Duration) -> Result<()>;
+    fn stop_service(&self, service_name: &str, timeout: Duration) -> Result<()>;
+    fn set_start_type(&self, service_name: &str, start_type: u32) -> Result<()>;
+}
+
+pub struct Win32ServiceApi;
+
+impl ServiceApi for Win32ServiceApi {
+    fn service_exists(&self, service_name: &str) -> bool {
+        service_exists(service_name)
+    }
+
+    fn query_running(&self, service_name: &str) -> Result<bool> {
+        query_service_running(service_name)
+    }
+
+    fn read_start_type(&self, service_name: &str) -> Option<u32> {
+        read_service_registry_snapshot(service_name)
+            .ok()
+            .map(|s| s.start_type)
+    }
+
+    fn start_service(&self, service_name: &str, timeout: Duration) -> Result<()> {
+        start_service(service_name, timeout)
+    }
+
+    fn stop_service(&self, service_name: &str, timeout: Duration) -> Result<()> {
+        stop_service(service_name, timeout)
+    }
+
+    fn set_start_type(&self, service_name: &str, start_type: u32) -> Result<()> {
+        set_service_start_type(service_name, start_type)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SavedServiceState {
+    name: String,
+    was_running: bool,
+    original_start_type: Option<u32>,
+}
+
+/// RAII rollback guard capturing initial service running state and start type before mutations,
+/// automatically restoring captured services on early error/drop unless `.commit()` is called.
+pub struct ServiceRestoreGuard {
+    api: Arc<dyn ServiceApi>,
+    entries: Vec<SavedServiceState>,
+    committed: bool,
+}
+
+impl ServiceRestoreGuard {
+    pub fn new(api: Arc<dyn ServiceApi>) -> Self {
+        Self {
+            api,
+            entries: Vec::new(),
+            committed: false,
+        }
+    }
+
+    pub fn capture(&mut self, service_name: &str) {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(service_name))
+        {
+            return;
+        }
+        if !self.api.service_exists(service_name) {
+            return;
+        }
+        let was_running = self.api.query_running(service_name).unwrap_or(false);
+        let original_start_type = self.api.read_start_type(service_name);
+        self.entries.push(SavedServiceState {
+            name: service_name.to_string(),
+            was_running,
+            original_start_type,
+        });
+    }
+
+    pub fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ServiceRestoreGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for entry in self.entries.iter().rev() {
+            if let Some(st) = entry.original_start_type {
+                let _ = self.api.set_start_type(&entry.name, st);
+            }
+            if entry.was_running {
+                let _ = self.api.start_service(&entry.name, Duration::from_secs(15));
+            } else if self.api.query_running(&entry.name).unwrap_or(false) {
+                let _ = self.api.stop_service(&entry.name, Duration::from_secs(15));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    struct MockSvcApi {
+        states: Mutex<HashMap<String, (bool, u32)>>,
+    }
+
+    impl ServiceApi for MockSvcApi {
+        fn service_exists(&self, name: &str) -> bool {
+            self.states.lock().unwrap().contains_key(name)
+        }
+        fn query_running(&self, name: &str) -> Result<bool> {
+            Ok(self
+                .states
+                .lock()
+                .unwrap()
+                .get(name)
+                .map(|v| v.0)
+                .unwrap_or(false))
+        }
+        fn read_start_type(&self, name: &str) -> Option<u32> {
+            self.states.lock().unwrap().get(name).map(|v| v.1)
+        }
+        fn start_service(&self, name: &str, _timeout: Duration) -> Result<()> {
+            if let Some(v) = self.states.lock().unwrap().get_mut(name) {
+                v.0 = true;
+            }
+            Ok(())
+        }
+        fn stop_service(&self, name: &str, _timeout: Duration) -> Result<()> {
+            if let Some(v) = self.states.lock().unwrap().get_mut(name) {
+                v.0 = false;
+            }
+            Ok(())
+        }
+        fn set_start_type(&self, name: &str, st: u32) -> Result<()> {
+            if let Some(v) = self.states.lock().unwrap().get_mut(name) {
+                v.1 = st;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_service_restore_guard_restores_on_uncommitted_drop() {
+        let mut init = HashMap::new();
+        init.insert("zapret".to_string(), (true, START_TYPE_AUTO));
+        init.insert("ZeroDPI".to_string(), (false, START_TYPE_MANUAL));
+        let api = Arc::new(MockSvcApi {
+            states: Mutex::new(init),
+        });
+
+        {
+            let mut guard = ServiceRestoreGuard::new(api.clone());
+            guard.capture("zapret");
+            guard.capture("ZeroDPI");
+            api.stop_service("zapret", Duration::from_secs(1)).unwrap();
+            api.set_start_type("zapret", START_TYPE_MANUAL).unwrap();
+            api.start_service("ZeroDPI", Duration::from_secs(1))
+                .unwrap();
+            // dropped without commit!
+        }
+
+        let st = api.states.lock().unwrap();
+        assert_eq!(st.get("zapret"), Some(&(true, START_TYPE_AUTO)));
+        assert_eq!(st.get("ZeroDPI"), Some(&(false, START_TYPE_MANUAL)));
+    }
 
     #[test]
     fn test_start_type_label_ru() {

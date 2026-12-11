@@ -302,12 +302,18 @@ impl LocalPolicyCache {
 
     #[inline]
     pub fn get(&mut self, slot: &PolicyHotSwap) -> &CompiledPolicy {
+        self.get_with_changed(slot).0
+    }
+
+    #[inline]
+    pub fn get_with_changed(&mut self, slot: &PolicyHotSwap) -> (&CompiledPolicy, bool) {
         let generation = slot.generation.load(Ordering::Acquire);
-        if generation != self.local_gen {
+        let changed = generation != self.local_gen;
+        if changed {
             self.cached = slot.snapshot();
             self.local_gen = generation;
         }
-        &self.cached
+        (&self.cached, changed)
     }
 }
 
@@ -554,5 +560,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_local_policy_cache_reports_generation_change() {
+        let g1 = StrategyGenome {
+            id: "g1".into(),
+            name: "G1".into(),
+            branches: vec![],
+        };
+        let g2 = StrategyGenome {
+            id: "g2".into(),
+            name: "G2".into(),
+            branches: vec![],
+        };
+        let empty_rm = RuleMatcher {
+            include_hosts: HostMatcher::new(),
+            exclude_hosts: HostMatcher::new(),
+            include_ips: IpMatcher::new(),
+            exclude_ips: IpMatcher::new(),
+        };
+        let p1 = Arc::new(CompiledPolicy::from_genome_in_memory(
+            &g1,
+            empty_rm.clone(),
+            empty_rm.clone(),
+            empty_rm.clone(),
+        ));
+        let p2 = Arc::new(CompiledPolicy::from_genome_in_memory(
+            &g2,
+            empty_rm.clone(),
+            empty_rm.clone(),
+            empty_rm,
+        ));
+        let slot = PolicyHotSwap::new(p1);
+        let mut cache = LocalPolicyCache::new(&slot);
+
+        let (cur1, chg1) = cache.get_with_changed(&slot);
+        assert_eq!(cur1.genome_id, "g1");
+        assert!(!chg1);
+
+        slot.swap(p2);
+        let (cur2, chg2) = cache.get_with_changed(&slot);
+        assert_eq!(cur2.genome_id, "g2");
+        assert!(chg2);
+
+        let (cur3, chg3) = cache.get_with_changed(&slot);
+        assert_eq!(cur3.genome_id, "g2");
+        assert!(!chg3);
     }
 }

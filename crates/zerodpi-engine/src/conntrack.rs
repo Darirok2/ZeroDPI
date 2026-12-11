@@ -96,6 +96,13 @@ impl ConntrackTable {
         before - self.entries.len()
     }
 
+    pub fn clear_cached_decisions(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.cached_decision = None;
+            entry.cached_branch = None;
+        }
+    }
+
     fn evict_for_capacity(&mut self, now_ms: u64) {
         self.prune_idle(now_ms);
         if self.entries.len() < MAX_FLOWS {
@@ -145,5 +152,28 @@ mod tests {
         assert_eq!(compute_autottl(63, "2:3-20"), 3);
         // Clamped to upper bound 20
         assert_eq!(compute_autottl(1, "2:3-20"), 20);
+    }
+
+    #[test]
+    fn test_clear_cached_decisions_resets_policy_cache() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let mut ct = ConntrackTable::new();
+        let fk = FlowKey {
+            proto: 6,
+            local_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10)),
+            local_port: 50000,
+            remote_ip: IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14)),
+            remote_port: 443,
+        };
+        let entry = ct.get_or_insert(fk, 100);
+        entry.cached_decision = Some(MatchDecision::Included);
+        entry.cached_branch = Some(BranchKind::TcpGoogle);
+        entry.synack_ttl = Some(54);
+
+        ct.clear_cached_decisions();
+        let after = ct.get(&fk).unwrap();
+        assert_eq!(after.cached_decision, None);
+        assert_eq!(after.cached_branch, None);
+        assert_eq!(after.synack_ttl, Some(54));
     }
 }

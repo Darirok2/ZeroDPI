@@ -451,6 +451,7 @@ impl WinDivertApi {
         let mut stats = DesyncStats::default();
         let mut cache = LocalPolicyCache::new(hot_swap);
         let started = Instant::now();
+        let mut last_prune_ms: u64 = 0;
         let mut consecutive_transient = 0u32;
 
         let mut pass_buf = Vec::with_capacity(RECV_BUF_BYTES);
@@ -502,7 +503,14 @@ impl WinDivertApi {
 
             let pkt_count = (addr_len as usize) / size_of::<WinDivertAddress>();
             let now_ms = started.elapsed().as_millis() as u64;
-            let policy = cache.get(hot_swap);
+            if now_ms.saturating_sub(last_prune_ms) >= 10_000 {
+                conntrack.prune_idle(now_ms);
+                last_prune_ms = now_ms;
+            }
+            let (policy, policy_changed) = cache.get_with_changed(hot_swap);
+            if policy_changed {
+                conntrack.clear_cached_decisions();
+            }
 
             let mut offset = 0usize;
             let total_bytes = read_len as usize;

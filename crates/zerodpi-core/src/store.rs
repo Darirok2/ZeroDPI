@@ -279,6 +279,7 @@ impl CacheStore {
                  evaluated_at_unix INTEGER NOT NULL,
                  report_json TEXT NOT NULL,
                  source TEXT NOT NULL DEFAULT 'live',
+                 engine_version TEXT NOT NULL DEFAULT 'legacy',
                  PRIMARY KEY (genome_hash, isp_key)
              );
              CREATE INDEX IF NOT EXISTS idx_eval_isp_fitness
@@ -305,6 +306,7 @@ impl CacheStore {
     fn ensure_evaluations_source_column(&self) -> Result<()> {
         let guard = self.prepare("PRAGMA table_info(evaluations)")?;
         let mut has_source = false;
+        let mut has_engine_version = false;
         loop {
             let rc = unsafe { (self.api.step)(guard.stmt) };
             if rc == SQLITE_DONE {
@@ -313,9 +315,11 @@ impl CacheStore {
             if rc != SQLITE_ROW {
                 bail!("PRAGMA table_info(evaluations) failed: {}", self.last_err());
             }
-            if self.col_text(&guard, 1)?.eq_ignore_ascii_case("source") {
+            let col = self.col_text(&guard, 1)?;
+            if col.eq_ignore_ascii_case("source") {
                 has_source = true;
-                break;
+            } else if col.eq_ignore_ascii_case("engine_version") {
+                has_engine_version = true;
             }
         }
         drop(guard);
@@ -323,6 +327,11 @@ impl CacheStore {
             self.exec_batch(
                 "ALTER TABLE evaluations ADD COLUMN source TEXT NOT NULL DEFAULT 'live';
                  UPDATE evaluations SET source = 'sim' WHERE isp_key = 'dryrun-sim';",
+            )?;
+        }
+        if !has_engine_version {
+            self.exec_batch(
+                "ALTER TABLE evaluations ADD COLUMN engine_version TEXT NOT NULL DEFAULT 'legacy';",
             )?;
         }
         Ok(())
@@ -364,13 +373,14 @@ impl CacheStore {
         let guard = self.prepare(
             "SELECT fitness, success_ratio, evaluated_at_unix, report_json
              FROM evaluations
-             WHERE genome_hash = ?1 AND isp_key = ?2 AND evaluated_at_unix >= ?3 AND source = ?4
+             WHERE genome_hash = ?1 AND isp_key = ?2 AND evaluated_at_unix >= ?3 AND source = ?4 AND engine_version = ?5
              LIMIT 1",
         )?;
         self.bind_text(&guard, 1, genome_hash)?;
         self.bind_text(&guard, 2, isp_key)?;
         self.bind_i64(&guard, 3, min_ts)?;
         self.bind_text(&guard, 4, source.as_str())?;
+        self.bind_text(&guard, 5, env!("CARGO_PKG_VERSION"))?;
 
         let rc = unsafe { (self.api.step)(guard.stmt) };
         if rc == SQLITE_DONE {
@@ -443,14 +453,15 @@ impl CacheStore {
         let report_json = serde_json::to_string(report)?;
 
         let e_guard = self.prepare(
-            "INSERT INTO evaluations (genome_hash, isp_key, fitness, success_ratio, evaluated_at_unix, report_json, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO evaluations (genome_hash, isp_key, fitness, success_ratio, evaluated_at_unix, report_json, source, engine_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(genome_hash, isp_key) DO UPDATE SET
                  fitness = excluded.fitness,
                  success_ratio = excluded.success_ratio,
                  evaluated_at_unix = excluded.evaluated_at_unix,
                  report_json = excluded.report_json,
-                 source = excluded.source
+                 source = excluded.source,
+                 engine_version = excluded.engine_version
              WHERE evaluations.source != 'live' OR excluded.source = 'live'",
         )?;
         self.bind_text(&e_guard, 1, &hash)?;
@@ -460,6 +471,7 @@ impl CacheStore {
         self.bind_i64(&e_guard, 5, now)?;
         self.bind_text(&e_guard, 6, &report_json)?;
         self.bind_text(&e_guard, 7, source.as_str())?;
+        self.bind_text(&e_guard, 8, env!("CARGO_PKG_VERSION"))?;
         self.step_done(&e_guard, "save_evaluation")?;
 
         Ok(())
@@ -536,14 +548,15 @@ impl CacheStore {
             "SELECT s.genome_json, s.genome_hash, s.complexity, e.fitness, e.success_ratio, e.evaluated_at_unix, e.report_json
              FROM evaluations e
              JOIN strategies s ON s.genome_hash = e.genome_hash
-             WHERE e.isp_key = ?1 AND e.source = ?2 AND e.evaluated_at_unix >= ?3
+             WHERE e.isp_key = ?1 AND e.source = ?2 AND e.evaluated_at_unix >= ?3 AND e.engine_version = ?4
              ORDER BY e.fitness DESC, s.complexity ASC
-             LIMIT ?4",
+             LIMIT ?5",
         )?;
         self.bind_text(&guard, 1, isp_key)?;
         self.bind_text(&guard, 2, source.as_str())?;
         self.bind_i64(&guard, 3, min_ts)?;
-        self.bind_i64(&guard, 4, fetch_limit as i64)?;
+        self.bind_text(&guard, 4, env!("CARGO_PKG_VERSION"))?;
+        self.bind_i64(&guard, 5, fetch_limit as i64)?;
 
         let excl_lower = exclude_hash_prefix
             .map(|p| p.trim().to_ascii_lowercase())
@@ -978,6 +991,40 @@ mod tests {
         store.step_done(&s2, "insert ambig2").unwrap();
 
         assert!(store.get_strategy("abcdef").is_err());
+    }
+
+    #[test]
+    fn test_engine_version_isolates_stale_cached_evaluations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("cache.db");
+        let store = CacheStore::open(&db).unwrap();
+
+        let g = make_genome("stale-v", "Old Version", 2);
+        let hash = g.canonical_hash();
+        store
+            .save_evaluation_with_source(&g, "AS12345_Test", &make_report(0.95), EvalSource::Live)
+            .unwrap();
+        assert!(
+            store
+                .get_cached_eval_for_source(&hash, "AS12345_Test", 24, EvalSource::Live)
+                .unwrap()
+                .is_some()
+        );
+
+        let upd = store
+            .prepare("UPDATE evaluations SET engine_version = '0.0.1-legacy' WHERE genome_hash = ?1")
+            .unwrap();
+        store.bind_text(&upd, 1, &hash).unwrap();
+        store.step_done(&upd, "downgrade_version").unwrap();
+
+        assert!(
+            store
+                .get_cached_eval_for_source(&hash, "AS12345_Test", 24, EvalSource::Live)
+                .unwrap()
+                .is_none(),
+            "stale engine_version cache row must not be returned"
+        );
+        assert!(store.top_strategies("AS12345_Test", 5).unwrap().is_empty());
     }
 }
 

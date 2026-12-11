@@ -1391,7 +1391,19 @@ pub fn run_evolution_with_seeds(
             pool.push(item);
         }
     }
-    let top5 = select_diverse_top5(pool);
+    let mut top5 = select_diverse_top5(pool);
+    if eval_source == EvalSource::Live && !early_stopped && !cancel_check.is_some_and(|f| f()) {
+        verify_top_finalists(
+            targets,
+            store,
+            evaluator,
+            isp_key,
+            eval_source,
+            &mut top5,
+            audit,
+            cancel_check,
+        )?;
+    }
     let needs_tunnel = top5
         .first()
         .map(|t| t.report.needs_tunnel.clone())
@@ -1425,6 +1437,54 @@ pub fn run_evolution_with_seeds(
         top5,
         needs_tunnel,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_top_finalists(
+    targets: &[TargetSpec],
+    store: &CacheStore,
+    evaluator: &mut dyn StrategyEvaluator,
+    isp_key: &str,
+    eval_source: EvalSource,
+    top5: &mut [RankedStrategy],
+    audit: Option<&AuditLogger>,
+    cancel_check: Option<&dyn Fn() -> bool>,
+) -> Result<()> {
+    let finalist_limit = top5.len().min(3);
+    for cand in top5.iter_mut().take(finalist_limit) {
+        if cancel_check.is_some_and(|f| f()) {
+            break;
+        }
+        if cand.report.invalid_policy || cand.fitness <= 0.0 {
+            continue;
+        }
+        let fresh = evaluator.evaluate(&cand.genome, targets);
+        if cancel_check.is_some_and(|f| f()) || fresh.network_down || fresh.invalid_policy {
+            break;
+        }
+        let prev = cand.fitness;
+        cand.fitness = fresh.fitness;
+        cand.success_ratio = fresh.raw_success_ratio;
+        cand.evaluated_at_unix = chrono::Utc::now().timestamp();
+        cand.report = fresh.clone();
+        store.save_evaluation_with_source(&cand.genome, isp_key, &fresh, eval_source)?;
+        if let Some(log) = audit {
+            let h12: String = cand.genome_hash.chars().take(12).collect();
+            log.info(
+                "evolve",
+                &format!(
+                    "finalist_verified hash={h12} prev_fitness={prev:.4} fresh_fitness={:.4}",
+                    cand.fitness
+                ),
+            );
+        }
+    }
+    top5.sort_by(|a, b| {
+        b.fitness
+            .total_cmp(&a.fitness)
+            .then_with(|| a.complexity.cmp(&b.complexity))
+    });
+    Ok(())
 }
 
 #[cfg(test)]

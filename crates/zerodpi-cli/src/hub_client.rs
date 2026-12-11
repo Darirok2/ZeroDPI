@@ -20,8 +20,12 @@ use zerodpi_core::{
     detect_isp_key_for_config,
 };
 use zerodpi_engine::{
-    OFFICIAL_HUB_PUBKEY_HEX, StrategyGenome, solve_pow_nonce, verify_hub_signature,
+    OFFICIAL_HUB_PUBKEY_HEX, StrategyGenome, generate_nonce_hex, is_trusted_hub_pubkey,
+    solve_pow_nonce, verify_hub_response_v2, verify_hub_signature,
 };
+
+const MAX_HUB_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_HUB_SIG_SKEW_SECS: i64 = 600;
 
 #[derive(Debug, Deserialize)]
 pub struct HubRankedEntry {
@@ -107,11 +111,14 @@ pub fn resolve_hub_url_with_cfg(override_url: Option<&str>, cfg_url: Option<&str
             return u.trim().trim_end_matches('/').to_string();
         }
     }
-    let mut candidates = vec![Path::new("hub.txt").to_path_buf()];
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("hub.txt"));
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        candidates.push(Path::new(&pd).join("ZeroDPI").join("hub.txt"));
     }
     for p in candidates {
         if let Ok(raw) = fs::read_to_string(&p) {
@@ -120,8 +127,9 @@ pub fn resolve_hub_url_with_cfg(override_url: Option<&str>, cfg_url: Option<&str
                 if t.is_empty() || t.starts_with('#') {
                     continue;
                 }
-                if t.starts_with("http://") || t.starts_with("https://") {
-                    return t.trim_end_matches('/').to_string();
+                let trimmed = t.trim_end_matches('/');
+                if parse_http_url(trimmed).is_ok() {
+                    return trimmed.to_string();
                 }
             }
         }
@@ -180,13 +188,22 @@ pub async fn run_hub_top(
         }
     };
 
-    let endpoint = if asn.starts_with("AS") && !asn.eq_ignore_ascii_case("AS00000") {
-        format!("{base}/api/top?asn={asn}&limit=5")
+    let target_path = if asn.starts_with("AS") && !asn.eq_ignore_ascii_case("AS00000") {
+        format!("/api/top?asn={asn}&limit=5")
     } else {
-        format!("{base}/api/top?limit=5")
+        "/api/top?limit=5".to_string()
     };
+    let endpoint = format!("{base}{target_path}");
+    let nonce = generate_nonce_hex();
 
-    let (status, headers, body) = hub_http(&endpoint, "GET", None).await?;
+    let (status, headers, body) = hub_http_with_options(
+        &endpoint,
+        "GET",
+        None,
+        Duration::from_secs(6),
+        Some(&nonce),
+    )
+    .await?;
     if status != 200 {
         bail!(
             "Hub returned HTTP {status}: {}",
@@ -194,16 +211,7 @@ pub async fn run_hub_top(
         );
     }
 
-    let sig = find_header(&headers, "X-ZeroDPI-Signature")
-        .context("Hub response rejected: missing X-ZeroDPI-Signature header")?;
-    let pub_hdr = find_header(&headers, "X-ZeroDPI-PubKey").unwrap_or(OFFICIAL_HUB_PUBKEY_HEX);
-    if !pub_hdr.eq_ignore_ascii_case(OFFICIAL_HUB_PUBKEY_HEX) {
-        bail!(
-            "Hub response rejected: untrusted public key {pub_hdr} (expected official ZeroDPI Hub key)"
-        );
-    }
-    verify_hub_signature(&body, sig, OFFICIAL_HUB_PUBKEY_HEX)
-        .map_err(|e| anyhow::anyhow!("Hub response rejected: {e}"))?;
+    verify_hub_top_headers(&target_path, &nonce, &headers, &body)?;
 
     let entries: Vec<HubRankedEntry> =
         serde_json::from_slice(&body).context("invalid JSON from /api/top")?;
@@ -652,14 +660,16 @@ pub async fn fetch_hub_warm_start_genomes(
 ) -> Vec<StrategyGenome> {
     let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
     let asn = isp_key.split('_').next().unwrap_or("");
-    let url = if asn.starts_with("AS") && !asn.eq_ignore_ascii_case("AS00000") {
-        format!("{base}/api/top?asn={asn}&limit=5")
+    let target_path = if asn.starts_with("AS") && !asn.eq_ignore_ascii_case("AS00000") {
+        format!("/api/top?asn={asn}&limit=5")
     } else {
-        format!("{base}/api/top?limit=5")
+        "/api/top?limit=5".to_string()
     };
+    let url = format!("{base}{target_path}");
+    let nonce = generate_nonce_hex();
 
     let (st, headers, body) =
-        match hub_http_with_timeout(&url, "GET", None, Duration::from_secs(3)).await {
+        match hub_http_with_options(&url, "GET", None, Duration::from_secs(3), Some(&nonce)).await {
             Ok(r) => r,
             Err(err) => {
                 audit.warn("hub_warm", &format!("skip err={err:#}"));
@@ -669,14 +679,8 @@ pub async fn fetch_hub_warm_start_genomes(
     if st != 200 {
         return Vec::new();
     }
-    let Some(sig) = find_header(&headers, "X-ZeroDPI-Signature") else {
-        return Vec::new();
-    };
-    let pub_hdr = find_header(&headers, "X-ZeroDPI-PubKey").unwrap_or(OFFICIAL_HUB_PUBKEY_HEX);
-    if !pub_hdr.eq_ignore_ascii_case(OFFICIAL_HUB_PUBKEY_HEX)
-        || verify_hub_signature(&body, sig, OFFICIAL_HUB_PUBKEY_HEX).is_err()
-    {
-        audit.warn("hub_warm", "rejected_untrusted_signature");
+    if let Err(err) = verify_hub_top_headers(&target_path, &nonce, &headers, &body) {
+        audit.warn("hub_warm", &format!("rejected_untrusted_signature: {err:#}"));
         return Vec::new();
     }
     let Ok(entries) = serde_json::from_slice::<Vec<HubRankedEntry>>(&body) else {
@@ -712,6 +716,61 @@ pub(crate) async fn check_hub_health(app_cfg: &AppConfig) -> Result<String> {
     Ok(format!("{base} (v{ver})"))
 }
 
+fn verify_hub_top_headers(target_path: &str, nonce: &str, headers: &str, body: &[u8]) -> Result<()> {
+    let pub_hdr = find_header(headers, "X-ZeroDPI-PubKey").unwrap_or(OFFICIAL_HUB_PUBKEY_HEX);
+    if !is_trusted_hub_pubkey(pub_hdr) {
+        bail!(
+            "Hub response rejected: untrusted public key {pub_hdr} (expected official ZeroDPI Hub key)"
+        );
+    }
+    verify_hub_top_with_pubkey(
+        target_path,
+        nonce,
+        headers,
+        body,
+        chrono::Utc::now().timestamp(),
+        pub_hdr,
+    )
+}
+
+fn verify_hub_top_with_pubkey(
+    target_path: &str,
+    nonce: &str,
+    headers: &str,
+    body: &[u8],
+    now_unix: i64,
+    trusted_pub_hex: &str,
+) -> Result<()> {
+    if let (Some(sig_v2), Some(ts_str)) = (
+        find_header(headers, "X-ZeroDPI-Sig-V2"),
+        find_header(headers, "X-ZeroDPI-Timestamp"),
+    ) {
+        let ts_unix = ts_str
+            .trim()
+            .parse::<i64>()
+            .context("invalid X-ZeroDPI-Timestamp header")?;
+        verify_hub_response_v2(
+            "GET",
+            target_path,
+            ts_unix,
+            nonce,
+            body,
+            sig_v2,
+            trusted_pub_hex,
+            now_unix,
+            MAX_HUB_SIG_SKEW_SECS,
+        )
+        .map_err(|e| anyhow::anyhow!("Hub V2 signature rejected: {e}"))?;
+        return Ok(());
+    }
+
+    let sig = find_header(headers, "X-ZeroDPI-Signature")
+        .context("Hub response rejected: missing X-ZeroDPI-Signature header")?;
+    verify_hub_signature(body, sig, trusted_pub_hex)
+        .map_err(|e| anyhow::anyhow!("Hub response rejected: {e}"))?;
+    Ok(())
+}
+
 async fn hub_http(url: &str, method: &str, body: Option<&[u8]>) -> Result<(u16, String, Vec<u8>)> {
     hub_http_with_timeout(url, method, body, Duration::from_secs(6)).await
 }
@@ -722,6 +781,16 @@ async fn hub_http_with_timeout(
     body: Option<&[u8]>,
     conn_timeout: Duration,
 ) -> Result<(u16, String, Vec<u8>)> {
+    hub_http_with_options(url, method, body, conn_timeout, None).await
+}
+
+async fn hub_http_with_options(
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    conn_timeout: Duration,
+    nonce: Option<&str>,
+) -> Result<(u16, String, Vec<u8>)> {
     let (is_https, host, port, path) = parse_http_url(url)?;
     let addr_str = format!("{host}:{port}");
     let payload_len = body.map_or(0, |b| b.len());
@@ -729,6 +798,9 @@ async fn hub_http_with_timeout(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         env!("CARGO_PKG_VERSION")
     );
+    if let Some(n) = nonce {
+        req.push_str(&format!("X-ZeroDPI-Nonce: {n}\r\n"));
+    }
     if body.is_some() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {payload_len}\r\n"
@@ -761,13 +833,20 @@ async fn hub_http_with_timeout(
             tls.write_all(b).await?;
         }
         let mut buf = Vec::with_capacity(16 * 1024);
-        match timeout(Duration::from_secs(8), tls.read_to_end(&mut buf))
-            .await
-            .context("Hub TLS read timed out")?
+        match timeout(
+            Duration::from_secs(8),
+            tls.take((MAX_HUB_RESPONSE_BYTES + 1) as u64)
+                .read_to_end(&mut buf),
+        )
+        .await
+        .context("Hub TLS read timed out")?
         {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => {}
             Err(e) => return Err(e).context("Hub TLS read failed"),
+        }
+        if buf.len() > MAX_HUB_RESPONSE_BYTES {
+            bail!("Hub TLS response exceeded {MAX_HUB_RESPONSE_BYTES} byte limit");
         }
         buf
     } else {
@@ -777,9 +856,16 @@ async fn hub_http_with_timeout(
             tcp.write_all(b).await?;
         }
         let mut buf = Vec::with_capacity(16 * 1024);
-        timeout(Duration::from_secs(8), tcp.read_to_end(&mut buf))
-            .await
-            .context("Hub HTTP read timed out")??;
+        timeout(
+            Duration::from_secs(8),
+            tcp.take((MAX_HUB_RESPONSE_BYTES + 1) as u64)
+                .read_to_end(&mut buf),
+        )
+        .await
+        .context("Hub HTTP read timed out")??;
+        if buf.len() > MAX_HUB_RESPONSE_BYTES {
+            bail!("Hub HTTP response exceeded {MAX_HUB_RESPONSE_BYTES} byte limit");
+        }
         buf
     };
 
@@ -842,13 +928,18 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
 fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
         (false, r)
     } else {
-        bail!("Hub URL must start with http:// or https://");
+        bail!("Hub URL must start with https:// (or http:// for localhost)");
     };
     let (authority, path) = match rest.split_once('/') {
         Some((a, p)) => (a, format!("/{p}")),
@@ -858,6 +949,9 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
         Some((h, p)) if !h.contains(']') => (h.to_string(), p.parse::<u16>()?),
         _ => (authority.to_string(), if is_https { 443 } else { 80 }),
     };
+    if !is_https && !is_loopback_host(&host) {
+        bail!("refusing plaintext http:// for non-loopback Hub host '{host}'; use https://");
+    }
     Ok((is_https, host, port, path))
 }
 
@@ -968,5 +1062,29 @@ mod tests {
         assert!(!is_public_probe_host("intranet.corp.local"));
         assert!(!is_public_probe_host("my-private-bank.ru"));
         assert!(!is_public_probe_host(""));
+    }
+
+    #[test]
+    fn hub_url_requires_https_except_loopback_and_v2_missing_sig_rejection() {
+        use super::{parse_http_url, verify_hub_top_with_pubkey};
+
+        assert!(parse_http_url("https://zerodpi.space/api/top").is_ok());
+        assert!(parse_http_url("http://127.0.0.1:8080/api/top").is_ok());
+        assert!(parse_http_url("http://localhost:8080/api/top").is_ok());
+        assert!(parse_http_url("http://zerodpi.space/api/top").is_err());
+
+        let hdrs_bad_ts =
+            "HTTP/1.1 200 OK\r\nX-ZeroDPI-Sig-V2: 00\r\nX-ZeroDPI-Timestamp: not_a_num\r\n";
+        assert!(
+            verify_hub_top_with_pubkey(
+                "/api/top?limit=5",
+                "nonce",
+                hdrs_bad_ts,
+                b"[]",
+                1_700_000_000,
+                zerodpi_engine::OFFICIAL_HUB_PUBKEY_HEX,
+            )
+            .is_err()
+        );
     }
 }

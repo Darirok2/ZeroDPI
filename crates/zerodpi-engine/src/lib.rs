@@ -27,7 +27,10 @@ pub use genome::{
     BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, MAX_PAYLOAD_BYTES, SplitPos,
     StrategyGenome, validate_autottl_spec, validate_payload_ref,
 };
-pub use hub_auth::{OFFICIAL_HUB_PUBKEY_HEX, solve_pow_nonce, verify_hub_signature};
+pub use hub_auth::{
+    OFFICIAL_HUB_PUBKEY_HEX, OFFICIAL_HUB_PUBKEYS_HEX, generate_nonce_hex, is_trusted_hub_pubkey,
+    solve_pow_nonce, verify_hub_response_v2, verify_hub_signature,
+};
 pub use matcher::{HostMatcher, IpMatcher, MatchDecision, RuleMatcher};
 pub use policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
 pub use seed::{SeedLibrary, import_zapret_seeds};

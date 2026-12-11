@@ -591,26 +591,63 @@ impl CacheStore {
     }
 
     pub fn get_strategy(&self, id_or_hash_prefix: &str) -> Result<Option<StrategyGenome>> {
-        let like_pattern = format!("{id_or_hash_prefix}%");
+        let query = id_or_hash_prefix.trim();
+        if query.is_empty() {
+            return Ok(None);
+        }
+
+        // 1. Exact id or full genome_hash lookup first
+        {
+            let guard = self.prepare(
+                "SELECT genome_json
+                 FROM strategies
+                 WHERE id = ?1 OR genome_hash = ?1
+                 LIMIT 1",
+            )?;
+            self.bind_text(&guard, 1, query)?;
+            let rc = unsafe { (self.api.step)(guard.stmt) };
+            if rc == SQLITE_ROW {
+                let json = self.col_text(&guard, 0)?;
+                let g: StrategyGenome = serde_json::from_str(&json)?;
+                return Ok(Some(g));
+            }
+            if rc != SQLITE_DONE {
+                bail!("sqlite3_step(get_strategy exact) failed: {}", self.last_err());
+            }
+        }
+
+        // 2. Prefix hash match requires >= 6 characters and escaped LIKE wildcards
+        if query.chars().count() < 6 {
+            return Ok(None);
+        }
+        let escaped = escape_like_prefix(query);
+        let like_pattern = format!("{escaped}%");
         let guard = self.prepare(
             "SELECT genome_json
              FROM strategies
-             WHERE id = ?1 OR genome_hash = ?1 OR genome_hash LIKE ?2
-             LIMIT 1",
+             WHERE genome_hash LIKE ?1 ESCAPE '\\'
+             LIMIT 5",
         )?;
-        self.bind_text(&guard, 1, id_or_hash_prefix)?;
-        self.bind_text(&guard, 2, &like_pattern)?;
+        self.bind_text(&guard, 1, &like_pattern)?;
 
-        let rc = unsafe { (self.api.step)(guard.stmt) };
-        if rc == SQLITE_DONE {
-            return Ok(None);
+        let mut matches: Vec<StrategyGenome> = Vec::new();
+        loop {
+            let rc = unsafe { (self.api.step)(guard.stmt) };
+            if rc == SQLITE_DONE {
+                break;
+            }
+            if rc != SQLITE_ROW {
+                bail!("sqlite3_step(get_strategy prefix) failed: {}", self.last_err());
+            }
+            let json = self.col_text(&guard, 0)?;
+            matches.push(serde_json::from_str(&json)?);
         }
-        if rc != SQLITE_ROW {
-            bail!("sqlite3_step(get_strategy) failed: {}", self.last_err());
+
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.into_iter().next()),
+            n => bail!("ambiguous strategy hash prefix '{query}' matched {n} entries; provide a longer prefix"),
         }
-        let json = self.col_text(&guard, 0)?;
-        let g: StrategyGenome = serde_json::from_str(&json)?;
-        Ok(Some(g))
     }
 
     pub fn record_watch_sample(
@@ -882,4 +919,78 @@ mod tests {
             .unwrap();
         assert!(filtered.is_empty(), "degraded active hash must be excluded");
     }
+
+    #[test]
+    fn test_get_strategy_rejects_like_wildcards_short_prefixes_and_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("cache.db");
+        let store = CacheStore::open(&db).unwrap();
+
+        let g1 = make_genome("s1", "First", 1);
+        let g2 = make_genome("s2", "Second", 2);
+        store.upsert_strategy(&g1).unwrap();
+        store.upsert_strategy(&g2).unwrap();
+
+        // Exact short id works (< 6 chars)
+        assert_eq!(store.get_strategy("s1").unwrap().unwrap().id, "s1");
+
+        // Wildcard characters must not match all rows
+        assert!(store.get_strategy("%%%%%%").unwrap().is_none());
+        assert!(store.get_strategy("______").unwrap().is_none());
+
+        // Short non-id hash prefix (< 6 chars) must return None
+        assert!(
+            store
+                .get_strategy(&g1.canonical_hash()[..5])
+                .unwrap()
+                .is_none()
+        );
+
+        // Full / 12-char unique hash prefix matches cleanly
+        assert_eq!(
+            store
+                .get_strategy(&g1.canonical_hash()[..12])
+                .unwrap()
+                .unwrap()
+                .id,
+            "s1"
+        );
+
+        // Two strategies sharing a hash prefix trigger ambiguity error
+        let g1_json = serde_json::to_string(&g1).unwrap();
+        let g2_json = serde_json::to_string(&g2).unwrap();
+        let s1 = store
+            .prepare("INSERT INTO strategies (genome_hash, id, name, complexity, genome_json, created_at_unix) VALUES (?1, ?2, ?3, 1, ?4, 1000)")
+            .unwrap();
+        store.bind_text(&s1, 1, "abcdef1111111111").unwrap();
+        store.bind_text(&s1, 2, "ambig-1").unwrap();
+        store.bind_text(&s1, 3, "Ambig 1").unwrap();
+        store.bind_text(&s1, 4, &g1_json).unwrap();
+        store.step_done(&s1, "insert ambig1").unwrap();
+
+        let s2 = store
+            .prepare("INSERT INTO strategies (genome_hash, id, name, complexity, genome_json, created_at_unix) VALUES (?1, ?2, ?3, 2, ?4, 1000)")
+            .unwrap();
+        store.bind_text(&s2, 1, "abcdef2222222222").unwrap();
+        store.bind_text(&s2, 2, "ambig-2").unwrap();
+        store.bind_text(&s2, 3, "Ambig 2").unwrap();
+        store.bind_text(&s2, 4, &g2_json).unwrap();
+        store.step_done(&s2, "insert ambig2").unwrap();
+
+        assert!(store.get_strategy("abcdef").is_err());
+    }
+}
+
+fn escape_like_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }

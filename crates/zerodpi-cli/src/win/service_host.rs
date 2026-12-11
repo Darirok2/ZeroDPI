@@ -26,6 +26,7 @@ use zerodpi_engine::StrategyGenome;
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
 use zerodpi_engine::windivert::{EngineSession, WinDivertApi, build_safe_filter};
 
+use super::acl::{PathAclGuard, Win32AclGuard};
 use super::watchdog::{install_ctrl_handler, is_ctrl_cancelled};
 
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
@@ -75,7 +76,10 @@ pub fn resolve_service_logs_dir(cli_logs_dir: &Path, config_path: &Path) -> Path
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 fn set_status(
@@ -130,11 +134,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 
     let wide_name = to_wide(&cfg.service_name);
     let status_handle = unsafe {
-        RegisterServiceCtrlHandlerExW(
-            wide_name.as_ptr(),
-            Some(service_ctrl_handler),
-            null_mut(),
-        )
+        RegisterServiceCtrlHandlerExW(wide_name.as_ptr(), Some(service_ctrl_handler), null_mut())
     };
     if status_handle.is_null() {
         return;
@@ -203,13 +203,18 @@ fn run_engine_for_service(
     status_handle: Option<SERVICE_STATUS_HANDLE>,
     audit: Option<&AuditLogger>,
 ) -> Result<()> {
-    let app_cfg = AppConfig::load_or_default(&cfg.config_path)
-        .with_context(|| format!("failed to load config {}", cfg.config_path.display()))?;
-    let raw = fs::read_to_string(&cfg.policy_path)
-        .with_context(|| format!("failed to read policy file {}", cfg.policy_path.display()))?;
-    let genome: StrategyGenome = serde_json::from_str(&raw)?;
-    let compiled = Arc::new(CompiledPolicy::compile(&genome, &app_cfg.zapret_dir)?);
-    let hot_swap = PolicyHotSwap::new(compiled);
+    let is_scm_service = status_handle.is_some();
+    let app_cfg = if is_scm_service {
+        AppConfig::load_for_service(&cfg.config_path).with_context(|| {
+            format!(
+                "failed to load service config {}",
+                cfg.config_path.display()
+            )
+        })?
+    } else {
+        AppConfig::load_or_default(&cfg.config_path)
+            .with_context(|| format!("failed to load config {}", cfg.config_path.display()))?
+    };
 
     let mut dll_path = app_cfg.zapret_dir.join("bin").join("WinDivert.dll");
     if !dll_path.is_file()
@@ -221,6 +226,35 @@ fn run_engine_for_service(
             dll_path = bundled;
         }
     }
+
+    if is_scm_service {
+        let exe_path = strip_verbatim_prefix(&std::env::current_exe()?);
+        let acl = Win32AclGuard;
+        acl.verify_not_user_writable(&exe_path)?;
+        acl.verify_not_user_writable(&cfg.config_path)?;
+        acl.verify_not_user_writable(&cfg.policy_path)?;
+        acl.verify_not_user_writable(&dll_path)?;
+        if let Some(sys_parent) = dll_path.parent() {
+            let sys_path = sys_parent.join("WinDivert64.sys");
+            if sys_path.exists() {
+                acl.verify_not_user_writable(&sys_path)?;
+            }
+        }
+    }
+
+    let raw = fs::read_to_string(&cfg.policy_path)
+        .with_context(|| format!("failed to read policy file {}", cfg.policy_path.display()))?;
+    let genome: StrategyGenome = serde_json::from_str(&raw)?;
+    let bin_dir = dll_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| app_cfg.zapret_dir.join("bin"));
+    if let Err(errs) = genome.validate(Some(&bin_dir)) {
+        bail!("policy validation failed: {}", errs.join("; "));
+    }
+    let compiled = Arc::new(CompiledPolicy::compile(&genome, &app_cfg.zapret_dir)?);
+    let hot_swap = PolicyHotSwap::new(compiled);
+
     let api = Arc::new(WinDivertApi::load(&dll_path)?);
     let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
     let session = open_windivert_with_retry(&api, &filter, 6, Duration::from_millis(350))?;
@@ -258,7 +292,15 @@ fn run_engine_for_service(
     if let Some(log) = audit {
         log.info(
             "run_policy",
-            &format!("engine_started policy={} mode={}", genome.name, if status_handle.is_some() { "scm" } else { "console" }),
+            &format!(
+                "engine_started policy={} mode={}",
+                genome.name,
+                if status_handle.is_some() {
+                    "scm"
+                } else {
+                    "console"
+                }
+            ),
         );
     }
 
@@ -357,10 +399,8 @@ mod tests {
 
     #[test]
     fn test_resolve_service_logs_dir_relative_to_config() {
-        let logs = resolve_service_logs_dir(
-            Path::new("logs"),
-            Path::new(r"\\?\C:\ZeroDPI\config.yaml"),
-        );
+        let logs =
+            resolve_service_logs_dir(Path::new("logs"), Path::new(r"\\?\C:\ZeroDPI\config.yaml"));
         assert_eq!(logs, PathBuf::from(r"C:\ZeroDPI\logs"));
 
         let abs_logs = resolve_service_logs_dir(

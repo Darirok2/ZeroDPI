@@ -44,13 +44,8 @@ type FnSqlitePrepareV2 = unsafe extern "C" fn(
     *mut *mut c_void,
     *mut *const c_char,
 ) -> c_int;
-type FnSqliteBindText = unsafe extern "C" fn(
-    *mut c_void,
-    c_int,
-    *const c_char,
-    c_int,
-    *const c_void,
-) -> c_int;
+type FnSqliteBindText =
+    unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, *const c_void) -> c_int;
 type FnSqliteBindInt64 = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
 type FnSqliteBindDouble = unsafe extern "C" fn(*mut c_void, c_int, f64) -> c_int;
 type FnSqliteStep = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -90,16 +85,27 @@ unsafe impl Sync for WinSqliteApi {}
 impl WinSqliteApi {
     fn load() -> Result<Self> {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
 
-        let wide: Vec<u16> = std::ffi::OsStr::new("winsqlite3.dll")
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let sqlite_path = sys_root.join("System32").join("winsqlite3.dll");
+        let wide: Vec<u16> = sqlite_path
+            .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        let module =
+            unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if module.is_null() {
             let err = std::io::Error::last_os_error();
-            bail!("LoadLibraryW(winsqlite3.dll) failed: {err}");
+            bail!(
+                "LoadLibraryExW({}, SYSTEM32) failed: {err}",
+                sqlite_path.display()
+            );
         }
 
         unsafe fn sym<T>(
@@ -230,7 +236,10 @@ impl CacheStore {
             )
         };
         if rc != SQLITE_OK || db.is_null() {
-            bail!("sqlite3_open_v2({}) failed with code {rc}", db_path.display());
+            bail!(
+                "sqlite3_open_v2({}) failed with code {rc}",
+                db_path.display()
+            );
         }
 
         let store = Self { api, db };
@@ -397,7 +406,10 @@ impl CacheStore {
             return Ok(None);
         }
         if rc != SQLITE_ROW {
-            bail!("sqlite3_step(latest_real_isp_key) failed: {}", self.last_err());
+            bail!(
+                "sqlite3_step(latest_real_isp_key) failed: {}",
+                self.last_err()
+            );
         }
         Ok(Some(self.col_text(&guard, 0)?))
     }
@@ -507,18 +519,24 @@ impl CacheStore {
                 break;
             }
             if rc != SQLITE_ROW {
-                bail!("sqlite3_step(recent_watch_history) failed: {}", self.last_err());
+                bail!(
+                    "sqlite3_step(recent_watch_history) failed: {}",
+                    self.last_err()
+                );
             }
             let id = unsafe { (self.api.column_int64)(guard.stmt, 0) };
             let ts_utc = self.col_text(&guard, 1)?;
             let strategy_name = self.col_text(&guard, 2)?;
             let raw_hash = self.col_text(&guard, 3)?;
-            let genome_hash = if raw_hash.is_empty() { None } else { Some(raw_hash) };
+            let genome_hash = if raw_hash.is_empty() {
+                None
+            } else {
+                Some(raw_hash)
+            };
             let isp_key = self.col_text(&guard, 4)?;
             let fitness = unsafe { (self.api.column_double)(guard.stmt, 5) };
             let success_ratio = unsafe { (self.api.column_double)(guard.stmt, 6) };
-            let needs_tunnel_count =
-                unsafe { (self.api.column_int64)(guard.stmt, 7) } as usize;
+            let needs_tunnel_count = unsafe { (self.api.column_int64)(guard.stmt, 7) } as usize;
 
             out.push(WatchSample {
                 id,
@@ -545,7 +563,9 @@ impl CacheStore {
             let msg = if errmsg.is_null() {
                 self.last_err()
             } else {
-                let s = unsafe { CStr::from_ptr(errmsg) }.to_string_lossy().into_owned();
+                let s = unsafe { CStr::from_ptr(errmsg) }
+                    .to_string_lossy()
+                    .into_owned();
                 unsafe { (self.api.free)(errmsg as *mut c_void) };
                 s
             };

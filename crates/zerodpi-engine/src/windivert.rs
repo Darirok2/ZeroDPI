@@ -2,14 +2,125 @@
 //! and batched `WinDivertRecvEx` / `WinDivertSendEx` packet loop with 0-ms `PolicyHotSwap`.
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::fs::{self, File};
+use std::io::Read;
 use std::mem::{size_of, zeroed};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use ring::digest::{Context as Sha256Context, SHA256};
+
+/// Pinned SHA-256 hashes of verified WinDivert 2.2.2 x64 user-mode DLL and kernel driver.
+pub const ALLOWED_WINDIVERT_DLL_SHA256: &[&str] =
+    &["c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2"];
+pub const ALLOWED_WINDIVERT_SYS_SHA256: &[&str] =
+    &["8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2"];
+
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Computes lowercase hex SHA-256 digest of a regular file.
+pub fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut ctx = Sha256Context::new(&SHA256);
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Verifies `WinDivert.dll` and sibling `WinDivert64.sys` against pinned SHA-256 digests
+/// and rejects symlinks/reparse points before loading into process address space.
+pub fn verify_windivert_integrity(dll_path: &Path) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(dll_path)
+        .with_context(|| format!("missing WinDivert DLL at {}", dll_path.display()))?;
+    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+        bail!(
+            "refusing untrusted/symlink WinDivert DLL path {}",
+            dll_path.display()
+        );
+    }
+
+    let canon_dll = strip_verbatim(
+        &fs::canonicalize(dll_path)
+            .with_context(|| format!("failed to canonicalize {}", dll_path.display()))?,
+    );
+    let dll_hash = sha256_file_hex(&canon_dll)?;
+    if !ALLOWED_WINDIVERT_DLL_SHA256
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&dll_hash))
+    {
+        bail!(
+            "WinDivert.dll SHA-256 mismatch at {}: got {dll_hash}",
+            canon_dll.display()
+        );
+    }
+
+    let sys_path = canon_dll
+        .parent()
+        .context("WinDivert.dll has no parent dir")?
+        .join("WinDivert64.sys");
+    let sys_meta = fs::symlink_metadata(&sys_path).with_context(|| {
+        format!(
+            "missing sibling WinDivert64.sys next to {} (expected at {})",
+            canon_dll.display(),
+            sys_path.display()
+        )
+    })?;
+    if sys_meta.file_type().is_symlink() || is_reparse_point(&sys_meta) || !sys_meta.is_file() {
+        bail!(
+            "refusing untrusted/symlink WinDivert64.sys at {}",
+            sys_path.display()
+        );
+    }
+    let canon_sys = strip_verbatim(&fs::canonicalize(&sys_path)?);
+    let sys_hash = sha256_file_hex(&canon_sys)?;
+    if !ALLOWED_WINDIVERT_SYS_SHA256
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&sys_hash))
+    {
+        bail!(
+            "WinDivert64.sys SHA-256 mismatch at {}: got {sys_hash}",
+            canon_sys.display()
+        );
+    }
+
+    Ok(canon_dll)
+}
 
 use crate::conntrack::ConntrackTable;
 use crate::desync::{DesyncStats, PacketAction, process_packet};
@@ -74,9 +185,8 @@ pub fn build_safe_filter(phys_if_index: Option<u32>, enable_discord_voice: bool)
     };
     let inbound_tcp_ctrl = "((tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and ((tcp.Syn and tcp.Ack) or tcp.Rst))";
 
-    let traffic = format!(
-        "(outbound and ({tcp_ports} or {udp_ports})) or (inbound and {inbound_tcp_ctrl})"
-    );
+    let traffic =
+        format!("(outbound and ({tcp_ports} or {udp_ports})) or (inbound and {inbound_tcp_ctrl})");
 
     match phys_if_index {
         Some(idx) => format!("!loopback and ifIdx == {idx} and ({traffic})"),
@@ -138,26 +248,35 @@ unsafe impl Sync for WinDivertApi {}
 impl WinDivertApi {
     pub fn load(dll_path: &Path) -> Result<Self> {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+        };
 
-        let wide: Vec<u16> = dll_path
+        let verified_dll = verify_windivert_integrity(dll_path)?;
+
+        let wide: Vec<u16> = verified_dll
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
 
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        let module =
+            unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         if module.is_null() {
             let err = std::io::Error::last_os_error();
-            bail!("LoadLibraryW({}) failed: {err}", dll_path.display());
+            bail!("LoadLibraryExW({}) failed: {err}", verified_dll.display());
         }
 
         unsafe fn load_sym<T>(
             module: windows_sys::Win32::Foundation::HMODULE,
             name: &[u8],
         ) -> Result<T> {
-            let proc = unsafe { GetProcAddress(module, name.as_ptr()) }
-                .with_context(|| format!("missing WinDivert symbol {:?}", CStr::from_bytes_with_nul(name)))?;
+            let proc = unsafe { GetProcAddress(module, name.as_ptr()) }.with_context(|| {
+                format!(
+                    "missing WinDivert symbol {:?}",
+                    CStr::from_bytes_with_nul(name)
+                )
+            })?;
             Ok(unsafe { std::mem::transmute_copy(&proc) })
         }
 
@@ -206,7 +325,8 @@ impl WinDivertApi {
 
     pub fn open_network(&self, filter: &str, priority: i16) -> Result<isize> {
         let c_filter = CString::new(filter).context("filter contains NUL byte")?;
-        let handle = unsafe { (self.open)(c_filter.as_ptr(), WINDIVERT_LAYER_NETWORK, priority, 0) };
+        let handle =
+            unsafe { (self.open)(c_filter.as_ptr(), WINDIVERT_LAYER_NETWORK, priority, 0) };
         if handle == -1 {
             let err = std::io::Error::last_os_error();
             bail!("WinDivertOpen failed: {err}");
@@ -268,7 +388,8 @@ impl WinDivertApi {
                 if offset >= total_bytes {
                     break;
                 }
-                let pkt_len = packet_wire_len(&recv_buf[offset..total_bytes]).unwrap_or(total_bytes - offset);
+                let pkt_len =
+                    packet_wire_len(&recv_buf[offset..total_bytes]).unwrap_or(total_bytes - offset);
                 let pkt = &recv_buf[offset..offset + pkt_len];
                 offset += pkt_len;
 
@@ -400,11 +521,41 @@ impl Drop for EngineSession {
 fn packet_wire_len(buf: &[u8]) -> Option<usize> {
     let first = *buf.first()?;
     match first >> 4 {
-        4 if buf.len() >= 20 => Some((u16::from_be_bytes([buf[2], buf[3]]) as usize).min(buf.len())),
+        4 if buf.len() >= 20 => {
+            Some((u16::from_be_bytes([buf[2], buf[3]]) as usize).min(buf.len()))
+        }
         6 if buf.len() >= 40 => {
             let plen = u16::from_be_bytes([buf[4], buf[5]]) as usize;
             Some((40 + plen).min(buf.len()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_windivert_integrity_rejects_tampered_binaries() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zerodpi_wd_integrity_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join("WinDivert.dll");
+        let sys = dir.join("WinDivert64.sys");
+        fs::write(&dll, b"fake dll bytes").unwrap();
+        fs::write(&sys, b"fake sys bytes").unwrap();
+
+        assert!(verify_windivert_integrity(&dll).is_err());
+        assert!(WinDivertApi::load(&dll).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

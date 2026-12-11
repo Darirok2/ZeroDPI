@@ -15,16 +15,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use progress::{
+    EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_line,
+    status_step_done,
+};
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainReport, DryRunEvaluator, EvolutionProgressEvent,
     EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict, ReportContext, ScanProgressEvent,
     ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig, append_local_youtube_ggc_targets,
     current_memory_stats, detect_isp_key, generate_html_report, run_evolution_with_progress,
     run_evolution_with_seeds, run_scan_with_progress,
-};
-use progress::{
-    EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_line,
-    status_step_done,
 };
 use zerodpi_engine::conntrack::ConntrackTable;
 use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
@@ -359,6 +359,21 @@ fn enable_utf8_console() {
 #[cfg(not(windows))]
 fn enable_utf8_console() {}
 
+#[cfg(windows)]
+fn harden_dll_search_order() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    unsafe {
+        let _ = SetDefaultDllDirectories(
+            LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn harden_dll_search_order() {}
+
 pub(crate) fn find_windivert_dll(app_cfg: &AppConfig) -> Result<PathBuf> {
     let mut candidates = vec![app_cfg.zapret_dir.join("bin").join("WinDivert.dll")];
     if let Ok(exe) = std::env::current_exe()
@@ -366,7 +381,6 @@ pub(crate) fn find_windivert_dll(app_cfg: &AppConfig) -> Result<PathBuf> {
     {
         candidates.push(exe_dir.join("bin").join("WinDivert.dll"));
     }
-    candidates.push(PathBuf::from("bin").join("WinDivert.dll"));
 
     for c in &candidates {
         if c.is_file() {
@@ -381,6 +395,7 @@ pub(crate) fn find_windivert_dll(app_cfg: &AppConfig) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    harden_dll_search_order();
     enable_utf8_console();
     let start = Instant::now();
     let cli = Cli::parse();
@@ -653,7 +668,19 @@ async fn main() -> Result<()> {
                     print_evolution_summary(&summary, &store, &db_path);
                 }
             } else {
-                run_live_evolution(&app_cfg, &resolved, &store, pop, gens, seed, isp.as_deref(), json, no_hub_report, &audit).await?;
+                run_live_evolution(
+                    &app_cfg,
+                    &resolved,
+                    &store,
+                    pop,
+                    gens,
+                    seed,
+                    isp.as_deref(),
+                    json,
+                    no_hub_report,
+                    &audit,
+                )
+                .await?;
             }
         }
         Commands::Backup { config, dir } => {
@@ -707,8 +734,7 @@ async fn main() -> Result<()> {
             let app_cfg = AppConfig::load_or_default(&config)?;
             let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
             let store = CacheStore::open(&db_path)?;
-            let genome =
-                resolve_default_share_genome(&store, &app_cfg, &db_path, id.as_deref())?;
+            let genome = resolve_default_share_genome(&store, &app_cfg, &db_path, id.as_deref())?;
 
             let hash12: String = genome.canonical_hash().chars().take(12).collect();
             let code = genome
@@ -809,7 +835,13 @@ async fn main() -> Result<()> {
             dry_run,
             remove_zerodpi,
         } => {
-            let m = execute_rollback(&dir, timestamp.as_deref(), dry_run, remove_zerodpi, Some(&audit))?;
+            let m = execute_rollback(
+                &dir,
+                timestamp.as_deref(),
+                dry_run,
+                remove_zerodpi,
+                Some(&audit),
+            )?;
             println!(
                 "Rollback {}: timestamp={} | service={} | strategy={:?} | bats={} | lists={}",
                 if dry_run { "DRY-RUN OK" } else { "COMPLETED" },
@@ -1177,7 +1209,9 @@ pub(crate) async fn run_live_evolution(
     audit: &AuditLogger,
 ) -> Result<()> {
     if !is_elevated_admin() {
-        bail!("Live evolution requires Administrator privileges (WinDivert + zapret service pause/restore). Use `--dry-run` for non-admin simulation.");
+        bail!(
+            "Live evolution requires Administrator privileges (WinDivert + zapret service pause/restore). Use `--dry-run` for non-admin simulation."
+        );
     }
 
     let mut live_targets = targets.to_vec();
@@ -1194,7 +1228,12 @@ pub(crate) async fn run_live_evolution(
     )
     .await;
 
-    let backup_dir = create_backup(&app_cfg.zapret_dir, Path::new("backups"), "zapret", Some(audit))?;
+    let backup_dir = create_backup(
+        &app_cfg.zapret_dir,
+        Path::new("backups"),
+        "zapret",
+        Some(audit),
+    )?;
     if !json {
         status_step_done(&format!("OK ({})", backup_dir.display()));
         status_inline_step("[2/4] Загрузка WinDivert.dll и компиляция фильтра...");
@@ -1206,7 +1245,10 @@ pub(crate) async fn run_live_evolution(
         .first()
         .context("no seed genomes available")?
         .clone();
-    let initial_compiled = Arc::new(CompiledPolicy::compile(&initial_genome, &app_cfg.zapret_dir)?);
+    let initial_compiled = Arc::new(CompiledPolicy::compile(
+        &initial_genome,
+        &app_cfg.zapret_dir,
+    )?);
     let hot_swap = Arc::new(PolicyHotSwap::new(initial_compiled));
 
     let dll_path = find_windivert_dll(app_cfg)?;
@@ -1218,13 +1260,18 @@ pub(crate) async fn run_live_evolution(
         status_inline_step("[3/4] Запуск сторожа (__watchdog) и пауза активной службы...");
     }
 
-    let _service_guard =
-        ServicePauseGuard::pause_active_services(&[ZERODPI_SERVICE_NAME, ZAPRET_SERVICE_NAME], Some(audit))?;
+    let _service_guard = ServicePauseGuard::pause_active_services(
+        &[ZERODPI_SERVICE_NAME, ZAPRET_SERVICE_NAME],
+        Some(audit),
+    )?;
     std::thread::sleep(std::time::Duration::from_millis(250));
-    let session = open_windivert_with_retry(&api, &filter, 6, std::time::Duration::from_millis(350))?;
+    let session =
+        open_windivert_with_retry(&api, &filter, 6, std::time::Duration::from_millis(350))?;
     if !json {
         status_step_done("OK");
-        status_line("[4/4] Старт подбора стратегий (Ctrl+C — безопасно остановить и вернуть службы)...");
+        status_line(
+            "[4/4] Старт подбора стратегий (Ctrl+C — безопасно остановить и вернуть службы)...",
+        );
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1232,7 +1279,8 @@ pub(crate) async fn run_live_evolution(
     let worker_api = api.clone();
     let worker_handle = session.handle();
     let worker_swap = hot_swap.clone();
-    let worker = std::thread::spawn(move || worker_api.run_loop(worker_handle, &worker_stop, &worker_swap));
+    let worker =
+        std::thread::spawn(move || worker_api.run_loop(worker_handle, &worker_stop, &worker_swap));
 
     let isp_key = detect_isp_key(app_cfg.storage.offline_asn, isp_override).await;
     let warm_seeds = if !no_hub_report {
@@ -1386,11 +1434,9 @@ fn resolve_strategy_by_selector(
         return Ok(g);
     }
     let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
-    if let Some(g) = lib
-        .genomes
-        .into_iter()
-        .find(|g| g.id == id || g.name.eq_ignore_ascii_case(id) || g.canonical_hash().starts_with(id))
-    {
+    if let Some(g) = lib.genomes.into_iter().find(|g| {
+        g.id == id || g.name.eq_ignore_ascii_case(id) || g.canonical_hash().starts_with(id)
+    }) {
         return Ok(g);
     }
     bail!(
@@ -1433,12 +1479,17 @@ pub(crate) async fn run_apply_command(
         genome.branches.len(),
         genome.complexity_score()
     );
-    println!("Safety: GameFilter=12 locked | Target Service: {ZERODPI_SERVICE_NAME} | Filter={filter}");
+    println!(
+        "Safety: GameFilter=12 locked | Target Service: {ZERODPI_SERVICE_NAME} | Filter={filter}"
+    );
 
     if dry_run || !apply_flag {
         audit.info(
             "apply",
-            &format!("dry_run_or_no_apply_flag id={} hash={hash12} apply={apply_flag}", genome.id),
+            &format!(
+                "dry_run_or_no_apply_flag id={} hash={hash12} apply={apply_flag}",
+                genome.id
+            ),
         );
         println!(
             "Dry-run / preview only: separate Windows service `{ZERODPI_SERVICE_NAME}` was NOT installed and original `{ZAPRET_SERVICE_NAME}` was NOT modified. Pass `--apply` in an elevated console to install/update `{ZERODPI_SERVICE_NAME}`."
@@ -1460,7 +1511,8 @@ pub(crate) async fn run_apply_command(
     .await;
 
     let zapret_installed = service_exists(ZAPRET_SERVICE_NAME);
-    let zapret_running = zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+    let zapret_running =
+        zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
     let zapret_snap = if zapret_installed {
         read_service_registry_snapshot(ZAPRET_SERVICE_NAME).ok()
     } else {
@@ -1489,11 +1541,23 @@ pub(crate) async fn run_apply_command(
 
     if zapret_installed {
         if !hijacked {
-            let backup_dir = create_backup(&app_cfg.zapret_dir, backups_dir, ZAPRET_SERVICE_NAME, Some(audit))?;
-            println!("Backup of `{ZAPRET_SERVICE_NAME}` saved to {}", backup_dir.display());
+            let backup_dir = create_backup(
+                &app_cfg.zapret_dir,
+                backups_dir,
+                ZAPRET_SERVICE_NAME,
+                Some(audit),
+            )?;
+            println!(
+                "Backup of `{ZAPRET_SERVICE_NAME}` saved to {}",
+                backup_dir.display()
+            );
         } else if let Some(healed) = restore_original_zapret_config_only(
             backups_dir,
-            Some(if should_stop_zapret { START_TYPE_MANUAL } else { START_TYPE_AUTO }),
+            Some(if should_stop_zapret {
+                START_TYPE_MANUAL
+            } else {
+                START_TYPE_AUTO
+            }),
             Some(audit),
         )? {
             println!(
@@ -1510,39 +1574,44 @@ pub(crate) async fn run_apply_command(
         }
     }
 
-    let data_dir = PathBuf::from("data");
-    fs::create_dir_all(&data_dir)?;
-    let policy_path = data_dir.join("active_policy.json");
-    fs::write(&policy_path, serde_json::to_string_pretty(&genome)?)?;
-
-    let cfg_path = Path::new("config.yaml");
-    if !cfg_path.exists() {
-        fs::write(cfg_path, "zapret_dir: \"auto\"\n")?;
-    }
-
+    let src_dll = find_windivert_dll(app_cfg)?;
     let exe = strip_verbatim_prefix(&std::env::current_exe()?);
-    let abs_cfg = strip_verbatim_prefix(
-        &fs::canonicalize(cfg_path).unwrap_or_else(|_| PathBuf::from("config.yaml")),
-    );
-    let abs_pol = strip_verbatim_prefix(&fs::canonicalize(&policy_path).unwrap_or(policy_path));
-    fs::create_dir_all("logs")?;
-    let abs_logs = strip_verbatim_prefix(
-        &fs::canonicalize("logs").unwrap_or_else(|_| PathBuf::from("logs")),
-    );
+
+    status_inline_step("Остановка предыдущей службы ZeroDPI (если запущена)...");
+    let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
+    status_step_done("OK");
+
+    status_inline_step("Копирование и защита файлов службы (%ProgramFiles% / %ProgramData%)...");
+    let (pf_root, pd_root) = win::acl::default_service_roots();
+    let staged = win::acl::stage_service_files_with_roots(
+        &pf_root,
+        &pd_root,
+        &exe,
+        &src_dll,
+        &app_cfg.zapret_dir,
+        app_cfg,
+        &genome,
+        &win::acl::Win32AclGuard,
+    )?;
+    status_step_done("OK");
+
     let new_cmd = format!(
         "\"{}\" --logs-dir \"{}\" run-policy --service-name {} --config \"{}\" --policy \"{}\"",
-        exe.display(),
-        abs_logs.display(),
+        strip_verbatim_prefix(&staged.exe_path).display(),
+        strip_verbatim_prefix(&staged.logs_dir).display(),
         ZERODPI_SERVICE_NAME,
-        abs_cfg.display(),
-        abs_pol.display()
+        strip_verbatim_prefix(&staged.config_path).display(),
+        strip_verbatim_prefix(&staged.policy_path).display()
     );
 
-    let start_type = if autostart { START_TYPE_AUTO } else { START_TYPE_MANUAL };
-    let err_marker_path = abs_logs.join("service_last_error.txt");
+    let start_type = if autostart {
+        START_TYPE_AUTO
+    } else {
+        START_TYPE_MANUAL
+    };
+    let err_marker_path = staged.logs_dir.join("service_last_error.txt");
     let _ = fs::remove_file(&err_marker_path);
     status_inline_step("Установка/обновление отдельной службы ZeroDPI...");
-    let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
     install_or_update_service(
         ZERODPI_SERVICE_NAME,
         ZERODPI_DISPLAY_NAME,
@@ -1565,7 +1634,9 @@ pub(crate) async fn run_apply_command(
         );
         let _ = stop_service(ZERODPI_SERVICE_NAME, std::time::Duration::from_secs(15));
         if should_stop_zapret && zapret_running {
-            eprintln!("[ZeroDPI] Не удалось запустить `{ZERODPI_SERVICE_NAME}` ({err}). Возвращаю `{ZAPRET_SERVICE_NAME}`...");
+            eprintln!(
+                "[ZeroDPI] Не удалось запустить `{ZERODPI_SERVICE_NAME}` ({err}). Возвращаю `{ZAPRET_SERVICE_NAME}`..."
+            );
             let _ = set_service_start_type(ZAPRET_SERVICE_NAME, START_TYPE_AUTO);
             let _ = start_service(ZAPRET_SERVICE_NAME, std::time::Duration::from_secs(15));
         }
@@ -1583,7 +1654,11 @@ pub(crate) async fn run_apply_command(
     println!(
         "Служба `{ZERODPI_SERVICE_NAME}` запущена со стратегией `{}` ({hash12}, {}). Оригинальный `{ZAPRET_SERVICE_NAME}` сохранён.",
         genome.name,
-        if autostart { "Автозапуск" } else { "Ручной запуск" }
+        if autostart {
+            "Автозапуск"
+        } else {
+            "Ручной запуск"
+        }
     );
     Ok(())
 }
@@ -1628,10 +1703,7 @@ pub(crate) fn print_scan_report(report: &ScanReport, cfg: &AppConfig, repeats: u
     println!();
     println!(
         "Fitness: {:.4} (success_ratio={:.3}, latency_penalty={:.4}, complexity_penalty={:.4})",
-        report.fitness,
-        report.raw_success_ratio,
-        report.latency_penalty,
-        report.complexity_penalty
+        report.fitness, report.raw_success_ratio, report.latency_penalty, report.complexity_penalty
     );
 
     if report.needs_tunnel.is_empty() {
@@ -1653,7 +1725,11 @@ fn find_badge(d: &DomainReport, proto: ProbeProtocol) -> &'static str {
 }
 
 fn format_h2_cell(d: &DomainReport) -> String {
-    match d.probes.iter().find(|p| p.protocol == ProbeProtocol::Http2Bulk) {
+    match d
+        .probes
+        .iter()
+        .find(|p| p.protocol == ProbeProtocol::Http2Bulk)
+    {
         None => "-".to_string(),
         Some(p) => {
             if p.verdict == ProbeVerdict::Ok {
@@ -1686,7 +1762,11 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn run_engine_check(app_cfg: &AppConfig, benchmark_packets: usize, audit: &AuditLogger) -> Result<()> {
+fn run_engine_check(
+    app_cfg: &AppConfig,
+    benchmark_packets: usize,
+    audit: &AuditLogger,
+) -> Result<()> {
     let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
     let seed = lib
         .genomes
@@ -1717,11 +1797,22 @@ fn run_engine_check(app_cfg: &AppConfig, benchmark_packets: usize, audit: &Audit
         api.compile_filter_dry_run(&filter_str)?;
         audit.info(
             "windivert",
-            &format!("filter_compile_ok dll={} phys_if={:?}", dll_path.display(), phys_if),
+            &format!(
+                "filter_compile_ok dll={} phys_if={:?}",
+                dll_path.display(),
+                phys_if
+            ),
         );
-        println!("WinDivert Filter Compile: OK (dll={}, phys_if={:?})", dll_path.display(), phys_if);
+        println!(
+            "WinDivert Filter Compile: OK (dll={}, phys_if={:?})",
+            dll_path.display(),
+            phys_if
+        );
     } else {
-        audit.warn("windivert", "WinDivert.dll not found, skipped native filter check");
+        audit.warn(
+            "windivert",
+            "WinDivert.dll not found, skipped native filter check",
+        );
         println!("WinDivert Filter Compile: SKIPPED (WinDivert.dll not found)");
     }
     println!("Kernel Filter: {filter_str}");
@@ -1735,10 +1826,46 @@ fn run_engine_check(app_cfg: &AppConfig, benchmark_packets: usize, audit: &Audit
     let swap_ns = swap_t0.elapsed().as_nanos();
 
     let tls_hello = build_bench_tls_hello("www.youtube.com");
-    let synack = make_bench_tcp([142, 250, 74, 14], [192, 168, 0, 10], 443, 55000, TCP_SYN | TCP_ACK, 54, 65535, &[]);
-    let ch_pkt = make_bench_tcp([192, 168, 0, 10], [142, 250, 74, 14], 55000, 443, TCP_ACK | TCP_PSH, 64, 64240, &tls_hello);
-    let forged_rst = make_bench_tcp([142, 250, 74, 14], [192, 168, 0, 10], 443, 55000, TCP_RST | TCP_ACK, 62, 0, &[]);
-    let bulk_pkt = make_bench_tcp([192, 168, 0, 10], [142, 250, 74, 14], 55000, 443, TCP_ACK | TCP_PSH, 64, 64240, &[0x17, 0x03, 0x03, 0x00, 0x20]);
+    let synack = make_bench_tcp(
+        [142, 250, 74, 14],
+        [192, 168, 0, 10],
+        443,
+        55000,
+        TCP_SYN | TCP_ACK,
+        54,
+        65535,
+        &[],
+    );
+    let ch_pkt = make_bench_tcp(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        55000,
+        443,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_hello,
+    );
+    let forged_rst = make_bench_tcp(
+        [142, 250, 74, 14],
+        [192, 168, 0, 10],
+        443,
+        55000,
+        TCP_RST | TCP_ACK,
+        62,
+        0,
+        &[],
+    );
+    let bulk_pkt = make_bench_tcp(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        55000,
+        443,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &[0x17, 0x03, 0x03, 0x00, 0x20],
+    );
 
     let mut ct = ConntrackTable::new();
     let mut stats = DesyncStats::default();
@@ -1762,11 +1889,13 @@ fn run_engine_check(app_cfg: &AppConfig, benchmark_packets: usize, audit: &Audit
             let port_bytes = (40000u16.wrapping_add(flow_offset % 20000)).to_be_bytes();
             pkt[22..24].copy_from_slice(&port_bytes);
         }
-        let _ = std::hint::black_box(match process_packet(&pkt, is_out, (i as u64) * 2, &mut ct, pol, &mut stats) {
-            PacketAction::Pass => 0usize,
-            PacketAction::Drop => 1usize,
-            PacketAction::Replace(v) => v.len(),
-        });
+        let _ = std::hint::black_box(
+            match process_packet(&pkt, is_out, (i as u64) * 2, &mut ct, pol, &mut stats) {
+                PacketAction::Pass => 0usize,
+                PacketAction::Drop => 1usize,
+                PacketAction::Replace(v) => v.len(),
+            },
+        );
     }
 
     let elapsed = bench_t0.elapsed();
@@ -1791,9 +1920,20 @@ fn run_engine_check(app_cfg: &AppConfig, benchmark_packets: usize, audit: &Audit
     );
 
     println!();
-    println!("Engine Policy: {} (hash={})", seed.name, &compiled_shield_hash_preview(&hot_swap));
-    println!("Hot-Swap Latency: {} ns | Conntrack Entries: {}", swap_ns, ct.len());
-    println!("Benchmark ({} pkts): {:.2} kpps | {:.1} ns/pkt", benchmark_packets, kpps, ns_per_pkt);
+    println!(
+        "Engine Policy: {} (hash={})",
+        seed.name,
+        &compiled_shield_hash_preview(&hot_swap)
+    );
+    println!(
+        "Hot-Swap Latency: {} ns | Conntrack Entries: {}",
+        swap_ns,
+        ct.len()
+    );
+    println!(
+        "Benchmark ({} pkts): {:.2} kpps | {:.1} ns/pkt",
+        benchmark_packets, kpps, ns_per_pkt
+    );
     println!(
         "Stats: seen={} passed={} desynced={} emitted={} fake_rsts_dropped={} wssize_clamped={}",
         stats.packets_seen,
@@ -1862,9 +2002,20 @@ fn build_bench_tls_hello(sni: &str) -> Vec<u8> {
     body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
     body.extend_from_slice(&ext);
 
-    let mut hs = vec![0x01, 0, ((body.len() >> 8) & 0xff) as u8, (body.len() & 0xff) as u8];
+    let mut hs = vec![
+        0x01,
+        0,
+        ((body.len() >> 8) & 0xff) as u8,
+        (body.len() & 0xff) as u8,
+    ];
     hs.extend_from_slice(&body);
-    let mut rec = vec![0x16, 0x03, 0x01, ((hs.len() >> 8) & 0xff) as u8, (hs.len() & 0xff) as u8];
+    let mut rec = vec![
+        0x16,
+        0x03,
+        0x01,
+        ((hs.len() >> 8) & 0xff) as u8,
+        (hs.len() & 0xff) as u8,
+    ];
     rec.extend_from_slice(&hs);
     rec
 }
@@ -2113,7 +2264,10 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
             Ok(api) => {
                 let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
                 match api.compile_filter_dry_run(&filter) {
-                    Ok(_) => println!("[OK]   WinDivert.dll ({}) + фильтр скомпилирован", dll.display()),
+                    Ok(_) => println!(
+                        "[OK]   WinDivert.dll ({}) + фильтр скомпилирован",
+                        dll.display()
+                    ),
                     Err(e) => println!("[FAIL] Ошибка компиляции фильтра WinDivert: {e:#}"),
                 }
             }
@@ -2151,9 +2305,7 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
             latest,
             release_url,
         } => {
-            println!(
-                "[WARN] Доступно обновление: v{latest} (текущая v{current}) -> {release_url}"
-            );
+            println!("[WARN] Доступно обновление: v{latest} (текущая v{current}) -> {release_url}");
         }
         updater::UpdateStatus::Failed { current, error } => {
             println!("[WARN] GitHub check-update для v{current} не удался: {error}");

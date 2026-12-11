@@ -1,9 +1,49 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via a unique sibling temp file + `sync_all()` + rename.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err)
+            .with_context(|| format!("failed to rename temp file into {}", path.display()));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ZapretDirSource {
@@ -315,7 +355,8 @@ impl Default for AppConfig {
 pub fn set_hub_auto_report(config_path: &Path, enabled: bool) -> Result<()> {
     let mut doc = if config_path.is_file() {
         let raw = fs::read_to_string(config_path)?;
-        serde_yaml::from_str::<serde_yaml::Value>(&raw).unwrap_or_else(|_| serde_yaml::to_value(AppConfig::default()).unwrap())
+        serde_yaml::from_str::<serde_yaml::Value>(&raw)
+            .unwrap_or_else(|_| serde_yaml::to_value(AppConfig::default()).unwrap())
     } else {
         serde_yaml::to_value(AppConfig::default())?
     };
@@ -400,15 +441,7 @@ fn detect_zapret_dir_from_registry() -> Option<PathBuf> {
         .collect();
 
     let mut hkey: HKEY = null_mut();
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if rc != 0 || hkey.is_null() {
         return None;
     }
@@ -468,6 +501,9 @@ fn detect_zapret_dir_from_registry() -> Option<PathBuf> {
 }
 
 fn detect_zapret_dir_from_disk() -> Option<PathBuf> {
+    if is_service_or_system_profile() {
+        return None;
+    }
     let mut roots: Vec<PathBuf> = Vec::new();
     for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
         roots.push(PathBuf::from(format!("{drive}:\\")));
@@ -511,7 +547,10 @@ fn detect_zapret_dir_from_disk() -> Option<PathBuf> {
                 return Some(path);
             }
             // Depth 2: e.g., C:\Tools\zapret-discord-youtube or D:\Apps\zapret
-            if name_l == "windows" || name_l.starts_with('$') || name_l == "system volume information" {
+            if name_l == "windows"
+                || name_l.starts_with('$')
+                || name_l == "system volume information"
+            {
                 continue;
             }
             let Ok(sub_entries) = fs::read_dir(&path) else {
@@ -536,6 +575,19 @@ fn detect_zapret_dir_from_disk() -> Option<PathBuf> {
     None
 }
 
+fn is_service_or_system_profile() -> bool {
+    let user_is_system = std::env::var("USERNAME")
+        .map(|u| {
+            let ul = u.trim().to_ascii_uppercase();
+            ul == "SYSTEM" || ul.ends_with('$')
+        })
+        .unwrap_or(false);
+    let prof_is_system = std::env::var("USERPROFILE")
+        .map(|p| p.to_ascii_lowercase().contains("systemprofile"))
+        .unwrap_or(false);
+    user_is_system || prof_is_system
+}
+
 fn detect_bundled_local_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
@@ -543,18 +595,38 @@ fn detect_bundled_local_dir() -> Option<PathBuf> {
     {
         return Some(exe_dir.to_path_buf());
     }
-    if let Ok(cwd) = std::env::current_dir()
-        && is_valid_zapret_dir(&cwd)
-    {
-        return Some(cwd);
-    }
     None
 }
 
 impl AppConfig {
+    /// Strict config loader for Windows SCM / SYSTEM service mode:
+    /// never falls back to CWD or user-writable Downloads/Desktop disk scans.
+    pub fn load_for_service(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read service config file {}", path.display()))?;
+        let mut cfg: Self = serde_yaml::from_str(&raw)
+            .with_context(|| format!("failed to parse service YAML config {}", path.display()))?;
+        let configured_raw = cfg.zapret_dir.to_string_lossy();
+        let is_auto =
+            configured_raw.trim().is_empty() || configured_raw.trim().eq_ignore_ascii_case("auto");
+        if !is_auto && is_valid_zapret_dir(&cfg.zapret_dir) {
+            cfg.zapret_dir_source = ZapretDirSource::Configured;
+        } else if let Some(dir) = detect_bundled_local_dir() {
+            cfg.zapret_dir = dir;
+            cfg.zapret_dir_source = ZapretDirSource::BundledLocal;
+        } else {
+            anyhow::bail!(
+                "service mode requires explicit valid zapret_dir in {}",
+                path.display()
+            );
+        }
+        Ok(cfg)
+    }
+
     pub fn resolve_zapret_dir(&mut self) {
         let configured_raw = self.zapret_dir.to_string_lossy();
-        let is_auto = configured_raw.trim().is_empty() || configured_raw.trim().eq_ignore_ascii_case("auto");
+        let is_auto =
+            configured_raw.trim().is_empty() || configured_raw.trim().eq_ignore_ascii_case("auto");
         if !is_auto && is_valid_zapret_dir(&self.zapret_dir) {
             self.zapret_dir_source = ZapretDirSource::Configured;
             return;
@@ -601,6 +673,12 @@ impl AppConfig {
             cfg.resolve_zapret_dir();
             Ok(cfg)
         }
+    }
+
+    pub fn save_yaml_atomic(&self, path: &Path) -> Result<()> {
+        let yaml = serde_yaml::to_string(self)
+            .with_context(|| format!("failed to serialize YAML config for {}", path.display()))?;
+        atomic_write(path, yaml.as_bytes())
     }
 }
 
@@ -652,21 +730,22 @@ pub struct TargetsConfig {
 
 impl Default for TargetsConfig {
     fn default() -> Self {
-        let core = |name: &str, host: &str, path: &str, weight: f64, bulk_64kb: bool, quic: bool| {
-            TargetSpec {
-                name: name.to_string(),
-                host: host.to_string(),
-                port: 443,
-                path: path.to_string(),
-                weight,
-                tls12: true,
-                tls13: true,
-                http2: true,
-                bulk_64kb,
-                quic,
-                discord_udp: false,
-            }
-        };
+        let core =
+            |name: &str, host: &str, path: &str, weight: f64, bulk_64kb: bool, quic: bool| {
+                TargetSpec {
+                    name: name.to_string(),
+                    host: host.to_string(),
+                    port: 443,
+                    path: path.to_string(),
+                    weight,
+                    tls12: true,
+                    tls13: true,
+                    http2: true,
+                    bulk_64kb,
+                    quic,
+                    discord_udp: false,
+                }
+            };
         Self {
             import_from_zapret_lists: true,
             max_imported_list_samples: 0,
@@ -688,7 +767,14 @@ impl Default for TargetsConfig {
                     false,
                     true,
                 ),
-                core("YouTube API", "youtubei.googleapis.com", "/", 1.3, false, true),
+                core(
+                    "YouTube API",
+                    "youtubei.googleapis.com",
+                    "/",
+                    1.3,
+                    false,
+                    true,
+                ),
                 core("YouTube Avatars", "yt3.ggpht.com", "/", 1.0, false, true),
                 core(
                     "YouTube GGC Video",
@@ -856,7 +942,9 @@ mod tests {
             extract_zapret_dir_from_image_path(
                 r#""C:\Program Files\zapret-discord-youtube-1.10.2\bin\winws.exe" --wf-tcp=443"#
             ),
-            Some(PathBuf::from(r"C:\Program Files\zapret-discord-youtube-1.10.2"))
+            Some(PathBuf::from(
+                r"C:\Program Files\zapret-discord-youtube-1.10.2"
+            ))
         );
         assert_eq!(
             extract_zapret_dir_from_image_path(r"D:\Tools\zapret2\bin\winws2.exe --wf-tcp=443"),
@@ -892,11 +980,13 @@ mod tests {
         assert!(cfg.hub.auto_report);
         assert!(cfg.hub.check_updates);
 
-        let tmp = std::env::temp_dir().join(format!(
-            "zerodpi_cfg_toggle_{}.yaml",
-            std::process::id()
-        ));
-        fs::write(&tmp, "zapret_dir: \"auto\"\nsafety:\n  game_filter_locked_port: 12\n").unwrap();
+        let tmp =
+            std::env::temp_dir().join(format!("zerodpi_cfg_toggle_{}.yaml", std::process::id()));
+        fs::write(
+            &tmp,
+            "zapret_dir: \"auto\"\nsafety:\n  game_filter_locked_port: 12\n",
+        )
+        .unwrap();
         set_hub_auto_report(&tmp, false).expect("disable auto_report");
         let reloaded = AppConfig::load(&tmp).expect("reload disabled");
         assert!(!reloaded.hub.auto_report);

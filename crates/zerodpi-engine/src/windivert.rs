@@ -172,6 +172,99 @@ impl WinDivertAddress {
     }
 }
 
+pub const RIOT_GAME_UDP_PORTS: &[(u16, u16)] = &[(5000, 5500), (7000, 8500)];
+
+/// Returns `true` if the adapter name/description looks like a virtual, VPN, TUN, or loopback adapter
+/// that should be bypassed when auto-detecting a physical NIC index.
+pub fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "wintun",
+        "happ",
+        "wireguard",
+        "tap-",
+        "tap ",
+        "tun",
+        "openvpn",
+        "vpn",
+        "radmin",
+        "tailscale",
+        "zerotier",
+        "hyper-v",
+        "wsl",
+        "loopback",
+        "virtual",
+        "vmware",
+        "vbox",
+        "hamachi",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Auto-detects the primary physical Ethernet/Wi-Fi adapter `ifIdx`, skipping VPN/TUN/virtual NICs.
+#[cfg(windows)]
+pub fn detect_physical_if_index() -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetBestInterface, GetIfTable, MIB_IFROW, MIB_IFTABLE,
+    };
+
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_IEEE80211: u32 = 71;
+    const MIB_IF_OPER_STATUS_OPERATIONAL: i32 = 5;
+
+    let mut best_idx: u32 = 0;
+    let dest_ip = u32::from_ne_bytes([1, 1, 1, 1]);
+    let best_ok = unsafe { GetBestInterface(dest_ip, &mut best_idx) == 0 };
+
+    let mut size: u32 = 0;
+    unsafe {
+        GetIfTable(null_mut(), &mut size, 0);
+    }
+    if size < size_of::<MIB_IFTABLE>() as u32 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe { GetIfTable(buf.as_mut_ptr() as *mut MIB_IFTABLE, &mut size, 0) };
+    if rc != 0 {
+        return None;
+    }
+
+    let table = unsafe { &*(buf.as_ptr() as *const MIB_IFTABLE) };
+    let count = table.dwNumEntries as usize;
+    let rows_ptr = table.table.as_ptr();
+    let mut fallback: Option<u32> = None;
+
+    for i in 0..count {
+        let row: &MIB_IFROW = unsafe { &*rows_ptr.add(i) };
+        if row.dwType != IF_TYPE_ETHERNET_CSMACD && row.dwType != IF_TYPE_IEEE80211 {
+            continue;
+        }
+        if row.dwOperStatus != MIB_IF_OPER_STATUS_OPERATIONAL {
+            continue;
+        }
+        let dlen = (row.dwDescrLen as usize).min(row.bDescr.len());
+        let descr = String::from_utf8_lossy(&row.bDescr[..dlen]);
+        if is_virtual_adapter_name(&descr) {
+            continue;
+        }
+        if best_ok && row.dwIndex == best_idx {
+            return Some(row.dwIndex);
+        }
+        if fallback.is_none() {
+            fallback = Some(row.dwIndex);
+        }
+    }
+
+    fallback
+}
+
+#[cfg(not(windows))]
+pub fn detect_physical_if_index() -> Option<u32> {
+    None
+}
+
 /// Builds a strict kernel-level WinDivert filter:
 /// - Isolates to physical `ifIdx` when specified (completely bypasses `happ-tun` and VPN TUN adapters)
 /// - Never intercepts gaming UDP ports
@@ -624,5 +717,55 @@ mod tests {
         assert!(WinDivertApi::load(&dll).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filter_excludes_riot_game_udp_ports_and_virtual_names() {
+        assert!(is_virtual_adapter_name("Wintun Userspace Tunnel"));
+        assert!(is_virtual_adapter_name("happ-tun0"));
+        assert!(is_virtual_adapter_name("WireGuard Tunnel"));
+        assert!(!is_virtual_adapter_name(
+            "Intel(R) Ethernet Controller I225-V"
+        ));
+
+        for enable_voice in [false, true] {
+            let f_none = build_safe_filter(None, enable_voice);
+            let f_idx = build_safe_filter(Some(7), enable_voice);
+            for f in [&f_none, &f_idx] {
+                assert!(f.contains("!loopback"));
+                assert_eq!(f.contains("19294"), enable_voice);
+                assert_eq!(f.contains("50000"), enable_voice);
+
+                // Extract UDP ranges/singles from filter and verify zero overlap with RIOT_GAME_UDP_PORTS
+                let mut ranges: Vec<(u16, u16)> = Vec::new();
+                for part in f.split("udp.DstPort == ").skip(1) {
+                    let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    let p: u16 = digits.parse().unwrap();
+                    ranges.push((p, p));
+                }
+                for part in f.split("udp.DstPort >= ").skip(1) {
+                    let lo_s: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    let lo: u16 = lo_s.parse().unwrap();
+                    let hi = part
+                        .split("udp.DstPort <= ")
+                        .nth(1)
+                        .map(|s| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap();
+                    ranges.push((lo, hi));
+                }
+                assert!(!ranges.is_empty());
+                for &(r_lo, r_hi) in RIOT_GAME_UDP_PORTS {
+                    for &(u_lo, u_hi) in &ranges {
+                        let overlaps = u_lo <= r_hi && r_lo <= u_hi;
+                        assert!(
+                            !overlaps,
+                            "UDP filter range {u_lo}..={u_hi} overlaps Riot range {r_lo}..={r_hi} in {f}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

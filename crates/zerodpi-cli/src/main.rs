@@ -33,7 +33,7 @@ use zerodpi_engine::packet::{
     IPPROTO_TCP, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN, recalc_ipv4_checksum, recalc_tcp_checksum,
 };
 use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
-use zerodpi_engine::windivert::{WinDivertApi, build_safe_filter};
+use zerodpi_engine::windivert::{WinDivertApi, build_safe_filter, detect_physical_if_index};
 use zerodpi_engine::{BranchKind, DesyncAction, StrategyGenome, import_zapret_seeds};
 
 use backup::{create_backup, execute_rollback, restore_original_zapret_config_only};
@@ -1267,12 +1267,17 @@ pub(crate) async fn run_live_evolution(
     if !json {
         status_inline_step("[1/4] Проверка игр и создание резервной копии zapret...");
     }
-    wait_for_games_to_exit(
+    if !wait_for_games_to_exit(
         &app_cfg.safety.blocked_game_processes,
         std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(60),
+        false,
         Some(audit),
     )
-    .await;
+    .await?
+    {
+        bail!("blocked game process remained active after 60s timeout");
+    }
 
     let backup_dir = create_backup(
         &app_cfg.zapret_dir,
@@ -1299,7 +1304,11 @@ pub(crate) async fn run_live_evolution(
 
     let dll_path = find_windivert_dll(app_cfg)?;
     let api = Arc::new(WinDivertApi::load(&dll_path)?);
-    let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+    let phys_if = app_cfg
+        .probe
+        .direct_if_index
+        .or_else(detect_physical_if_index);
+    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
     api.compile_filter_dry_run(&filter)?;
     if !json {
         status_step_done("OK");
@@ -1512,7 +1521,11 @@ pub(crate) async fn run_apply_command(
         bail!("strategy validation failed: {}", errs.join("; "));
     }
 
-    let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+    let phys_if = app_cfg
+        .probe
+        .direct_if_index
+        .or_else(detect_physical_if_index);
+    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
     if let Ok(dll_path) = find_windivert_dll(app_cfg) {
         let api = WinDivertApi::load(&dll_path)?;
         api.compile_filter_dry_run(&filter)?;
@@ -1551,12 +1564,17 @@ pub(crate) async fn run_apply_command(
 
     let _ = find_windivert_dll(app_cfg)?;
 
-    wait_for_games_to_exit(
+    if !wait_for_games_to_exit(
         &app_cfg.safety.blocked_game_processes,
         std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(60),
+        false,
         Some(audit),
     )
-    .await;
+    .await?
+    {
+        bail!("blocked game process remained active after 60s timeout");
+    }
 
     let mut restore_guard = win::scm::ServiceRestoreGuard::new(Arc::new(win::scm::Win32ServiceApi));
     restore_guard.capture(ZAPRET_SERVICE_NAME);
@@ -1838,8 +1856,11 @@ fn run_engine_check(
     let compiled_base = Arc::new(CompiledPolicy::compile(seed, &app_cfg.zapret_dir)?);
     let compiled_shield = Arc::new(CompiledPolicy::compile(&alt_genome, &app_cfg.zapret_dir)?);
 
-    let phys_if = app_cfg.probe.direct_if_index;
-    let filter_str = build_safe_filter(phys_if, true);
+    let phys_if = app_cfg
+        .probe
+        .direct_if_index
+        .or_else(detect_physical_if_index);
+    let filter_str = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
 
     if let Ok(dll_path) = find_windivert_dll(app_cfg) {
         let api = WinDivertApi::load(&dll_path)?;
@@ -2311,7 +2332,11 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
     match find_windivert_dll(app_cfg) {
         Ok(dll) => match WinDivertApi::load(&dll) {
             Ok(api) => {
-                let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+                let phys_if = app_cfg
+        .probe
+        .direct_if_index
+        .or_else(detect_physical_if_index);
+    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
                 match api.compile_filter_dry_run(&filter) {
                     Ok(_) => println!(
                         "[OK]   WinDivert.dll ({}) + фильтр скомпилирован",

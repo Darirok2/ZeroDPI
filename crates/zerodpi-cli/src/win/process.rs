@@ -1,7 +1,9 @@
 //! Win32 elevation check and Riot/Valorant process guard using CreateToolhelp32Snapshot.
 
 use std::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
@@ -74,12 +76,37 @@ pub fn find_running_processes(targets: &[String]) -> Vec<String> {
 pub async fn wait_for_games_to_exit(
     blocked: &[String],
     poll: Duration,
+    max_wait: Duration,
+    skip_if_running: bool,
     audit: Option<&AuditLogger>,
-) {
+) -> Result<bool> {
+    let deadline = Instant::now() + max_wait;
     loop {
         let running = find_running_processes(blocked);
         if running.is_empty() {
-            return;
+            return Ok(true);
+        }
+        if skip_if_running {
+            if let Some(log) = audit {
+                log.info(
+                    "guard",
+                    &format!("skip_operation_game_active processes={}", running.join(",")),
+                );
+            }
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            if let Some(log) = audit {
+                log.warn(
+                    "guard",
+                    &format!(
+                        "game_exit_wait_timeout processes={} max_wait_ms={}",
+                        running.join(","),
+                        max_wait.as_millis()
+                    ),
+                );
+            }
+            return Ok(false);
         }
         if let Some(log) = audit {
             log.warn(
@@ -88,16 +115,68 @@ pub async fn wait_for_games_to_exit(
             );
         }
         println!(
-            "[Guard] Blocked game process running ({}). Waiting before heavy DPI operation...",
+            "[Guard] Blocked game process running ({}). Waiting before heavy DPI operation (Ctrl+C to abort)...",
             running.join(", ")
         );
-        tokio::time::sleep(poll).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = poll.min(remaining);
+        tokio::select! {
+            _ = tokio::time::sleep(step) => {}
+            _ = tokio::signal::ctrl_c() => {
+                bail!("aborted by Ctrl+C while waiting for game processes ({}) to exit", running.join(", "));
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_wait_for_games_skip_and_timeout_for_running_process() {
+        let self_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap();
+        let blocked = vec![self_name];
+
+        // skip_if_running returns false immediately
+        let skipped = wait_for_games_to_exit(
+            &blocked,
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!skipped);
+
+        // max_wait expires cleanly when process stays active
+        let waited = wait_for_games_to_exit(
+            &blocked,
+            Duration::from_millis(10),
+            Duration::from_millis(35),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!waited);
+
+        // non-running process returns true immediately
+        let clear = wait_for_games_to_exit(
+            &["__nonexistent_zerodpi_game_12345.exe".to_string()],
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(clear);
+    }
 
     #[test]
     fn test_process_snapshot_runs_cleanly() {

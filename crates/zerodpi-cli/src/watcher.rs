@@ -94,6 +94,30 @@ pub async fn run_watch_loop(
 
     loop {
         cycle += 1;
+        let running_games = find_running_processes(&app_cfg.safety.blocked_game_processes);
+        if !running_games.is_empty() {
+            audit.info(
+                "watch",
+                &format!(
+                    "cycle={cycle} skipped_games_active={}",
+                    running_games.join(",")
+                ),
+            );
+            println!(
+                "[Watch #{cycle}] Активна игра ({}), проверка пропущена для защиты пинга.",
+                running_games.join(", ")
+            );
+            if opts.once {
+                break;
+            }
+            let next_cycle = cycle + 1;
+            if !sleep_with_countdown(opts.interval, next_cycle).await {
+                audit.info("watch", "ctrl_c_shutdown");
+                println!("Watch stopped by Ctrl+C.");
+                break;
+            }
+            continue;
+        }
         println!(
             "[Watch #{cycle}] Запуск проверки {} доменов...",
             targets.len()

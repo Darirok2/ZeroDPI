@@ -99,6 +99,8 @@ pub struct ProbeConfig {
     pub interface: InterfaceMode,
     #[serde(default)]
     pub direct_if_index: Option<u32>,
+    #[serde(default = "default_discord_voice")]
+    pub enable_discord_voice: bool,
 }
 
 impl Default for ProbeConfig {
@@ -115,8 +117,13 @@ impl Default for ProbeConfig {
             max_concurrency: default_max_concurrency(),
             interface: InterfaceMode::System,
             direct_if_index: None,
+            enable_discord_voice: default_discord_voice(),
         }
     }
+}
+
+fn default_discord_voice() -> bool {
+    true
 }
 
 fn default_repeats() -> usize {
@@ -187,8 +194,15 @@ impl Default for SafetyConfig {
             game_filter_locked_port: default_locked_port(),
             auto_apply: false,
             blocked_game_processes: vec![
+                "VALORANT.exe".to_string(),
                 "VALORANT-Win64-Shipping.exe".to_string(),
+                "League of Legends.exe".to_string(),
+                "LeagueClient.exe".to_string(),
+                "LeagueClientUx.exe".to_string(),
                 "RiotClientServices.exe".to_string(),
+                "RiotClientUx.exe".to_string(),
+                "vgc.exe".to_string(),
+                "vgtray.exe".to_string(),
             ],
         }
     }

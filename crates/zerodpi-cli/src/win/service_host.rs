@@ -24,7 +24,9 @@ use windows_sys::Win32::System::Services::{
 use zerodpi_core::{AppConfig, AuditLogger};
 use zerodpi_engine::StrategyGenome;
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
-use zerodpi_engine::windivert::{EngineSession, WinDivertApi, build_safe_filter};
+use zerodpi_engine::windivert::{
+    EngineSession, WinDivertApi, build_safe_filter, detect_physical_if_index,
+};
 
 use super::acl::{PathAclGuard, Win32AclGuard};
 use super::watchdog::{install_ctrl_handler, is_ctrl_cancelled};
@@ -267,7 +269,11 @@ fn run_engine_for_service(
     let hot_swap = PolicyHotSwap::new(compiled);
 
     let api = Arc::new(WinDivertApi::load(&dll_path)?);
-    let filter = build_safe_filter(app_cfg.probe.direct_if_index, true);
+    let phys_if = app_cfg
+        .probe
+        .direct_if_index
+        .or_else(detect_physical_if_index);
+    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
     let session = open_windivert_with_retry(&api, &filter, 6, Duration::from_millis(350))?;
 
     let stop = Arc::new(AtomicBool::new(false));

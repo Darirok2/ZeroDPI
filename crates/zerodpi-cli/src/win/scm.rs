@@ -306,9 +306,35 @@ pub fn start_service(service_name: &str, timeout: Duration) -> Result<()> {
     }
 
     let deadline = Instant::now() + timeout;
+    let mut saw_pending = false;
     while Instant::now() < deadline {
-        if query_service_running(service_name).unwrap_or(false) {
-            return Ok(());
+        let mut ssp: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut needed: u32 = 0;
+        let qok = unsafe {
+            QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                &mut ssp as *mut _ as *mut u8,
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        if qok != 0 {
+            if ssp.dwCurrentState == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if ssp.dwCurrentState == SERVICE_STOPPED
+                && (saw_pending || ssp.dwWin32ExitCode != 0 || ssp.dwServiceSpecificExitCode != 0)
+            {
+                bail!(
+                    "service {service_name} failed to start (state=STOPPED, win32_exit={}, service_exit={})",
+                    ssp.dwWin32ExitCode,
+                    ssp.dwServiceSpecificExitCode
+                );
+            }
+            if ssp.dwCurrentState != SERVICE_STOPPED {
+                saw_pending = true;
+            }
         }
         std::thread::sleep(Duration::from_millis(150));
     }

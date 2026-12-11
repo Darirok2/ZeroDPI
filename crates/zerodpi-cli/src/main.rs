@@ -1685,13 +1685,25 @@ pub(crate) async fn run_apply_command(
     )?;
     status_step_done("OK");
 
+    if !should_stop_zapret && zapret_running {
+        println!(
+            "[Внимание] Выбрано сохранение активного `{ZAPRET_SERVICE_NAME}` (--keep-zapret). Запуск `ZeroDPI` в режиме --allow-coexist (если начнутся конфликты пакетов, выберите [1] для остановки zapret)."
+        );
+    }
+
+    let coexist_flag = if !should_stop_zapret && stop_zapret == Some(false) {
+        " --allow-coexist"
+    } else {
+        ""
+    };
     let new_cmd = format!(
-        "\"{}\" --logs-dir \"{}\" run-policy --service-name {} --config \"{}\" --policy \"{}\"",
+        "\"{}\" --logs-dir \"{}\" run-policy --service-name {} --config \"{}\" --policy \"{}\"{}",
         strip_verbatim_prefix(&staged.exe_path).display(),
         strip_verbatim_prefix(&staged.logs_dir).display(),
         ZERODPI_SERVICE_NAME,
         strip_verbatim_prefix(&staged.config_path).display(),
-        strip_verbatim_prefix(&staged.policy_path).display()
+        strip_verbatim_prefix(&staged.policy_path).display(),
+        coexist_flag
     );
 
     let start_type = if autostart {

@@ -213,10 +213,16 @@ impl CompiledPolicy {
         let mut branches = HashMap::new();
         let mut any_wssize: Option<u16> = None;
         let mut any_rst_shield = false;
+        let mut rst_ttl_threshold: Option<u8> = None;
 
         for bp in &genome.branches {
             if !bp.enabled {
                 continue;
+            }
+            if let Some(th) = bp.rst_ttl_threshold
+                && (2..=32).contains(&th)
+            {
+                rst_ttl_threshold = Some(rst_ttl_threshold.map_or(th, |prev| prev.min(th)));
             }
             for act in &bp.actions {
                 match act {
@@ -240,7 +246,7 @@ impl CompiledPolicy {
             google_matcher,
             general_matcher,
             discord_media_matcher,
-            rst_ttl_threshold: 3,
+            rst_ttl_threshold: rst_ttl_threshold.unwrap_or(6),
             any_wssize,
             any_rst_shield,
         }

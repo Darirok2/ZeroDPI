@@ -92,15 +92,15 @@ fn handle_inbound(
     entry.inbound_pkts = entry.inbound_pkts.saturating_add(1);
     let is_excluded = policy.general_matcher.exclude_ips.matches_ip(parsed.src_ip)
         || entry.cached_decision == Some(MatchDecision::Excluded);
+    let is_included = !is_excluded
+        && (entry.cached_decision == Some(MatchDecision::Included)
+            || (!policy.general_matcher.include_ips.is_empty()
+                && policy.general_matcher.include_ips.matches_ip(parsed.src_ip)));
 
     if parsed.is_syn_ack() {
         entry.synack_ttl = Some(parsed.ttl);
         entry.synack_ipid = Some(parsed.ip_id);
-        let allow_wssize = !is_excluded
-            && (policy.general_matcher.include_ips.is_empty()
-                || policy.general_matcher.include_ips.matches_ip(parsed.src_ip)
-                || entry.cached_decision == Some(MatchDecision::Included));
-        if allow_wssize
+        if is_included
             && let Some(win) = policy.any_wssize
             && parsed.window > win
             && let Some(clamped) = clamp_tcp_window(raw, parsed, win)
@@ -111,7 +111,7 @@ fn handle_inbound(
             return PacketAction::Replace(vec![clamped]);
         }
     } else if parsed.is_rst()
-        && !is_excluded
+        && is_included
         && policy.any_rst_shield
         && let Some(synack_ttl) = entry.synack_ttl
         && is_likely_spoofed_rst(synack_ttl, parsed.ttl, policy.rst_ttl_threshold)

@@ -241,7 +241,7 @@ pub async fn run_scan_with_progress(
     indexed_domains.sort_by_key(|(idx, _)| *idx);
     let domains: Vec<DomainReport> = indexed_domains.into_iter().map(|(_, r)| r).collect();
 
-    let report = compute_scan_report(
+    let mut report = compute_scan_report(
         domains,
         probe_cfg.interface,
         direct_if_index,
@@ -250,21 +250,52 @@ pub async fn run_scan_with_progress(
         app_cfg.fitness.complexity_penalty_per_unit,
     );
 
+    if !report.domains.is_empty()
+        && report
+            .domains
+            .iter()
+            .all(|d| !matches!(d.status, DomainStatus::Ok | DomainStatus::PartialBypass))
+    {
+        let ctrl_ok = check_control_connectivity(Duration::from_secs(2)).await;
+        apply_network_down_status(&mut report, ctrl_ok);
+    }
+
     if let Some(log) = audit {
         log.info(
             "probe",
             &format!(
-                "scan_done fitness={:.4} success_ratio={:.4} latency_penalty={:.4} needs_tunnel={}",
+                "scan_done fitness={:.4} success_ratio={:.4} latency_penalty={:.4} needs_tunnel={} network_down={}",
                 report.fitness,
                 report.raw_success_ratio,
                 report.latency_penalty,
-                report.needs_tunnel.len()
+                report.needs_tunnel.len(),
+                report.network_down
             ),
         );
         log.log_memory("probe");
     }
 
     report
+}
+
+async fn check_control_connectivity(connect_timeout: Duration) -> bool {
+    let (r1, r2) = tokio::join!(
+        tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect("1.1.1.1:443")),
+        tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect("77.88.8.8:443")),
+    );
+    matches!(r1, Ok(Ok(_))) || matches!(r2, Ok(Ok(_)))
+}
+
+pub fn apply_network_down_status(report: &mut ScanReport, control_reachable: bool) {
+    let all_failed = !report.domains.is_empty()
+        && report
+            .domains
+            .iter()
+            .all(|d| !matches!(d.status, DomainStatus::Ok | DomainStatus::PartialBypass));
+    if all_failed && !control_reachable {
+        report.network_down = true;
+        report.needs_tunnel.clear();
+    }
 }
 
 async fn probe_single_target(
@@ -704,5 +735,30 @@ mod tests {
                 "rr2---sn-o5035oxu-n8vl.googlevideo.com".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_apply_network_down_status_clears_needs_tunnel_on_outage() {
+        let failed = vec![DomainReport {
+            name: "YT".into(),
+            host: "www.youtube.com".into(),
+            weight: 1.0,
+            status: DomainStatus::NeedsTunnel,
+            probes: vec![],
+            domain_score: 0.0,
+            median_latency_ms: 3000,
+        }];
+
+        let mut rep_outage =
+            compute_scan_report(failed.clone(), InterfaceMode::System, None, 1, 0.05, 0.002);
+        assert_eq!(rep_outage.needs_tunnel, vec!["www.youtube.com".to_string()]);
+        apply_network_down_status(&mut rep_outage, false);
+        assert!(rep_outage.network_down);
+        assert!(rep_outage.needs_tunnel.is_empty());
+
+        let mut rep_dpi = compute_scan_report(failed, InterfaceMode::System, None, 1, 0.05, 0.002);
+        apply_network_down_status(&mut rep_dpi, true);
+        assert!(!rep_dpi.network_down);
+        assert_eq!(rep_dpi.needs_tunnel, vec!["www.youtube.com".to_string()]);
     }
 }

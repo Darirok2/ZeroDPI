@@ -211,6 +211,8 @@ pub struct BranchPolicy {
     pub ip_id: Option<IpIdMode>,
     pub cutoff: Option<String>,
     pub badseq_increment: Option<i64>,
+    #[serde(default)]
+    pub rst_ttl_threshold: Option<u8>,
 }
 
 impl Default for BranchPolicy {
@@ -232,6 +234,7 @@ impl Default for BranchPolicy {
             ip_id: None,
             cutoff: None,
             badseq_increment: None,
+            rst_ttl_threshold: None,
         }
     }
 }
@@ -400,6 +403,15 @@ impl BranchPolicy {
                     dir.display()
                 ));
             }
+        }
+
+        if let Some(th) = self.rst_ttl_threshold
+            && !(2..=32).contains(&th)
+        {
+            errors.push(format!(
+                "{:?}: rst_ttl_threshold {th} must be within 2..=32",
+                self.branch
+            ));
         }
 
         errors

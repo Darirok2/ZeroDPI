@@ -374,7 +374,23 @@ fn test_wssize_clamps_inbound_synack_and_inbound_rst_shield_drops_forged_rst() {
         ],
         ..Default::default()
     };
-    let policy = make_in_memory_policy(vec![branch], "youtube.com");
+    let mut inc_ips = IpMatcher::new();
+    inc_ips.insert_cidr("142.250.74.14/32");
+    inc_ips.finalize();
+    let mut inc_hosts = HostMatcher::new();
+    inc_hosts.insert("youtube.com");
+    let rm = RuleMatcher {
+        include_hosts: inc_hosts,
+        exclude_hosts: HostMatcher::new(),
+        include_ips: inc_ips,
+        exclude_ips: IpMatcher::new(),
+    };
+    let genome = StrategyGenome {
+        id: "wssize-rst-included".into(),
+        name: "wssize-rst-included".into(),
+        branches: vec![branch],
+    };
+    let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
     let mut ct = ConntrackTable::new();
     let mut stats = DesyncStats::default();
 
@@ -386,7 +402,7 @@ fn test_wssize_clamps_inbound_synack_and_inbound_rst_shield_drops_forged_rst() {
         other => panic!("expected wssize Replace, got {other:?}"),
     }
 
-    assert!(is_likely_spoofed_rst(54, 62, 3));
+    assert!(is_likely_spoofed_rst(54, 62, 6));
     assert_eq!(
         process_packet(&forged_rst, false, 20, &mut ct, &policy, &mut stats),
         PacketAction::Drop
@@ -1221,6 +1237,136 @@ fn test_inbound_wssize_and_rst_shield_skip_excluded_ips() {
     );
     assert_eq!(stats.wssize_clamped, 0);
     assert_eq!(stats.fake_rsts_dropped, 0);
+}
+
+#[test]
+fn test_inbound_rst_shield_and_wssize_skip_uncategorized_flows_and_honor_custom_threshold() {
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![
+                DesyncAction::Multisplit,
+                DesyncAction::Wssize {
+                    window: 1024,
+                    scale: 0,
+                },
+                DesyncAction::InboundRstShield,
+            ],
+            split_pos: vec![SplitPos::Abs(1)],
+            rst_ttl_threshold: Some(12),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "youtube.com",
+    );
+    assert_eq!(policy.rst_ttl_threshold, 12);
+
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Uncategorized IP (neither in include_ips nor included via ClientHello)
+    // must NOT be clamped by wssize or dropped by InboundRstShield.
+    let uncat_synack = build_synthetic_ipv4_tcp_packet(
+        [8, 8, 8, 8],
+        [192, 168, 0, 10],
+        443,
+        56000,
+        1000,
+        2000,
+        TCP_SYN | TCP_ACK,
+        54,
+        65535,
+        &[],
+    );
+    let uncat_rst = build_synthetic_ipv4_tcp_packet(
+        [8, 8, 8, 8],
+        [192, 168, 0, 10],
+        443,
+        56000,
+        1001,
+        2000,
+        TCP_RST | TCP_ACK,
+        120,
+        0,
+        &[],
+    );
+    assert_eq!(
+        process_packet(&uncat_synack, false, 10, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(
+        process_packet(&uncat_rst, false, 20, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(stats.wssize_clamped, 0);
+    assert_eq!(stats.fake_rsts_dropped, 0);
+
+    // 2. Outbound ClientHello for youtube.com caches flow as Included;
+    // then TTL diff=8 (< threshold 12) passes, while diff=15 (>= 12) drops.
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let ch_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 99],
+        56001,
+        443,
+        3000,
+        4000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    match process_packet(&ch_pkt, true, 30, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(_) => {}
+        other => panic!("expected ClientHello desync, got {other:?}"),
+    }
+    let inc_synack = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 99],
+        [192, 168, 0, 10],
+        443,
+        56001,
+        4000,
+        3001,
+        TCP_SYN | TCP_ACK,
+        54,
+        65535,
+        &[],
+    );
+    let _ = process_packet(&inc_synack, false, 40, &mut ct, &policy, &mut stats);
+    let small_jitter_rst = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 99],
+        [192, 168, 0, 10],
+        443,
+        56001,
+        4001,
+        3001,
+        TCP_RST | TCP_ACK,
+        62, // diff=8 < 12
+        0,
+        &[],
+    );
+    assert_eq!(
+        process_packet(&small_jitter_rst, false, 50, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    let spoofed_rst = build_synthetic_ipv4_tcp_packet(
+        [142, 250, 74, 99],
+        [192, 168, 0, 10],
+        443,
+        56001,
+        4002,
+        3001,
+        TCP_RST | TCP_ACK,
+        69, // diff=15 >= 12
+        0,
+        &[],
+    );
+    assert_eq!(
+        process_packet(&spoofed_rst, false, 60, &mut ct, &policy, &mut stats),
+        PacketAction::Drop
+    );
+    assert_eq!(stats.fake_rsts_dropped, 1);
 }
 
 #[test]

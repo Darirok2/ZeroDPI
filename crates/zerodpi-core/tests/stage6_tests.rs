@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use zerodpi_core::InterfaceMode;
 use zerodpi_core::config::AppConfig;
 use zerodpi_core::probe::{
     AggregatedProbeResult, DomainReport, DomainStatus, ProbeProtocol, ProbeVerdict,
@@ -8,7 +9,6 @@ use zerodpi_core::probe::{
 };
 use zerodpi_core::report::{ReportContext, generate_html_report};
 use zerodpi_core::store::CacheStore;
-use zerodpi_core::InterfaceMode;
 use zerodpi_engine::{BranchKind, BranchPolicy, DesyncAction, StrategyGenome};
 
 #[test]
@@ -18,7 +18,8 @@ fn test_html_report_generation_contains_svg_top5_and_needs_tunnel() {
         .unwrap()
         .parent()
         .unwrap();
-    let app_cfg = AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
+    let app_cfg =
+        AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let store = CacheStore::open(&tmp.path().join("report_test.db")).expect("open store");
@@ -73,8 +74,12 @@ fn test_html_report_generation_contains_svg_top5_and_needs_tunnel() {
     );
 
     store.save_evaluation(&g, "AS999_Test", &scan).unwrap();
-    store.record_watch_sample("general (ALT13)", None, "AS999_Test", &scan).unwrap();
-    store.record_watch_sample("evo-test-1", Some(&g.canonical_hash()), "AS999_Test", &scan).unwrap();
+    store
+        .record_watch_sample("general (ALT13)", None, "AS999_Test", &scan)
+        .unwrap();
+    store
+        .record_watch_sample("evo-test-1", Some(&g.canonical_hash()), "AS999_Test", &scan)
+        .unwrap();
 
     let out_path = tmp.path().join("report.html");
     let ctx = ReportContext {

@@ -32,9 +32,7 @@ pub async fn resolve_first_addr(
         return Err(io::Error::new(io::ErrorKind::NotFound, "dns_empty"));
     }
 
-    if prefer_ipv4
-        && let Some(v4) = addrs.iter().find(|a| a.is_ipv4())
-    {
+    if prefer_ipv4 && let Some(v4) = addrs.iter().find(|a| a.is_ipv4()) {
         return Ok(*v4);
     }
     Ok(addrs[0])
@@ -125,7 +123,10 @@ pub fn bind_udp(is_v6: bool, direct_if_index: Option<u32>) -> io::Result<UdpSock
     let (domain, bind_addr): (Domain, SocketAddr) = if is_v6 {
         (Domain::IPV6, "[::]:0".parse().expect("valid v6 bind addr"))
     } else {
-        (Domain::IPV4, "0.0.0.0:0".parse().expect("valid v4 bind addr"))
+        (
+            Domain::IPV4,
+            "0.0.0.0:0".parse().expect("valid v4 bind addr"),
+        )
     };
 
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;

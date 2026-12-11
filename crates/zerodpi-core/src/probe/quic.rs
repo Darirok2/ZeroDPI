@@ -71,24 +71,20 @@ pub async fn probe_quic(
         }
     };
 
-    let mut endpoint = match Endpoint::new(
-        EndpointConfig::default(),
-        None,
-        udp,
-        Arc::new(TokioRuntime),
-    ) {
-        Ok(ep) => ep,
-        Err(e) => {
-            return SingleProbeSample {
-                verdict: ProbeVerdict::OtherError,
-                latency_ms: start.elapsed().as_millis() as u64,
-                bytes_read: 0,
-                http_status: None,
-                alpn: None,
-                error_code: Some(format!("quic_ep:{:?}", e.kind())),
-            };
-        }
-    };
+    let mut endpoint =
+        match Endpoint::new(EndpointConfig::default(), None, udp, Arc::new(TokioRuntime)) {
+            Ok(ep) => ep,
+            Err(e) => {
+                return SingleProbeSample {
+                    verdict: ProbeVerdict::OtherError,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    bytes_read: 0,
+                    http_status: None,
+                    alpn: None,
+                    error_code: Some(format!("quic_ep:{:?}", e.kind())),
+                };
+            }
+        };
 
     endpoint.set_default_client_config(QuinnClientConfig::new(Arc::new(quic_crypto)));
 

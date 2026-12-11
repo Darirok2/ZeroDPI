@@ -40,7 +40,10 @@ impl ProbeVerdict {
     }
 
     pub fn is_dpi_block(self) -> bool {
-        matches!(self, Self::DpiRst | Self::DpiTlsTimeout | Self::Dpi16KbFreeze)
+        matches!(
+            self,
+            Self::DpiRst | Self::DpiTlsTimeout | Self::Dpi16KbFreeze
+        )
     }
 
     pub fn badge(self) -> &'static str {
@@ -123,4 +126,8 @@ pub struct ScanReport {
     pub complexity_penalty: f64,
     pub domains: Vec<DomainReport>,
     pub needs_tunnel: Vec<String>,
+    #[serde(default)]
+    pub invalid_policy: bool,
+    #[serde(default)]
+    pub network_down: bool,
 }

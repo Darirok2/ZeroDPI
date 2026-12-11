@@ -109,9 +109,8 @@ pub fn parse_tls_handshake_body<'a>(
     if handshake.len() < 4 || handshake[0] != TLS_HANDSHAKE_CLIENT_HELLO {
         return None;
     }
-    let hs_len = ((handshake[1] as usize) << 16)
-        | ((handshake[2] as usize) << 8)
-        | (handshake[3] as usize);
+    let hs_len =
+        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
     let handshake_total_len = 4usize.checked_add(hs_len)?;
     let end = min(handshake.len(), handshake_total_len);
     let body = handshake.get(4..end)?;
@@ -162,7 +161,8 @@ pub fn parse_tls_handshake_body<'a>(
             let mut lpos = 2usize;
             while lpos + 3 <= list_end {
                 let name_type = ext_data[lpos];
-                let name_len = u16::from_be_bytes([ext_data[lpos + 1], ext_data[lpos + 2]]) as usize;
+                let name_len =
+                    u16::from_be_bytes([ext_data[lpos + 1], ext_data[lpos + 2]]) as usize;
                 let name_start = lpos + 3;
                 let name_end = name_start.checked_add(name_len)?;
                 if name_end > list_end {
@@ -173,8 +173,7 @@ pub fn parse_tls_handshake_body<'a>(
                     let sni = std::str::from_utf8(sni_bytes).ok()?;
                     let sni_ext_offset = base_offset + 4 + pos;
                     let sni_offset = base_offset + 4 + ext_payload_start + name_start;
-                    let (sld_offset, sld_len, midsld_offset) =
-                        compute_sld_markers(sni, sni_offset);
+                    let (sld_offset, sld_len, midsld_offset) = compute_sld_markers(sni, sni_offset);
                     return Some(TlsClientHelloInfo {
                         sni,
                         sni_offset,

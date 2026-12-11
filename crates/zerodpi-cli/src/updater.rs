@@ -147,11 +147,7 @@ pub fn parse_latest_tag_from_headers(raw_headers: &str) -> Result<String> {
 
 pub fn extract_tag_from_location(location: &str) -> Option<String> {
     let after_tag = location.split("/tag/").nth(1)?;
-    let raw = after_tag
-        .split(['?', '#', '/'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let raw = after_tag.split(['?', '#', '/']).next().unwrap_or("").trim();
     if raw.is_empty() {
         return None;
     }
@@ -180,7 +176,9 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_tag_from_location, is_newer_version, parse_latest_tag_from_headers, parse_semver};
+    use super::{
+        extract_tag_from_location, is_newer_version, parse_latest_tag_from_headers, parse_semver,
+    };
 
     #[test]
     fn semver_parsing_and_comparison() {

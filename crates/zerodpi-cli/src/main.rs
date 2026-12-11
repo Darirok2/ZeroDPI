@@ -1122,8 +1122,29 @@ struct LiveWinDivertEvaluator {
 
 impl StrategyEvaluator for LiveWinDivertEvaluator {
     fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport {
-        if let Ok(compiled) = CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
-            self.hot_swap.swap(Arc::new(compiled));
+        match CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
+            Ok(compiled) => {
+                self.hot_swap.swap(Arc::new(compiled));
+            }
+            Err(err) => {
+                eprintln!(
+                    "[LiveEval] Skipping invalid genome {} ({}): {err}",
+                    genome.name, genome.id
+                );
+                return zerodpi_core::probe::ScanReport {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    interface_mode: "live".to_string(),
+                    direct_if_index: self.app_cfg.probe.direct_if_index,
+                    fitness: -1.0,
+                    raw_success_ratio: 0.0,
+                    latency_penalty: 0.0,
+                    complexity_penalty: 0.0,
+                    domains: Vec::new(),
+                    needs_tunnel: Vec::new(),
+                    invalid_policy: true,
+                    network_down: false,
+                };
+            }
         }
         let cfg = self.app_cfg.clone();
         let t = targets.to_vec();
@@ -1174,8 +1195,29 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
         genome: &StrategyGenome,
         canary_targets: &[TargetSpec],
     ) -> Option<ScanReport> {
-        if let Ok(compiled) = CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
-            self.hot_swap.swap(Arc::new(compiled));
+        match CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
+            Ok(compiled) => {
+                self.hot_swap.swap(Arc::new(compiled));
+            }
+            Err(err) => {
+                eprintln!(
+                    "[LiveEval] Skipping invalid canary genome {} ({}): {err}",
+                    genome.name, genome.id
+                );
+                return Some(zerodpi_core::probe::ScanReport {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    interface_mode: "live".to_string(),
+                    direct_if_index: self.app_cfg.probe.direct_if_index,
+                    fitness: -1.0,
+                    raw_success_ratio: 0.0,
+                    latency_penalty: 0.0,
+                    complexity_penalty: 0.0,
+                    domains: Vec::new(),
+                    needs_tunnel: Vec::new(),
+                    invalid_policy: true,
+                    network_down: false,
+                });
+            }
         }
         let cfg = self.app_cfg.clone();
         let t = canary_targets.to_vec();

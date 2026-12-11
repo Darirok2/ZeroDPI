@@ -1174,8 +1174,19 @@ pub fn run_evolution_with_seeds(
                         }
                         break;
                     }
+                    if canary_rep.network_down {
+                        early_stopped = true;
+                        if let Some(log) = audit {
+                            log.warn("evolve", "network_down_detected_aborting");
+                        }
+                        break;
+                    }
                     gen_new += 1;
-                    let fit = (canary_rep.fitness * 0.5).max(0.0);
+                    let fit = if canary_rep.invalid_policy {
+                        -1.0
+                    } else {
+                        (canary_rep.fitness * 0.5).max(0.0)
+                    };
                     let sr = canary_rep.raw_success_ratio;
                     ranked.push(RankedStrategy {
                         genome: g.clone(),
@@ -1197,7 +1208,21 @@ pub fn run_evolution_with_seeds(
                         }
                         break;
                     }
-                    store.save_evaluation_with_source(g, isp_key, &report, eval_source)?;
+                    if report.network_down {
+                        early_stopped = true;
+                        if let Some(log) = audit {
+                            log.warn("evolve", "network_down_detected_aborting");
+                        }
+                        break;
+                    }
+                    if !report.invalid_policy {
+                        store.save_evaluation_with_source(g, isp_key, &report, eval_source)?;
+                    } else if let Some(log) = audit {
+                        log.warn(
+                            "evolve",
+                            &format!("skip_cache_save_invalid_policy hash={hash12}"),
+                        );
+                    }
                     gen_new += 1;
                     let fit = report.fitness;
                     let sr = report.raw_success_ratio;
@@ -1400,4 +1425,69 @@ pub fn run_evolution_with_seeds(
         top5,
         needs_tunnel,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use tempfile::tempdir;
+
+    struct AlwaysInvalidEvaluator;
+
+    impl StrategyEvaluator for AlwaysInvalidEvaluator {
+        fn evaluate(&mut self, _genome: &StrategyGenome, _targets: &[TargetSpec]) -> ScanReport {
+            ScanReport {
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                interface_mode: "live".to_string(),
+                direct_if_index: None,
+                fitness: -1.0,
+                raw_success_ratio: 0.0,
+                latency_penalty: 0.0,
+                complexity_penalty: 0.0,
+                domains: Vec::new(),
+                needs_tunnel: Vec::new(),
+                invalid_policy: true,
+                network_down: false,
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_policy_is_not_saved_to_sqlite() {
+        let dir = tempdir().unwrap();
+        let store = CacheStore::open(&dir.path().join("cache.db")).unwrap();
+        let cfg = AppConfig::default();
+        let targets = vec![TargetSpec {
+            name: "YT".to_string(),
+            host: "www.youtube.com".to_string(),
+            port: 443,
+            path: "/".to_string(),
+            tls12: true,
+            tls13: true,
+            http2: false,
+            quic: false,
+            discord_udp: false,
+            bulk_64kb: false,
+            weight: 1.0,
+        }];
+        let mut eval = AlwaysInvalidEvaluator;
+        let _sum = run_evolution(
+            &cfg,
+            &targets,
+            &store,
+            &mut eval,
+            "AS_INVALID_TEST",
+            Some(4),
+            Some(1),
+            Some(1),
+            None,
+        )
+        .unwrap();
+        let rows = store.top_strategies("AS_INVALID_TEST", 10).unwrap();
+        assert!(
+            rows.is_empty(),
+            "invalid_policy evaluations must not be cached"
+        );
+    }
 }

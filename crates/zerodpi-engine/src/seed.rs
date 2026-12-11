@@ -284,10 +284,13 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     enabled: true,
                     actions: vec![DesyncAction::Fake, DesyncAction::Multidisorder],
                     fooling: vec![FoolingMode::BadSeq],
-                    split_pos: vec![SplitPos::Abs(1), SplitPos::MarkerOffset {
-                        marker: "sniext".into(),
-                        offset: 1,
-                    }],
+                    split_pos: vec![
+                        SplitPos::Abs(1),
+                        SplitPos::MarkerOffset {
+                            marker: "sniext".into(),
+                            offset: 1,
+                        },
+                    ],
                     repeats: 4,
                     seqovl: Some(681),
                     fake_payload: tls_google.clone(),
@@ -526,9 +529,7 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
             "--dpi-desync-split-seqovl-pattern" => {
                 policy.seqovl_pattern = Some(extract_bin_basename(val));
             }
-            "--dpi-desync-fake-tls"
-            | "--dpi-desync-fake-quic"
-            | "--dpi-desync-fake-discord" => {
+            "--dpi-desync-fake-tls" | "--dpi-desync-fake-quic" | "--dpi-desync-fake-discord" => {
                 let cleaned = extract_bin_basename(val);
                 if policy.fake_payload.is_none() || is_bin_name(&cleaned) {
                     policy.fake_payload = Some(cleaned);
@@ -557,8 +558,12 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
     }
 
     // Hard safety: never import GameFilter branches!
-    if filter_tcp.as_deref().is_some_and(|s| s.contains("GameFilter") || s == "12")
-        || filter_udp.as_deref().is_some_and(|s| s.contains("GameFilter") || s == "12")
+    if filter_tcp
+        .as_deref()
+        .is_some_and(|s| s.contains("GameFilter") || s == "12")
+        || filter_udp
+            .as_deref()
+            .is_some_and(|s| s.contains("GameFilter") || s == "12")
     {
         return None;
     }

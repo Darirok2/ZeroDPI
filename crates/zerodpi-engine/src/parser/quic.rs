@@ -104,9 +104,17 @@ pub fn parse_quic_initial_sni(pkt: &[u8]) -> Option<QuicInitialInfo> {
     let client_prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, &client_secret_bytes);
 
     let (lbl_key, lbl_iv, lbl_hp) = if is_v2 {
-        (b"quicv2 key".as_slice(), b"quicv2 iv".as_slice(), b"quicv2 hp".as_slice())
+        (
+            b"quicv2 key".as_slice(),
+            b"quicv2 iv".as_slice(),
+            b"quicv2 hp".as_slice(),
+        )
     } else {
-        (b"quic key".as_slice(), b"quic iv".as_slice(), b"quic hp".as_slice())
+        (
+            b"quic key".as_slice(),
+            b"quic iv".as_slice(),
+            b"quic hp".as_slice(),
+        )
     };
 
     let key_bytes = hkdf_expand_label(&client_prk, lbl_key, 16)?;

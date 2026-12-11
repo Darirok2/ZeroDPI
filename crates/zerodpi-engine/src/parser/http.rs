@@ -26,10 +26,7 @@ pub struct HttpRequestInfo<'a> {
 }
 
 pub fn parse_http_request(data: &[u8]) -> Option<HttpRequestInfo<'_>> {
-    let method_bytes = HTTP_METHODS
-        .iter()
-        .copied()
-        .find(|m| data.starts_with(m))?;
+    let method_bytes = HTTP_METHODS.iter().copied().find(|m| data.starts_with(m))?;
     let method = std::str::from_utf8(&method_bytes[..method_bytes.len() - 1]).ok()?;
 
     // Scan lines up to header terminator
@@ -54,8 +51,7 @@ pub fn parse_http_request(data: &[u8]) -> Option<HttpRequestInfo<'_>> {
                 val_start += 1;
             }
             let mut val_end = line.len();
-            while val_end > val_start && (line[val_end - 1] == b' ' || line[val_end - 1] == b'\t')
-            {
+            while val_end > val_start && (line[val_end - 1] == b' ' || line[val_end - 1] == b'\t') {
                 val_end -= 1;
             }
             let raw_host = std::str::from_utf8(&line[val_start..val_end]).ok()?;

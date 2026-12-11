@@ -23,9 +23,14 @@ impl HostMatcher {
     }
 
     pub fn insert(&mut self, domain: &str) {
-        let cleaned = domain.trim().trim_start_matches('^').trim_end_matches('.').trim();
+        let cleaned = domain
+            .trim()
+            .trim_start_matches('^')
+            .trim_end_matches('.')
+            .trim();
         if !cleaned.is_empty() && !cleaned.starts_with('#') {
-            self.domains.insert(cleaned.to_ascii_lowercase().into_boxed_str());
+            self.domains
+                .insert(cleaned.to_ascii_lowercase().into_boxed_str());
         }
     }
 
@@ -123,7 +128,11 @@ impl IpMatcher {
             };
             match ip_str.trim().parse::<IpAddr>() {
                 Ok(IpAddr::V4(addr)) if prefix <= 32 => {
-                    let mask = if prefix == 0 { 0 } else { !0u32 << (32 - prefix) };
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
                     let start = u32::from(addr) & mask;
                     let end = start | !mask;
                     self.v4.push(V4Range { start, end });
@@ -131,7 +140,11 @@ impl IpMatcher {
                     true
                 }
                 Ok(IpAddr::V6(addr)) if prefix <= 128 => {
-                    let mask = if prefix == 0 { 0 } else { !0u128 << (128 - prefix) };
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
                     let start = u128::from(addr) & mask;
                     let end = start | !mask;
                     self.v6.push(V6Range { start, end });
@@ -144,13 +157,19 @@ impl IpMatcher {
             match s.parse::<IpAddr>() {
                 Ok(IpAddr::V4(addr)) => {
                     let raw = u32::from(addr);
-                    self.v4.push(V4Range { start: raw, end: raw });
+                    self.v4.push(V4Range {
+                        start: raw,
+                        end: raw,
+                    });
                     self.sorted = false;
                     true
                 }
                 Ok(IpAddr::V6(addr)) => {
                     let raw = u128::from(addr);
-                    self.v6.push(V6Range { start: raw, end: raw });
+                    self.v6.push(V6Range {
+                        start: raw,
+                        end: raw,
+                    });
                     self.sorted = false;
                     true
                 }
@@ -162,7 +181,8 @@ impl IpMatcher {
     /// Sorts and merges overlapping/adjacent CIDR ranges for O(log N) lookup.
     pub fn finalize(&mut self) {
         if !self.v4.is_empty() {
-            self.v4.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+            self.v4
+                .sort_unstable_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
             let mut merged: Vec<V4Range> = Vec::with_capacity(self.v4.len());
             for r in self.v4.drain(..) {
                 if let Some(last) = merged.last_mut()
@@ -177,7 +197,8 @@ impl IpMatcher {
         }
 
         if !self.v6.is_empty() {
-            self.v6.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+            self.v6
+                .sort_unstable_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
             let mut merged: Vec<V6Range> = Vec::with_capacity(self.v6.len());
             for r in self.v6.drain(..) {
                 if let Some(last) = merged.last_mut()

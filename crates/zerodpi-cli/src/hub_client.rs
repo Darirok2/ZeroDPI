@@ -936,6 +936,8 @@ mod tests {
             complexity_penalty: 0.0,
             domains,
             needs_tunnel: vec![],
+            invalid_policy: false,
+            network_down: false,
         };
 
         // 1 slight partial among several OKs in YT GGC passes (>= 0.85 avg and >= 0.65 each),

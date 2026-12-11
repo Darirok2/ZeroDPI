@@ -830,6 +830,8 @@ mod tests {
             complexity_penalty: 0.0,
             domains: vec![],
             needs_tunnel: vec![],
+            invalid_policy: false,
+            network_down: false,
         }
     }
 

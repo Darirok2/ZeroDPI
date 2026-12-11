@@ -327,7 +327,11 @@ fn render_fitness_svg(history: &[WatchSample], threshold: f64) -> String {
         };
         let y = y_for(s.fitness);
         let _ = write!(points, "{x:.1},{y:.1} ");
-        let fill = if s.fitness >= threshold { "#1a7f37" } else { "#cf222e" };
+        let fill = if s.fitness >= threshold {
+            "#1a7f37"
+        } else {
+            "#cf222e"
+        };
         let _ = write!(
             circles,
             r#"<circle cx="{x:.1}" cy="{y:.1}" r="3.5" fill="{fill}"><title>{ts} | {strat} | fitness={fit:.4}</title></circle>"#,
@@ -381,7 +385,8 @@ fn render_top5_rows(top5: &[RankedStrategy]) -> String {
 
 fn render_domain_rows(domains: &[DomainReport]) -> String {
     if domains.is_empty() {
-        return r#"<tr><td colspan="7" class="muted">No scan data available.</td></tr>"#.to_string();
+        return r#"<tr><td colspan="7" class="muted">No scan data available.</td></tr>"#
+            .to_string();
     }
     let mut out = String::new();
     for d in domains {
@@ -416,7 +421,12 @@ fn render_needs_tunnel_block(hosts: &[String]) -> String {
     }
     let items: Vec<String> = hosts
         .iter()
-        .map(|h| format!("<li><code>{}</code> — unreachable at TCP/IP layer; requires VPN tunnel</li>", escape_html(h)))
+        .map(|h| {
+            format!(
+                "<li><code>{}</code> — unreachable at TCP/IP layer; requires VPN tunnel</li>",
+                escape_html(h)
+            )
+        })
         .collect();
     format!("<ul>{}</ul>", items.join(""))
 }
@@ -435,7 +445,11 @@ fn verdict_pill(d: &DomainReport, proto: ProbeProtocol) -> String {
 }
 
 fn h2_pill(d: &DomainReport) -> String {
-    let Some(p) = d.probes.iter().find(|p| p.protocol == ProbeProtocol::Http2Bulk) else {
+    let Some(p) = d
+        .probes
+        .iter()
+        .find(|p| p.protocol == ProbeProtocol::Http2Bulk)
+    else {
         return r#"<span class="muted">-</span>"#.to_string();
     };
     let cls = match p.verdict {
@@ -466,7 +480,11 @@ fn summarize_techniques(g: &StrategyGenome) -> String {
         .branches
         .iter()
         .find(|b| b.branch == BranchKind::TcpGoogle)
-        .or_else(|| g.branches.iter().find(|b| b.branch == BranchKind::TcpGeneral443));
+        .or_else(|| {
+            g.branches
+                .iter()
+                .find(|b| b.branch == BranchKind::TcpGeneral443)
+        });
     let Some(b) = b else {
         return "-".to_string();
     };

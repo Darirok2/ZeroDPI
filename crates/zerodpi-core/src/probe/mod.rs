@@ -22,8 +22,8 @@ pub use model::{
     SingleProbeSample,
 };
 use quic::probe_quic;
-pub use tls_http::{discover_local_youtube_ggc_targets, extract_googlevideo_hosts_from_html};
 use tls_http::{TlsClients, TlsVersionChoice, probe_http2_bulk, probe_tls_handshake};
+pub use tls_http::{discover_local_youtube_ggc_targets, extract_googlevideo_hosts_from_html};
 
 /// Appends up to 2 ISP-assigned YouTube GGC hosts once if not already in `targets`.
 pub async fn append_local_youtube_ggc_targets(
@@ -33,7 +33,10 @@ pub async fn append_local_youtube_ggc_targets(
 ) {
     let discovered = discover_local_youtube_ggc_targets(app_cfg, audit).await;
     for t in discovered {
-        if !targets.iter().any(|existing| existing.host.eq_ignore_ascii_case(&t.host)) {
+        if !targets
+            .iter()
+            .any(|existing| existing.host.eq_ignore_ascii_case(&t.host))
+        {
             targets.push(t);
         }
     }
@@ -534,6 +537,8 @@ pub fn compute_scan_report(
         complexity_penalty,
         domains,
         needs_tunnel,
+        invalid_policy: false,
+        network_down: false,
     }
 }
 
@@ -661,7 +666,8 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let app = AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
+        let app =
+            AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
         assert_eq!(app.safety.game_filter_locked_port, 12);
         assert!(!app.safety.auto_apply);
 

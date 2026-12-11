@@ -7,7 +7,7 @@
 //! 3. Auto-applies ONLY if `safety.auto_apply = true` (and Admin); otherwise sends a Windows Toast.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -15,6 +15,8 @@ use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DryRunEvaluator, EvolutionProgressEvent, ScanProgressEvent,
     TargetSpec, detect_isp_key_for_config, run_evolution_with_progress, run_scan_with_progress,
 };
+
+use crate::backup::{create_backup, execute_rollback};
 
 use crate::progress::{
     EvolutionProgressPrinter, ScanProgressPrinter, clear_inline_raw, format_eta_secs,
@@ -284,14 +286,109 @@ async fn handle_degradation(
     if let Some(best) = best_candidate {
         let hash12: String = best.genome_hash.chars().take(12).collect();
         if app_cfg.safety.auto_apply && !opts.dry_run && is_elevated_admin() {
+            let backups_root = Path::new("backups");
+            let pre_backup = create_backup(
+                &app_cfg.zapret_dir,
+                backups_root,
+                "watch_pre_apply",
+                Some(audit),
+            )?;
+            let pre_ts = pre_backup
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+
             audit.info(
                 "watch",
-                &format!("auto_apply_ready hash={hash12} name={}", best.genome.name),
+                &format!("auto_apply_start hash={hash12} name={}", best.genome.name),
             );
             println!(
-                "[Watch] Auto-apply eligible: {} ({hash12}, fitness={:.4})",
+                "[Watch] Auto-applying recovery strategy {} ({hash12}, cached fitness={:.4})...",
                 best.genome.name, best.fitness
             );
+
+            match crate::run_apply_command(
+                app_cfg,
+                &opts.db_path,
+                backups_root,
+                &hash12,
+                true,
+                false,
+                Some(true),
+                true,
+                audit,
+            )
+            .await
+            {
+                Ok(()) => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let verify_rep = run_scan_with_progress(
+                        app_cfg,
+                        targets,
+                        best.complexity,
+                        None,
+                        Some(2),
+                        Some(audit),
+                        None,
+                        None,
+                    )
+                    .await;
+                    if !verify_rep.network_down && verify_rep.fitness < opts.threshold {
+                        audit.warn(
+                            "watch",
+                            &format!(
+                                "auto_apply_verify_failed hash={hash12} verify_fitness={:.4} threshold={:.4}",
+                                verify_rep.fitness, opts.threshold
+                            ),
+                        );
+                        println!(
+                            "[Watch] Verification failed (fitness={:.4} < {:.2}); rolling back...",
+                            verify_rep.fitness, opts.threshold
+                        );
+                        if let Err(rb_err) = execute_rollback(
+                            backups_root,
+                            pre_ts.as_deref(),
+                            false,
+                            false,
+                            Some(audit),
+                        ) {
+                            audit.error("watch", &format!("auto_apply_rollback_failed: {rb_err:#}"));
+                        } else {
+                            let _ = send_windows_toast(
+                                "ZeroDPI: Recovery Rolled Back",
+                                &format!(
+                                    "Candidate {} scored {:.2} after apply; previous service restored.",
+                                    best.genome.name, verify_rep.fitness
+                                ),
+                            );
+                        }
+                    } else {
+                        audit.info(
+                            "watch",
+                            &format!(
+                                "auto_apply_verified hash={hash12} verify_fitness={:.4} network_down={}",
+                                verify_rep.fitness, verify_rep.network_down
+                            ),
+                        );
+                        let _ = send_windows_toast(
+                            "ZeroDPI: Auto-Recovery Applied",
+                            &format!(
+                                "Switched to {} ({hash12}), verified fitness={:.2}.",
+                                best.genome.name, verify_rep.fitness
+                            ),
+                        );
+                    }
+                }
+                Err(apply_err) => {
+                    audit.error("watch", &format!("auto_apply_failed: {apply_err:#}"));
+                    let _ = execute_rollback(
+                        backups_root,
+                        pre_ts.as_deref(),
+                        false,
+                        false,
+                        Some(audit),
+                    );
+                }
+            }
         } else {
             let msg = format!(
                 "Best cached/evolved strategy: {} ({hash12}, fitness={:.4}). Run: zerodpi apply {hash12} --apply",

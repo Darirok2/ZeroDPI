@@ -62,7 +62,13 @@ impl AuditLogger {
 
         let sanitized_action: String = action
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let filename = format!("{}_{}.log", sanitized_action, now.format("%H%M%S"));
         let path = date_dir.join(filename);

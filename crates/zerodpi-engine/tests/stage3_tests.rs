@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 
-use zerodpi_engine::conntrack::{ConntrackTable, MAX_FLOWS, compute_autottl, is_likely_spoofed_rst};
+use zerodpi_engine::conntrack::{
+    ConntrackTable, MAX_FLOWS, compute_autottl, is_likely_spoofed_rst,
+};
 use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
 use zerodpi_engine::matcher::{HostMatcher, IpMatcher, RuleMatcher};
 use zerodpi_engine::packet::{
@@ -421,13 +423,17 @@ fn test_policy_hotswap_and_conntrack_bounded_capacity() {
     let slot = PolicyHotSwap::new(p1);
     let mut cache = LocalPolicyCache::new(&slot);
     assert_eq!(
-        cache.get(&slot).branches[&BranchKind::TcpGoogle].policy.actions,
+        cache.get(&slot).branches[&BranchKind::TcpGoogle]
+            .policy
+            .actions,
         vec![DesyncAction::Multisplit]
     );
 
     slot.swap(p2);
     assert_eq!(
-        cache.get(&slot).branches[&BranchKind::TcpGoogle].policy.actions,
+        cache.get(&slot).branches[&BranchKind::TcpGoogle]
+            .policy
+            .actions,
         vec![DesyncAction::Hostfakesplit]
     );
 
@@ -531,7 +537,9 @@ fn test_discord_voice_udp_ip_discovery_and_stun_desync() {
         [66, 22, 200, 1],
         51234,
         50015,
-        &[0x80, 0x78, 0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44],
+        &[
+            0x80, 0x78, 0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44,
+        ],
     );
     assert_eq!(
         process_packet(&rtp_pkt, true, 300, &mut ct, &policy, &mut stats),
@@ -723,7 +731,12 @@ fn test_windows_no_ts_option_and_fakedsplit_badseq_never_emit_unfooled_fakes() {
         64240,
         &tls,
     );
-    assert!(ParsedPacket::parse(&no_ts_pkt).unwrap().ts_val_offset.is_none());
+    assert!(
+        ParsedPacket::parse(&no_ts_pkt)
+            .unwrap()
+            .ts_val_offset
+            .is_none()
+    );
 
     // 1. Hostfakesplit + Fake with FoolingMode::Ts when TCP TS option is absent on Windows
     let hf_policy = make_in_memory_policy(
@@ -838,13 +851,8 @@ fn test_http_port_80_desync_and_dtls_voice_desync() {
     dtls[1] = 0xfe;
     dtls[2] = 0xfd;
     dtls[13] = 0x01;
-    let dtls_pkt = build_synthetic_ipv4_udp_packet(
-        [192, 168, 0, 10],
-        [66, 22, 200, 1],
-        51234,
-        50020,
-        &dtls,
-    );
+    let dtls_pkt =
+        build_synthetic_ipv4_udp_packet([192, 168, 0, 10], [66, 22, 200, 1], 51234, 50020, &dtls);
     match process_packet(&dtls_pkt, true, 200, &mut ct, &policy, &mut stats) {
         PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 6),
         other => panic!("expected Replace for DTLS ClientHello, got {other:?}"),
@@ -871,9 +879,9 @@ fn test_ip_matcher_finalized_binary_search_v4_and_v6() {
     let matcher = IpMatcher::from_lines([
         "# comment",
         "104.16.0.0/24",
-        "104.16.1.0/24",     // adjacent to previous -> merges to 104.16.0.0/23
-        "104.16.0.128/25",   // overlapping inside first range
-        "203.0.113.42",      // single IPv4 host
+        "104.16.1.0/24",   // adjacent to previous -> merges to 104.16.0.0/23
+        "104.16.0.128/25", // overlapping inside first range
+        "203.0.113.42",    // single IPv4 host
         "2606:4700::/32",
         "2606:4700:4700::/48", // overlapping IPv6
         "2001:db8::1",         // single IPv6 host
@@ -891,7 +899,9 @@ fn test_ip_matcher_finalized_binary_search_v4_and_v6() {
     assert!(!matcher.matches_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 43))));
 
     assert!(matcher.matches_ip(IpAddr::V6("2606:4700::1111".parse::<Ipv6Addr>().unwrap())));
-    assert!(matcher.matches_ip(IpAddr::V6("2606:4700:4700::64".parse::<Ipv6Addr>().unwrap())));
+    assert!(matcher.matches_ip(IpAddr::V6(
+        "2606:4700:4700::64".parse::<Ipv6Addr>().unwrap()
+    )));
     assert!(!matcher.matches_ip(IpAddr::V6("2606:4701::1".parse::<Ipv6Addr>().unwrap())));
     assert!(matcher.matches_ip(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap())));
     assert!(!matcher.matches_ip(IpAddr::V6("2001:db8::2".parse::<Ipv6Addr>().unwrap())));
@@ -1232,7 +1242,8 @@ fn test_share_code_roundtrip_and_invalid_rejection() {
 
     let code = genome.to_share_code().expect("encode share code");
     assert!(code.starts_with("zdpi1:"));
-    let decoded = StrategyGenome::from_share_code(&format!("  {code}\n")).expect("decode share code");
+    let decoded =
+        StrategyGenome::from_share_code(&format!("  {code}\n")).expect("decode share code");
     assert_eq!(decoded.canonical_hash(), genome.canonical_hash());
     assert_eq!(decoded.name, genome.name);
 

@@ -79,8 +79,8 @@ fn test_parse_real_tls_clienthello_bins() {
         let p = bin_dir.join(file);
         if p.exists() {
             let data = fs::read(&p).expect("read tls bin");
-            let info = parse_tls_client_hello(&data)
-                .unwrap_or_else(|| panic!("failed to parse {file}"));
+            let info =
+                parse_tls_client_hello(&data).unwrap_or_else(|| panic!("failed to parse {file}"));
             assert_eq!(info.sni, host, "file {file}");
             let mid = resolve_tls_marker(&info, "midsld", 0).expect("midsld");
             assert!(mid >= info.sni_offset && mid <= info.sni_offset + info.sni_len);
@@ -91,7 +91,10 @@ fn test_parse_real_tls_clienthello_bins() {
 #[test]
 fn test_kyber_multipacket_clienthello_reassembly() {
     let pkt = build_synthetic_client_hello("www.youtube.com", 2100);
-    assert!(pkt.len() > 2000, "Kyber-sized ClientHello must exceed 1400B MTU");
+    assert!(
+        pkt.len() > 2000,
+        "Kyber-sized ClientHello must exceed 1400B MTU"
+    );
     assert!(parse_tls_client_hello(&pkt[..1400]).is_none());
 
     let mut reasm = ClientHelloReassembler::new();
@@ -108,7 +111,10 @@ fn test_parse_http_request_markers() {
     let info = parse_http_request(req).expect("parse http");
     assert_eq!(info.method, "GET");
     assert_eq!(info.host, "www.youtube.com");
-    assert_eq!(&req[info.sld_offset..info.sld_offset + info.sld_len], b"youtube");
+    assert_eq!(
+        &req[info.sld_offset..info.sld_offset + info.sld_len],
+        b"youtube"
+    );
     assert!(parse_http_request(b"\x16\x03\x01\x00\x10").is_none());
 }
 
@@ -224,14 +230,31 @@ fn test_import_and_validate_all_22_zapret_bats() {
     }
     let bin_dir = zapret_dir.join("bin");
     let lib = import_zapret_seeds(zapret_dir).expect("import zapret seeds");
-    assert!(lib.genomes.len() >= 20, "expected >=20 bat strategies, got {}", lib.genomes.len());
-    assert!(lib.payloads.len() >= 10, "expected >=10 .bin payloads, got {}", lib.payloads.len());
+    assert!(
+        lib.genomes.len() >= 20,
+        "expected >=20 bat strategies, got {}",
+        lib.genomes.len()
+    );
+    assert!(
+        lib.payloads.len() >= 10,
+        "expected >=10 .bin payloads, got {}",
+        lib.payloads.len()
+    );
 
     for g in &lib.genomes {
         let v = g.validate(Some(&bin_dir));
-        assert!(v.is_ok(), "strategy {} failed validation: {:?}", g.name, v.err());
+        assert!(
+            v.is_ok(),
+            "strategy {} failed validation: {:?}",
+            g.name,
+            v.err()
+        );
         assert_eq!(g.canonical_hash().len(), 64);
-        assert!(g.branches.iter().any(|b| b.branch == BranchKind::TcpGeneral443));
+        assert!(
+            g.branches
+                .iter()
+                .any(|b| b.branch == BranchKind::TcpGeneral443)
+        );
     }
 }
 
@@ -240,10 +263,17 @@ fn test_import_seeds_fallback_without_bats() {
     let dir = std::env::temp_dir().join("zerodpi_empty_seeds_test");
     let _ = std::fs::remove_dir_all(&dir);
     let lib = import_zapret_seeds(&dir).expect("fallback seeds must not fail on missing dir");
-    assert!(lib.genomes.len() >= 5, "expected >=5 builtin fallback seeds");
+    assert!(
+        lib.genomes.len() >= 5,
+        "expected >=5 builtin fallback seeds"
+    );
     for g in &lib.genomes {
         assert!(g.validate(None).is_ok(), "builtin seed {} invalid", g.name);
-        assert!(g.branches.iter().any(|b| b.branch == BranchKind::TcpGeneral443));
+        assert!(
+            g.branches
+                .iter()
+                .any(|b| b.branch == BranchKind::TcpGeneral443)
+        );
     }
 }
 

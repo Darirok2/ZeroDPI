@@ -28,10 +28,9 @@ use crate::updater::{self, RELEASES_LATEST_URL, UpdateStatus};
 use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
 use crate::win::process::{find_running_processes, is_elevated_admin};
 use crate::win::scm::{
-    START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_SERVICE_NAME,
-    delete_service, is_zapret_hijacked_by_zerodpi, query_service_running,
-    read_service_registry_snapshot, service_exists, set_service_start_type, start_type_label_ru,
-    stop_service,
+    START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_SERVICE_NAME, delete_service,
+    is_zapret_hijacked_by_zerodpi, query_service_running, read_service_registry_snapshot,
+    service_exists, set_service_start_type, start_type_label_ru, stop_service,
 };
 use crate::{
     clean_domain_and_port, current_active_strategy_pair, print_evolution_summary,
@@ -64,11 +63,19 @@ pub async fn run_wizard(
     let mut update_status = if !no_update_check && app_cfg.hub.check_updates {
         let st = updater::check_for_updates(Duration::from_secs(3)).await;
         match &st {
-            UpdateStatus::UpdateAvailable { current, latest, .. } => {
-                audit.info("update", &format!("wizard_startup=available current={current} latest={latest}"));
+            UpdateStatus::UpdateAvailable {
+                current, latest, ..
+            } => {
+                audit.info(
+                    "update",
+                    &format!("wizard_startup=available current={current} latest={latest}"),
+                );
             }
             UpdateStatus::UpToDate { current, latest } => {
-                audit.info("update", &format!("wizard_startup=up_to_date current={current} latest={latest}"));
+                audit.info(
+                    "update",
+                    &format!("wizard_startup=up_to_date current={current} latest={latest}"),
+                );
             }
             UpdateStatus::Failed { error, .. } => {
                 audit.warn("update", &format!("wizard_startup=failed err={error}"));
@@ -112,7 +119,10 @@ pub async fn run_wizard(
                     release_url,
                 } => {
                     status_step_done("НОВАЯ ВЕРСИЯ");
-                    audit.info("update", &format!("manual=available current={current} latest={latest}"));
+                    audit.info(
+                        "update",
+                        &format!("manual=available current={current} latest={latest}"),
+                    );
                     println!(
                         "     Доступна новая версия ZeroDPI v{latest} (установлена v{current})!\n     Скачать: {release_url}"
                     );
@@ -120,7 +130,10 @@ pub async fn run_wizard(
                 }
                 UpdateStatus::UpToDate { current, latest } => {
                     status_step_done("АКТУАЛЬНА");
-                    audit.info("update", &format!("manual=up_to_date current={current} latest={latest}"));
+                    audit.info(
+                        "update",
+                        &format!("manual=up_to_date current={current} latest={latest}"),
+                    );
                     println!(
                         "     Установлена актуальная версия ZeroDPI v{current} (последний релиз: v{latest}).\n     Страница релизов: {RELEASES_LATEST_URL}"
                     );
@@ -128,7 +141,10 @@ pub async fn run_wizard(
                 }
                 UpdateStatus::Failed { current, error } => {
                     status_step_done("ОШИБКА");
-                    audit.warn("update", &format!("manual=failed current={current} err={error}"));
+                    audit.warn(
+                        "update",
+                        &format!("manual=failed current={current} err={error}"),
+                    );
                     println!(
                         "     Не удалось проверить обновления для v{current}: {error}\n     Страница релизов: {RELEASES_LATEST_URL}"
                     );
@@ -162,7 +178,9 @@ pub async fn run_wizard(
                 break;
             }
             1 => {
-                println!("\n[1] Запуск диагностики (YouTube, GGC, Discord, STUN, Cloudflare) поверх текущей службы...");
+                println!(
+                    "\n[1] Запуск диагностики (YouTube, GGC, Discord, STUN, Cloudflare) поверх текущей службы..."
+                );
                 let mut scan_targets = resolved_targets.clone();
                 append_local_youtube_ggc_targets(&mut scan_targets, &app_cfg, Some(audit)).await;
                 let mut printer = ScanProgressPrinter::new_full();
@@ -229,7 +247,12 @@ pub async fn run_wizard(
             }
             7 => {
                 status_inline_step("\n[7] Создание резервной копии настроек zapret...");
-                match create_backup(&app_cfg.zapret_dir, Path::new("backups"), "zapret", Some(audit)) {
+                match create_backup(
+                    &app_cfg.zapret_dir,
+                    Path::new("backups"),
+                    "zapret",
+                    Some(audit),
+                ) {
                     Ok(bdir) => match load_backup_manifest(&bdir) {
                         Ok(m) => {
                             status_step_done("OK");
@@ -264,7 +287,11 @@ pub async fn run_wizard(
                         audit.info("wizard", &format!("hub_auto_report={next_val}"));
                         println!(
                             "\n[OK] Автоотправка диагностик и стратегий на Hub: {}",
-                            if next_val { "ВКЛЮЧЕНА" } else { "ВЫКЛЮЧЕНА" }
+                            if next_val {
+                                "ВКЛЮЧЕНА"
+                            } else {
+                                "ВЫКЛЮЧЕНА"
+                            }
                         );
                     }
                     Err(err) => {
@@ -334,7 +361,10 @@ fn print_status_banner(
                 .and_then(|v| v.into_iter().next())
                 .map(|r| {
                     let h: String = r.genome_hash.chars().take(12).collect();
-                    format!("{} (fitness={:.4}, {h}) [{isp_key}]", r.genome.name, r.fitness)
+                    format!(
+                        "{} (fitness={:.4}, {h}) [{isp_key}]",
+                        r.genome.name, r.fitness
+                    )
                 })
         })
         .unwrap_or_else(|| "кэш пока пуст".to_string());
@@ -348,7 +378,11 @@ fn print_status_banner(
     if zd_exists {
         println!(
             "  Служба ZeroDPI: {} ({}) | Стратегия: {}",
-            if zd_running { "РАБОТАЕТ" } else { "ОСТАНОВЛЕНА" },
+            if zd_running {
+                "РАБОТАЕТ"
+            } else {
+                "ОСТАНОВЛЕНА"
+            },
             zd_start,
             zd_strategy
         );
@@ -363,7 +397,11 @@ fn print_status_banner(
         };
         println!(
             "  Служба zapret : {} ({}) | Стратегия: {}{}",
-            if svc_running { "РАБОТАЕТ" } else { "ОСТАНОВЛЕНА" },
+            if svc_running {
+                "РАБОТАЕТ"
+            } else {
+                "ОСТАНОВЛЕНА"
+            },
             zap_start,
             strategy,
             zap_note
@@ -387,7 +425,10 @@ fn print_status_banner(
     println!(
         "  Игры (Riot)   : {}",
         if games.is_empty() {
-            format!("Чисто (GameFilter={} зафиксирован)", app_cfg.safety.game_filter_locked_port)
+            format!(
+                "Чисто (GameFilter={} зафиксирован)",
+                app_cfg.safety.game_filter_locked_port
+            )
         } else {
             format!("ЗАПУЩЕНА ({}) — поиск заблокирован", games.join(", "))
         }
@@ -404,7 +445,9 @@ fn print_status_banner(
         }
     );
     let update_line = match update_status {
-        Some(UpdateStatus::UpdateAvailable { current, latest, .. }) => {
+        Some(UpdateStatus::UpdateAvailable {
+            current, latest, ..
+        }) => {
             format!("ДОСТУПНА v{latest} (текущая v{current}) — нажмите [U]")
         }
         Some(UpdateStatus::UpToDate { current, .. }) => format!("Актуальна (v{current})"),
@@ -477,7 +520,9 @@ async fn handle_guided_evolve(
 
     if !is_elevated_admin() {
         println!("\n[Требуются права Администратора]");
-        println!("Чтобы временно приостановить службу `zapret` и перебирать стратегии через WinDivert, нужны права Администратора.");
+        println!(
+            "Чтобы временно приостановить службу `zapret` и перебирать стратегии через WinDivert, нужны права Администратора."
+        );
         println!("  [1] Перезапустить ZeroDPI от имени Администратора");
         println!("  [2] Запустить безопасную симуляцию (--dry-run) без остановки zapret");
         println!("  [0] Назад в меню");
@@ -517,7 +562,9 @@ async fn handle_guided_evolve(
     println!("\n[План безопасного автоподбора]");
     println!("  1. Создаётся полный бэкап текущего `zapret` в backups\\.");
     println!("  2. Запускается сторож (__watchdog) и активная служба ставится на паузу.");
-    println!("  3. Эволюция перебирает стратегии через WinDivert (0 мс hot-swap, игры и Happ не трогаются).");
+    println!(
+        "  3. Эволюция перебирает стратегии через WinDivert (0 мс hot-swap, игры и Happ не трогаются)."
+    );
     println!("  4. По завершении (или при Ctrl+C) исходная служба автоматически возвращается.");
     println!("  5. Ничего не применяется к системе без вашего отдельного подтверждения.");
 
@@ -564,7 +611,9 @@ async fn handle_guided_evolve(
         if parse_yes_no(&ans, true) {
             prompt_zapret_action_and_apply(app_cfg, &hash12, audit).await?;
         } else {
-            println!("Службы оставлены без изменений. Позже можно установить через пункт [3] или `zerodpi apply {hash12} --apply`.");
+            println!(
+                "Службы оставлены без изменений. Позже можно установить через пункт [3] или `zerodpi apply {hash12} --apply`."
+            );
         }
     }
 
@@ -577,7 +626,8 @@ async fn prompt_zapret_action_and_apply(
     audit: &AuditLogger,
 ) -> Result<()> {
     let zapret_installed = service_exists(ZAPRET_SERVICE_NAME);
-    let zapret_running = zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
+    let zapret_running =
+        zapret_installed && query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false);
     let zapret_autostart = zapret_installed
         && read_service_registry_snapshot(ZAPRET_SERVICE_NAME)
             .map(|s| s.start_type == START_TYPE_AUTO)
@@ -587,7 +637,9 @@ async fn prompt_zapret_action_and_apply(
     let stop_zapret = if zapret_installed && (zapret_running || zapret_autostart || hijacked) {
         println!("\nОригинальная служба `zapret` сейчас активна или стоит в автозапуске.");
         println!("Чтобы два WinDivert-движка не конфликтовали друг с другом, выберите действие:");
-        println!("  [1] Остановить zapret (перевести в ручной запуск) и запустить отдельную службу ZeroDPI (Рекомендуется)");
+        println!(
+            "  [1] Остановить zapret (перевести в ручной запуск) и запустить отдельную службу ZeroDPI (Рекомендуется)"
+        );
         println!("  [2] Не трогать zapret (оставить как есть) и запустить ZeroDPI поверх");
         println!("  [0] Отмена");
         let choice = prompt_line("Выбор [0-2, Enter=1]: ")?;
@@ -784,8 +836,16 @@ fn handle_guided_rollback(audit: &AuditLogger) -> Result<()> {
 
     if !is_elevated_admin() {
         println!("Нет прав Администратора — выполняю безопасную проверку (--dry-run):");
-        execute_rollback(backups_root, Some(&manifest.timestamp), true, false, Some(audit))?;
-        println!("Проверка пройдена. Для реального отката запустите ZeroDPI от имени Администратора.");
+        execute_rollback(
+            backups_root,
+            Some(&manifest.timestamp),
+            true,
+            false,
+            Some(audit),
+        )?;
+        println!(
+            "Проверка пройдена. Для реального отката запустите ZeroDPI от имени Администратора."
+        );
         return Ok(());
     }
 
@@ -796,14 +856,26 @@ fn handle_guided_rollback(audit: &AuditLogger) -> Result<()> {
     let choice = prompt_line("Выбор [0-2]: ")?;
     match choice.trim() {
         "1" => {
-            let m = execute_rollback(backups_root, Some(&manifest.timestamp), false, false, Some(audit))?;
+            let m = execute_rollback(
+                backups_root,
+                Some(&manifest.timestamp),
+                false,
+                false,
+                Some(audit),
+            )?;
             println!(
                 "[OK] Служба ZeroDPI остановлена, `{}` восстановлен к {:?}.",
                 m.service_snapshot.service_name, m.service_snapshot.strategy_tag
             );
         }
         "2" => {
-            let m = execute_rollback(backups_root, Some(&manifest.timestamp), false, true, Some(audit))?;
+            let m = execute_rollback(
+                backups_root,
+                Some(&manifest.timestamp),
+                false,
+                true,
+                Some(audit),
+            )?;
             println!(
                 "[OK] Служба ZeroDPI удалена, `{}` восстановлен к {:?}.",
                 m.service_snapshot.service_name, m.service_snapshot.strategy_tag
@@ -876,7 +948,10 @@ async fn handle_report_and_open(app_cfg: &AppConfig, audit: &AuditLogger) -> Res
     status_inline_step("\n[6] Генерация HTML-отчёта...");
     generate_html_report(&ctx, &out)?;
     status_step_done("OK");
-    audit.info("wizard", &format!("report_generated path={}", out.display()));
+    audit.info(
+        "wizard",
+        &format!("report_generated path={}", out.display()),
+    );
     println!("Отчёт сохранён: {}", out.display());
     if app_cfg.hub.auto_report
         && let Ok(top) = store.top_strategies(&isp_key, 1)
@@ -969,7 +1044,10 @@ async fn handle_import_share_code(app_cfg: &AppConfig, audit: &AuditLogger) -> R
     let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
     store.upsert_strategy(&genome)?;
     let hash12: String = genome.canonical_hash().chars().take(12).collect();
-    audit.info("wizard_import", &format!("name={} hash={hash12}", genome.name));
+    audit.info(
+        "wizard_import",
+        &format!("name={} hash={hash12}", genome.name),
+    );
     println!(
         "\n[OK] Стратегия '{}' ({hash12}, веток: {}, сложность: {}) сохранена в кэш.",
         genome.name,
@@ -1026,8 +1104,14 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
             "3" => {
                 let dom = prompt_line("Добавить домен в list-general-user.txt: ")?;
                 if !dom.trim().is_empty() {
-                    match append_user_hostlist_domain(&app_cfg.zapret_dir, "list-general-user.txt", &dom)? {
-                        true => println!("[OK] Домен добавлен. При следующем запуске/перезапуске службы будет обходиться."),
+                    match append_user_hostlist_domain(
+                        &app_cfg.zapret_dir,
+                        "list-general-user.txt",
+                        &dom,
+                    )? {
+                        true => println!(
+                            "[OK] Домен добавлен. При следующем запуске/перезапуске службы будет обходиться."
+                        ),
                         false => println!("[INFO] Этот домен уже есть в списке."),
                     }
                 }
@@ -1035,7 +1119,11 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
             "4" => {
                 let dom = prompt_line("Добавить домен в list-exclude-user.txt: ")?;
                 if !dom.trim().is_empty() {
-                    match append_user_hostlist_domain(&app_cfg.zapret_dir, "list-exclude-user.txt", &dom)? {
+                    match append_user_hostlist_domain(
+                        &app_cfg.zapret_dir,
+                        "list-exclude-user.txt",
+                        &dom,
+                    )? {
                         true => println!("[OK] Домен добавлен в исключения."),
                         false => println!("[INFO] Этот домен уже есть в исключениях."),
                     }
@@ -1043,7 +1131,11 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
             }
             "5" => {
                 let fmt = prompt_line("Формат [happ / singbox / txt, Enter=happ]: ")?;
-                let fmt_use = if fmt.trim().is_empty() { "happ" } else { fmt.trim() };
+                let fmt_use = if fmt.trim().is_empty() {
+                    "happ"
+                } else {
+                    fmt.trim()
+                };
                 run_export_tunnel_command(app_cfg, None, None, fmt_use, None)?;
             }
             other => println!("Неизвестный пункт '{other}'."),
@@ -1150,8 +1242,18 @@ mod tests {
         let file = lists.join("list-exclude-user.txt");
         fs::write(&file, "riotgames.com\nplayvalorant.com\n").unwrap();
 
-        assert!(append_user_hostlist_domain(dir.path(), "list-exclude-user.txt", "https://Example.COM/path").unwrap());
-        assert!(!append_user_hostlist_domain(dir.path(), "list-exclude-user.txt", "example.com").unwrap());
+        assert!(
+            append_user_hostlist_domain(
+                dir.path(),
+                "list-exclude-user.txt",
+                "https://Example.COM/path"
+            )
+            .unwrap()
+        );
+        assert!(
+            !append_user_hostlist_domain(dir.path(), "list-exclude-user.txt", "example.com")
+                .unwrap()
+        );
 
         let content = fs::read_to_string(&file).unwrap();
         assert!(content.contains("riotgames.com"));

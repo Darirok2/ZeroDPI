@@ -6,8 +6,8 @@ use zerodpi_core::evolve::{
     crossover_genomes, mutate_genome, run_evolution, run_evolution_with_progress,
 };
 use zerodpi_core::probe::{DomainReport, DomainStatus, compute_scan_report};
-use zerodpi_core::{InterfaceMode, TargetsConfig};
 use zerodpi_core::store::CacheStore;
+use zerodpi_core::{InterfaceMode, TargetsConfig};
 use zerodpi_engine::{BranchKind, BranchPolicy, DesyncAction, StrategyGenome, import_zapret_seeds};
 
 fn make_dummy_genome(id: &str, repeats: u8) -> StrategyGenome {
@@ -51,7 +51,9 @@ fn test_sqlite_winsqlite3_cache_roundtrip_and_top5() {
             0.05,
             0.002,
         );
-        store.save_evaluation(&g, "AS123_Test", &rep).expect("save eval");
+        store
+            .save_evaluation(&g, "AS123_Test", &rep)
+            .expect("save eval");
     }
 
     let g3 = make_dummy_genome("strat-3", 3);
@@ -83,7 +85,12 @@ fn test_sqlite_winsqlite3_cache_roundtrip_and_top5() {
     assert_eq!(fetched.id, "strat-3");
 
     store
-        .record_watch_sample("strat-6", Some(&top5[0].genome_hash), "AS123_Test", &top5[0].report)
+        .record_watch_sample(
+            "strat-6",
+            Some(&top5[0].genome_hash),
+            "AS123_Test",
+            &top5[0].report,
+        )
         .expect("record watch");
     let hist = store.recent_watch_history(10).expect("watch history");
     assert_eq!(hist.len(), 1);
@@ -125,7 +132,8 @@ fn test_geneva_evolution_improves_and_reuses_sqlite_cache() {
         .unwrap()
         .parent()
         .unwrap();
-    let app_cfg = AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
+    let app_cfg =
+        AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
     if !app_cfg.zapret_dir.is_dir() {
         return;
     }
@@ -155,7 +163,9 @@ fn test_geneva_evolution_improves_and_reuses_sqlite_cache() {
     )
     .expect("run 1");
     assert_eq!(sum1.top5.len(), 5);
-    assert!(sum1.history.last().unwrap().best_fitness >= sum1.history.first().unwrap().best_fitness);
+    assert!(
+        sum1.history.last().unwrap().best_fitness >= sum1.history.first().unwrap().best_fitness
+    );
     assert!(sum1.total_new_evals > 0);
 
     // Second run with same ISP & DB must hit SQLite cache instead of re-testing everything
@@ -171,7 +181,10 @@ fn test_geneva_evolution_improves_and_reuses_sqlite_cache() {
         None,
     )
     .expect("run 2");
-    assert!(sum2.total_cache_hits > 0, "expected SQLite cache hits on repeat run");
+    assert!(
+        sum2.total_cache_hits > 0,
+        "expected SQLite cache hits on repeat run"
+    );
 }
 
 #[test]
@@ -181,7 +194,8 @@ fn test_evolution_progress_events_and_cancel_hook() {
         .unwrap()
         .parent()
         .unwrap();
-    let app_cfg = AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
+    let app_cfg =
+        AppConfig::load(&root.join("config.example.yaml")).expect("load config.example.yaml");
     if !app_cfg.zapret_dir.is_dir() {
         return;
     }
@@ -292,9 +306,9 @@ fn test_repair_branch_clears_stale_badseq_and_populates_split_pos() {
 
 #[test]
 fn test_cached_report_covers_targets_invalidates_stale_target_set() {
+    use zerodpi_core::TargetSpec;
     use zerodpi_core::evolve::cached_report_covers_targets;
     use zerodpi_core::probe::{ScanReport, compute_scan_report};
-    use zerodpi_core::TargetSpec;
 
     let old_targets = vec![TargetSpec {
         name: "YouTube".into(),
@@ -387,8 +401,8 @@ fn test_badseq_repair_clamps_small_increment() {
 
 #[test]
 fn test_select_canary_targets_and_niche_diversity() {
-    use zerodpi_core::evolve::{classify_strategy_niche, select_canary_targets};
     use zerodpi_core::TargetSpec;
+    use zerodpi_core::evolve::{classify_strategy_niche, select_canary_targets};
 
     let mut ts = Vec::new();
     for (name, host, w) in [

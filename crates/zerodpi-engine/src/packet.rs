@@ -87,7 +87,8 @@ impl ParsedPacket {
     }
 
     pub fn is_syn_ack(&self) -> bool {
-        self.l4_proto == IPPROTO_TCP && (self.tcp_flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
+        self.l4_proto == IPPROTO_TCP
+            && (self.tcp_flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK)
     }
 
     pub fn is_syn_only(&self) -> bool {
@@ -117,7 +118,9 @@ fn parse_ipv4(data: &[u8]) -> Option<ParsedPacket> {
     let src_ip = IpAddr::V4(Ipv4Addr::new(data[12], data[13], data[14], data[15]));
     let dst_ip = IpAddr::V4(Ipv4Addr::new(data[16], data[17], data[18], data[19]));
 
-    parse_l4(data, false, ihl, total_len, proto, ttl, ip_id, src_ip, dst_ip)
+    parse_l4(
+        data, false, ihl, total_len, proto, ttl, ip_id, src_ip, dst_ip,
+    )
 }
 
 fn parse_ipv6(data: &[u8]) -> Option<ParsedPacket> {
@@ -180,7 +183,8 @@ fn parse_l4(
             }
             let tcp_flags = tcp[13];
             let window = u16::from_be_bytes([tcp[14], tcp[15]]);
-            let ts_val_offset = find_tcp_tsval_offset(&tcp[20..data_off]).map(|rel| l4_offset + 20 + rel);
+            let ts_val_offset =
+                find_tcp_tsval_offset(&tcp[20..data_off]).map(|rel| l4_offset + 20 + rel);
             let payload_offset = l4_offset + data_off;
             let payload_len = total_len - payload_offset;
 
@@ -244,7 +248,7 @@ fn find_tcp_tsval_offset(opts: &[u8]) -> Option<usize> {
     while i < opts.len() {
         let kind = opts[i];
         match kind {
-            0 => break, // EOL
+            0 => break,  // EOL
             1 => i += 1, // NOP
             _ => {
                 if i + 1 >= opts.len() {
@@ -543,10 +547,7 @@ pub fn clamp_tcp_window(pkt: &[u8], parsed: &ParsedPacket, new_window: u16) -> O
 
 /// Splits a single TLS Handshake record into two valid consecutive TLS Handshake records
 /// at `split_offset` (relative to the start of the TLS record, i.e. > 5).
-pub fn split_tls_into_two_records(
-    tls_client_hello: &[u8],
-    split_offset: usize,
-) -> Option<Vec<u8>> {
+pub fn split_tls_into_two_records(tls_client_hello: &[u8], split_offset: usize) -> Option<Vec<u8>> {
     if tls_client_hello.len() < 10 || tls_client_hello[0] != 0x16 {
         return None;
     }

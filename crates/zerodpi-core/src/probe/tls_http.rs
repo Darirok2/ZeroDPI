@@ -207,9 +207,7 @@ pub async fn probe_tls_handshake(
 
 fn is_tls_version_unsupported(e: &io::Error) -> bool {
     let msg = e.to_string().to_lowercase();
-    msg.contains("protocolversion")
-        || msg.contains("inappropriate")
-        || msg.contains("unsupported")
+    msg.contains("protocolversion") || msg.contains("inappropriate") || msg.contains("unsupported")
 }
 
 pub async fn probe_http2_bulk(
@@ -366,7 +364,8 @@ async fn read_via_h2(
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             let kind = if e.is_io() {
-                e.get_io().map_or(io::ErrorKind::ConnectionReset, io::Error::kind)
+                e.get_io()
+                    .map_or(io::ErrorKind::ConnectionReset, io::Error::kind)
             } else {
                 io::ErrorKind::ConnectionReset
             };
@@ -893,7 +892,10 @@ pub async fn discover_local_youtube_ggc_targets(
     if !hosts.is_empty()
         && let Some(log) = audit
     {
-        log.info("probe", &format!("ggc_discovered hosts={}", hosts.join(",")));
+        log.info(
+            "probe",
+            &format!("ggc_discovered hosts={}", hosts.join(",")),
+        );
     }
 
     hosts

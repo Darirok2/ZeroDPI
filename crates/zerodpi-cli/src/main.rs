@@ -1,6 +1,7 @@
 mod backup;
 mod hub_client;
 mod progress;
+mod updater;
 mod watcher;
 mod win;
 mod wizard;
@@ -10,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -183,6 +184,11 @@ enum Commands {
         #[command(subcommand)]
         action: HubAction,
     },
+    /// Check GitHub Releases for a newer version of ZeroDPI (read-only)
+    CheckUpdate {
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop/disable ZeroDPI and restore original `zapret` service configuration from backup
     Rollback {
         timestamp: Option<String>,
@@ -251,6 +257,8 @@ enum Commands {
         targets: PathBuf,
         #[arg(long)]
         status_only: bool,
+        #[arg(long)]
+        no_update_check: bool,
     },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
@@ -342,6 +350,7 @@ async fn main() -> Result<()> {
         config: PathBuf::from("config.yaml"),
         targets: PathBuf::from("targets.yaml"),
         status_only: false,
+        no_update_check: false,
     });
 
     if let Commands::Watchdog {
@@ -373,6 +382,7 @@ async fn main() -> Result<()> {
         Commands::Share { .. } => "share",
         Commands::Import { .. } => "import",
         Commands::Hub { .. } => "hub",
+        Commands::CheckUpdate { .. } => "check-update",
         Commands::Rollback { .. } => "rollback",
         Commands::UninstallService { .. } => "uninstall-service",
         Commands::RunPolicy { .. } => "run-policy",
@@ -906,8 +916,11 @@ async fn main() -> Result<()> {
             config,
             targets,
             status_only,
+            no_update_check,
         } => {
-            if let Err(err) = wizard::run_wizard(&config, &targets, status_only, &audit).await {
+            if let Err(err) =
+                wizard::run_wizard(&config, &targets, status_only, no_update_check, &audit).await
+            {
                 audit.error("wizard", &format!("fatal_error: {err:#}"));
                 audit.flush();
                 if !status_only {
@@ -918,6 +931,54 @@ async fn main() -> Result<()> {
                     let _ = io::stdin().read_line(&mut dummy);
                 }
                 return Err(err);
+            }
+        }
+        Commands::CheckUpdate { json } => {
+            let st = updater::check_for_updates(Duration::from_secs(6)).await;
+            match &st {
+                updater::UpdateStatus::UpdateAvailable {
+                    current,
+                    latest,
+                    release_url,
+                } => {
+                    audit.info(
+                        "update",
+                        &format!("status=available current={current} latest={latest}"),
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        println!(
+                            "Доступно обновление ZeroDPI: v{latest} (установлена v{current})\nСкачать: {release_url}"
+                        );
+                    }
+                }
+                updater::UpdateStatus::UpToDate { current, latest } => {
+                    audit.info(
+                        "update",
+                        &format!("status=up_to_date current={current} latest={latest}"),
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        println!(
+                            "Установлена актуальная версия ZeroDPI v{current} (последний релиз на GitHub: v{latest})."
+                        );
+                    }
+                }
+                updater::UpdateStatus::Failed { current, error } => {
+                    audit.warn(
+                        "update",
+                        &format!("status=failed current={current} err={error}"),
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        eprintln!(
+                            "Не удалось проверить обновления для ZeroDPI v{current}: {error}"
+                        );
+                    }
+                }
             }
         }
         Commands::Watchdog { .. } => unreachable!(),

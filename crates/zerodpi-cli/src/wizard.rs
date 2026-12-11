@@ -4,6 +4,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Result;
 use zerodpi_core::{
@@ -22,6 +23,7 @@ use crate::hub_client;
 use crate::progress::{
     EvolutionProgressPrinter, ScanProgressPrinter, status_inline_step, status_step_done,
 };
+use crate::updater::{self, RELEASES_LATEST_URL, UpdateStatus};
 use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
 use crate::win::process::{find_running_processes, is_elevated_admin};
 use crate::win::scm::{
@@ -39,28 +41,98 @@ pub async fn run_wizard(
     config_path: &Path,
     targets_path: &Path,
     status_only: bool,
+    no_update_check: bool,
     audit: &AuditLogger,
 ) -> Result<()> {
     let mut app_cfg = AppConfig::load_or_default(config_path)?;
     let targets_cfg = TargetsConfig::load_or_default(targets_path)?;
     let resolved_targets = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
 
-    audit.info("wizard", &format!("opened status_only={status_only}"));
+    audit.info(
+        "wizard",
+        &format!("opened status_only={status_only} no_update_check={no_update_check}"),
+    );
 
     if status_only {
-        print_status_banner(&app_cfg, Path::new("backups"));
+        print_status_banner(&app_cfg, Path::new("backups"), None);
         print_menu(app_cfg.hub.auto_report);
         return Ok(());
     }
 
+    let mut update_status = if !no_update_check && app_cfg.hub.check_updates {
+        let st = updater::check_for_updates(Duration::from_secs(3)).await;
+        match &st {
+            UpdateStatus::UpdateAvailable { current, latest, .. } => {
+                audit.info("update", &format!("wizard_startup=available current={current} latest={latest}"));
+            }
+            UpdateStatus::UpToDate { current, latest } => {
+                audit.info("update", &format!("wizard_startup=up_to_date current={current} latest={latest}"));
+            }
+            UpdateStatus::Failed { error, .. } => {
+                audit.warn("update", &format!("wizard_startup=failed err={error}"));
+            }
+        }
+        Some(st)
+    } else {
+        None
+    };
+
     loop {
         println!();
-        print_status_banner(&app_cfg, Path::new("backups"));
+        print_status_banner(&app_cfg, Path::new("backups"), update_status.as_ref());
         print_menu(app_cfg.hub.auto_report);
 
-        let input = prompt_line("Выберите действие [0-9]: ")?;
+        let input = prompt_line("Выберите действие [0-9, U]: ")?;
+        if is_update_shortcut(&input) {
+            audit.info("wizard", "menu_choice=update");
+            status_inline_step("\n[U] Проверка обновлений ZeroDPI на GitHub Releases...");
+            let st = updater::check_for_updates(Duration::from_secs(6)).await;
+            let open_default_yes = match &st {
+                UpdateStatus::UpdateAvailable {
+                    current,
+                    latest,
+                    release_url,
+                } => {
+                    status_step_done("НОВАЯ ВЕРСИЯ");
+                    audit.info("update", &format!("manual=available current={current} latest={latest}"));
+                    println!(
+                        "     Доступна новая версия ZeroDPI v{latest} (установлена v{current})!\n     Скачать: {release_url}"
+                    );
+                    true
+                }
+                UpdateStatus::UpToDate { current, latest } => {
+                    status_step_done("АКТУАЛЬНА");
+                    audit.info("update", &format!("manual=up_to_date current={current} latest={latest}"));
+                    println!(
+                        "     Установлена актуальная версия ZeroDPI v{current} (последний релиз: v{latest}).\n     Страница релизов: {RELEASES_LATEST_URL}"
+                    );
+                    false
+                }
+                UpdateStatus::Failed { current, error } => {
+                    status_step_done("ОШИБКА");
+                    audit.warn("update", &format!("manual=failed current={current} err={error}"));
+                    println!(
+                        "     Не удалось проверить обновления для v{current}: {error}\n     Страница релизов: {RELEASES_LATEST_URL}"
+                    );
+                    false
+                }
+            };
+            update_status = Some(st);
+            let prompt = if open_default_yes {
+                "Открыть страницу скачивания в браузере? [Y/n]: "
+            } else {
+                "Открыть страницу релизов в браузере? [y/N]: "
+            };
+            let open = prompt_line(prompt)?;
+            if parse_yes_no(&open, open_default_yes) {
+                let _ = Command::new("cmd")
+                    .args(["/C", "start", "", RELEASES_LATEST_URL])
+                    .spawn();
+            }
+            continue;
+        }
         let Some(choice) = parse_menu_choice(&input) else {
-            println!("Неизвестный пункт '{input}'. Введите цифру от 0 до 9.");
+            println!("Неизвестный пункт '{input}'. Введите 0-9 или U.");
             continue;
         };
 
@@ -192,7 +264,11 @@ pub async fn run_wizard(
     Ok(())
 }
 
-fn print_status_banner(app_cfg: &AppConfig, backups_dir: &Path) {
+fn print_status_banner(
+    app_cfg: &AppConfig,
+    backups_dir: &Path,
+    update_status: Option<&UpdateStatus>,
+) {
     let zd_exists = service_exists(ZERODPI_SERVICE_NAME);
     let zd_running = query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false);
     let zd_snap = read_service_registry_snapshot(ZERODPI_SERVICE_NAME).ok();
@@ -309,6 +385,14 @@ fn print_status_banner(app_cfg: &AppConfig, backups_dir: &Path) {
             "ВЫКЛ ([9] чтобы включить)".to_string()
         }
     );
+    let update_line = match update_status {
+        Some(UpdateStatus::UpdateAvailable { current, latest, .. }) => {
+            format!("ДОСТУПНА v{latest} (текущая v{current}) — нажмите [U]")
+        }
+        Some(UpdateStatus::UpToDate { current, .. }) => format!("Актуальна (v{current})"),
+        Some(UpdateStatus::Failed { .. }) | None => "не проверено ([U] — проверить)".to_string(),
+    };
+    println!("  Обновление    : {}", update_line);
     println!("------------------------------------------------------------------------");
 }
 
@@ -325,6 +409,7 @@ fn print_menu(auto_report: bool) {
         "  [9] Автоотправка отчётов на Hub: {} (переключить)",
         if auto_report { "ВКЛ" } else { "ВЫКЛ" }
     );
+    println!("  [U] Проверить обновления / открыть страницу скачивания");
     println!("  [0] Выход");
     println!("------------------------------------------------------------------------");
 }
@@ -840,6 +925,10 @@ pub fn parse_menu_choice(input: &str) -> Option<u8> {
     s.parse::<u8>().ok().filter(|&n| n <= 9)
 }
 
+pub fn is_update_shortcut(input: &str) -> bool {
+    matches!(input.trim(), "u" | "U" | "г" | "Г")
+}
+
 pub fn format_pro_cheatsheet() -> &'static str {
     "=== ZeroDPI PRO CLI Режим ===\n\
      zerodpi scan [--iface system|direct] [--repeats 3] [--json] [--no-hub-report]\n\
@@ -852,11 +941,12 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi import <zdpi1:...>\n\
      zerodpi hub top [--asn AS...] [--import-rank 1]\n\
      zerodpi hub submit [id_or_hash] --asn AS... --isp \"...\"\n\
+     zerodpi check-update [--json]\n\
      zerodpi rollback [timestamp] [--remove-zerodpi] [--dry-run]\n\
      zerodpi uninstall-service [--restore-zapret]\n\
      zerodpi watch [--interval 20m] [--threshold 0.75] [--once] [--dry-run]\n\
      zerodpi report [-o data/report.html] [--no-hub-report]\n\
-     zerodpi wizard [--status-only]"
+     zerodpi wizard [--status-only] [--no-update-check]"
 }
 
 #[cfg(test)]
@@ -884,6 +974,15 @@ mod tests {
     }
 
     #[test]
+    fn test_is_update_shortcut() {
+        assert!(is_update_shortcut("u"));
+        assert!(is_update_shortcut(" U "));
+        assert!(is_update_shortcut("г"));
+        assert!(!is_update_shortcut("9"));
+        assert!(!is_update_shortcut(""));
+    }
+
+    #[test]
     fn test_pro_cheatsheet_contains_all_commands() {
         let cs = format_pro_cheatsheet();
         for cmd in [
@@ -893,6 +992,7 @@ mod tests {
             "evolve",
             "backup",
             "apply",
+            "check-update",
             "rollback",
             "watch",
             "report",

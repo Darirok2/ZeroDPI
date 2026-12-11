@@ -249,6 +249,8 @@ fn default_cache_db_path() -> PathBuf {
 pub struct HubConfig {
     #[serde(default = "default_auto_report")]
     pub auto_report: bool,
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
     #[serde(default)]
     pub url: Option<String>,
 }
@@ -257,12 +259,17 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             auto_report: default_auto_report(),
+            check_updates: default_check_updates(),
             url: None,
         }
     }
 }
 
 fn default_auto_report() -> bool {
+    true
+}
+
+fn default_check_updates() -> bool {
     true
 }
 
@@ -883,6 +890,7 @@ mod tests {
     fn test_hub_auto_report_default_and_toggle() {
         let cfg = AppConfig::default();
         assert!(cfg.hub.auto_report);
+        assert!(cfg.hub.check_updates);
 
         let tmp = std::env::temp_dir().join(format!(
             "zerodpi_cfg_toggle_{}.yaml",

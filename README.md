@@ -39,7 +39,8 @@ ZeroDPI работает **сразу из коробки** — даже есл�
 - `zerodpi share [id_or_hash]`
 - `zerodpi hub top [--asn AS...] [--import-rank 1]`
 - `zerodpi hub submit [id_or_hash]`
-- `zerodpi wizard [--status-only]`
+- `zerodpi check-update [--json]`
+- `zerodpi wizard [--status-only] [--no-update-check]`
 
 ## Сборка из исходников
 Требуется Rust 1.85+ (edition 2024, проверено на `1.100.1`, target `x86_64-pc-windows-msvc`):

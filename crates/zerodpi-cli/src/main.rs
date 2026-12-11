@@ -20,11 +20,12 @@ use progress::{
     status_step_done,
 };
 use zerodpi_core::{
-    AppConfig, AuditLogger, CacheStore, DomainReport, DryRunEvaluator, EvolutionProgressEvent,
-    EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict, ReportContext, ScanProgressEvent,
-    ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig, append_local_youtube_ggc_targets,
-    current_memory_stats, detect_isp_key, generate_html_report, run_evolution_with_progress,
-    run_evolution_with_seeds, run_scan_with_progress,
+    AppConfig, AuditLogger, CacheStore, DomainReport, DryRunEvaluator, EvalSource,
+    EvolutionProgressEvent, EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict,
+    ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig,
+    append_local_youtube_ggc_targets, current_memory_stats, detect_isp_key_for_config,
+    generate_html_report, run_evolution_with_progress, run_evolution_with_seeds,
+    run_scan_with_progress,
 };
 use zerodpi_engine::conntrack::ConntrackTable;
 use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
@@ -626,7 +627,7 @@ async fn main() -> Result<()> {
 
             if dry_run {
                 let isp_key = match isp.as_deref() {
-                    Some(_) => detect_isp_key(true, isp.as_deref()).await,
+                    Some(_) => detect_isp_key_for_config(&app_cfg.storage, isp.as_deref()).await,
                     None => "dryrun-sim".to_string(),
                 };
                 let mut eval = DryRunEvaluator::new(app_cfg.clone());
@@ -914,10 +915,13 @@ async fn main() -> Result<()> {
                 None => {
                     if let Some(real_isp) = store.latest_real_isp_key()? {
                         real_isp
-                    } else if !store.top_strategies("dryrun-sim", 1)?.is_empty() {
+                    } else if !store
+                        .top_strategies_for_source("dryrun-sim", 1, EvalSource::Sim)?
+                        .is_empty()
+                    {
                         "dryrun-sim".to_string()
                     } else {
-                        detect_isp_key(app_cfg.storage.offline_asn, None).await
+                        detect_isp_key_for_config(&app_cfg.storage, None).await
                     }
                 }
             };
@@ -1282,7 +1286,7 @@ pub(crate) async fn run_live_evolution(
     let worker =
         std::thread::spawn(move || worker_api.run_loop(worker_handle, &worker_stop, &worker_swap));
 
-    let isp_key = detect_isp_key(app_cfg.storage.offline_asn, isp_override).await;
+    let isp_key = detect_isp_key_for_config(&app_cfg.storage, isp_override).await;
     let warm_seeds = if !no_hub_report {
         let seeds = hub_client::fetch_hub_warm_start_genomes(app_cfg, &isp_key, audit).await;
         if !seeds.is_empty() && !json {

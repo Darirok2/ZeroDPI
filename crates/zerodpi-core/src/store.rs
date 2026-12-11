@@ -172,6 +172,22 @@ impl<'a> Drop for StmtGuard<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EvalSource {
+    Live,
+    Sim,
+}
+
+impl EvalSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Sim => "sim",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedEvaluation {
     pub genome_hash: String,
@@ -262,6 +278,7 @@ impl CacheStore {
                  success_ratio REAL NOT NULL,
                  evaluated_at_unix INTEGER NOT NULL,
                  report_json TEXT NOT NULL,
+                 source TEXT NOT NULL DEFAULT 'live',
                  PRIMARY KEY (genome_hash, isp_key)
              );
              CREATE INDEX IF NOT EXISTS idx_eval_isp_fitness
@@ -277,7 +294,38 @@ impl CacheStore {
                  needs_tunnel_count INTEGER NOT NULL
              );",
         )?;
+        store.ensure_evaluations_source_column()?;
+        store.exec_batch(
+            "CREATE INDEX IF NOT EXISTS idx_eval_isp_source_fitness
+                 ON evaluations (isp_key, source, fitness DESC);",
+        )?;
         Ok(store)
+    }
+
+    fn ensure_evaluations_source_column(&self) -> Result<()> {
+        let guard = self.prepare("PRAGMA table_info(evaluations)")?;
+        let mut has_source = false;
+        loop {
+            let rc = unsafe { (self.api.step)(guard.stmt) };
+            if rc == SQLITE_DONE {
+                break;
+            }
+            if rc != SQLITE_ROW {
+                bail!("PRAGMA table_info(evaluations) failed: {}", self.last_err());
+            }
+            if self.col_text(&guard, 1)?.eq_ignore_ascii_case("source") {
+                has_source = true;
+                break;
+            }
+        }
+        drop(guard);
+        if !has_source {
+            self.exec_batch(
+                "ALTER TABLE evaluations ADD COLUMN source TEXT NOT NULL DEFAULT 'live';
+                 UPDATE evaluations SET source = 'sim' WHERE isp_key = 'dryrun-sim';",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn sqlite_version(&self) -> String {
@@ -297,6 +345,16 @@ impl CacheStore {
         isp_key: &str,
         max_age_hours: i64,
     ) -> Result<Option<CachedEvaluation>> {
+        self.get_cached_eval_for_source(genome_hash, isp_key, max_age_hours, EvalSource::Live)
+    }
+
+    pub fn get_cached_eval_for_source(
+        &self,
+        genome_hash: &str,
+        isp_key: &str,
+        max_age_hours: i64,
+        source: EvalSource,
+    ) -> Result<Option<CachedEvaluation>> {
         let min_ts = if max_age_hours > 0 {
             Utc::now().timestamp() - max_age_hours * 3600
         } else {
@@ -306,12 +364,13 @@ impl CacheStore {
         let guard = self.prepare(
             "SELECT fitness, success_ratio, evaluated_at_unix, report_json
              FROM evaluations
-             WHERE genome_hash = ?1 AND isp_key = ?2 AND evaluated_at_unix >= ?3
+             WHERE genome_hash = ?1 AND isp_key = ?2 AND evaluated_at_unix >= ?3 AND source = ?4
              LIMIT 1",
         )?;
         self.bind_text(&guard, 1, genome_hash)?;
         self.bind_text(&guard, 2, isp_key)?;
         self.bind_i64(&guard, 3, min_ts)?;
+        self.bind_text(&guard, 4, source.as_str())?;
 
         let rc = unsafe { (self.api.step)(guard.stmt) };
         if rc == SQLITE_DONE {
@@ -368,19 +427,31 @@ impl CacheStore {
         isp_key: &str,
         report: &ScanReport,
     ) -> Result<()> {
+        self.save_evaluation_with_source(genome, isp_key, report, EvalSource::Live)
+    }
+
+    pub fn save_evaluation_with_source(
+        &self,
+        genome: &StrategyGenome,
+        isp_key: &str,
+        report: &ScanReport,
+        source: EvalSource,
+    ) -> Result<()> {
         self.upsert_strategy(genome)?;
         let hash = genome.canonical_hash();
         let now = Utc::now().timestamp();
         let report_json = serde_json::to_string(report)?;
 
         let e_guard = self.prepare(
-            "INSERT INTO evaluations (genome_hash, isp_key, fitness, success_ratio, evaluated_at_unix, report_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO evaluations (genome_hash, isp_key, fitness, success_ratio, evaluated_at_unix, report_json, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(genome_hash, isp_key) DO UPDATE SET
                  fitness = excluded.fitness,
                  success_ratio = excluded.success_ratio,
                  evaluated_at_unix = excluded.evaluated_at_unix,
-                 report_json = excluded.report_json",
+                 report_json = excluded.report_json,
+                 source = excluded.source
+             WHERE evaluations.source != 'live' OR excluded.source = 'live'",
         )?;
         self.bind_text(&e_guard, 1, &hash)?;
         self.bind_text(&e_guard, 2, isp_key)?;
@@ -388,6 +459,7 @@ impl CacheStore {
         self.bind_f64(&e_guard, 4, report.raw_success_ratio)?;
         self.bind_i64(&e_guard, 5, now)?;
         self.bind_text(&e_guard, 6, &report_json)?;
+        self.bind_text(&e_guard, 7, source.as_str())?;
         self.step_done(&e_guard, "save_evaluation")?;
 
         Ok(())
@@ -397,7 +469,7 @@ impl CacheStore {
         let guard = self.prepare(
             "SELECT isp_key
              FROM evaluations
-             WHERE isp_key != 'dryrun-sim'
+             WHERE isp_key != 'dryrun-sim' AND source = 'live'
              ORDER BY evaluated_at_unix DESC
              LIMIT 1",
         )?;
@@ -415,16 +487,67 @@ impl CacheStore {
     }
 
     pub fn top_strategies(&self, isp_key: &str, limit: usize) -> Result<Vec<RankedStrategy>> {
+        self.top_strategies_for_source(isp_key, limit, EvalSource::Live)
+    }
+
+    pub fn top_strategies_for_source(
+        &self,
+        isp_key: &str,
+        limit: usize,
+        source: EvalSource,
+    ) -> Result<Vec<RankedStrategy>> {
+        self.top_strategies_query(isp_key, limit, source, 0, None)
+    }
+
+    pub fn top_strategies_filtered(
+        &self,
+        isp_key: &str,
+        limit: usize,
+        max_age_secs: Option<i64>,
+        exclude_hash_prefix: Option<&str>,
+    ) -> Result<Vec<RankedStrategy>> {
+        let min_ts = match max_age_secs {
+            Some(secs) if secs > 0 => Utc::now().timestamp() - secs,
+            _ => 0,
+        };
+        self.top_strategies_query(
+            isp_key,
+            limit,
+            EvalSource::Live,
+            min_ts,
+            exclude_hash_prefix,
+        )
+    }
+
+    fn top_strategies_query(
+        &self,
+        isp_key: &str,
+        limit: usize,
+        source: EvalSource,
+        min_ts: i64,
+        exclude_hash_prefix: Option<&str>,
+    ) -> Result<Vec<RankedStrategy>> {
+        let fetch_limit = if exclude_hash_prefix.is_some() {
+            limit.saturating_add(8)
+        } else {
+            limit
+        };
         let guard = self.prepare(
             "SELECT s.genome_json, s.genome_hash, s.complexity, e.fitness, e.success_ratio, e.evaluated_at_unix, e.report_json
              FROM evaluations e
              JOIN strategies s ON s.genome_hash = e.genome_hash
-             WHERE e.isp_key = ?1
+             WHERE e.isp_key = ?1 AND e.source = ?2 AND e.evaluated_at_unix >= ?3
              ORDER BY e.fitness DESC, s.complexity ASC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
         self.bind_text(&guard, 1, isp_key)?;
-        self.bind_i64(&guard, 2, limit as i64)?;
+        self.bind_text(&guard, 2, source.as_str())?;
+        self.bind_i64(&guard, 3, min_ts)?;
+        self.bind_i64(&guard, 4, fetch_limit as i64)?;
+
+        let excl_lower = exclude_hash_prefix
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
 
         let mut out = Vec::new();
         loop {
@@ -437,6 +560,11 @@ impl CacheStore {
             }
             let genome_json = self.col_text(&guard, 0)?;
             let genome_hash = self.col_text(&guard, 1)?;
+            if let Some(ref excl) = excl_lower
+                && genome_hash.to_ascii_lowercase().starts_with(excl)
+            {
+                continue;
+            }
             let complexity = unsafe { (self.api.column_int64)(guard.stmt, 2) } as usize;
             let fitness = unsafe { (self.api.column_double)(guard.stmt, 3) };
             let success_ratio = unsafe { (self.api.column_double)(guard.stmt, 4) };
@@ -455,6 +583,9 @@ impl CacheStore {
                 evaluated_at_unix,
                 report,
             });
+            if out.len() >= limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -665,5 +796,88 @@ impl Drop for CacheStore {
                 let _ = (self.api.close_v2)(self.db);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerodpi_engine::{BranchKind, BranchPolicy, DesyncAction, FoolingMode};
+
+    fn make_genome(id: &str, name: &str, repeats: u8) -> StrategyGenome {
+        StrategyGenome {
+            id: id.to_string(),
+            name: name.to_string(),
+            branches: vec![BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![DesyncAction::Fake],
+                fooling: vec![FoolingMode::BadSeq],
+                repeats,
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn make_report(fitness: f64) -> ScanReport {
+        ScanReport {
+            timestamp: Utc::now().to_rfc3339(),
+            interface_mode: "system".to_string(),
+            direct_if_index: None,
+            fitness,
+            raw_success_ratio: fitness,
+            latency_penalty: 0.0,
+            complexity_penalty: 0.0,
+            domains: vec![],
+            needs_tunnel: vec![],
+        }
+    }
+
+    #[test]
+    fn test_eval_source_isolates_sim_from_live_and_filters_degraded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("cache.db");
+        let store = CacheStore::open(&db).unwrap();
+
+        let g_live = make_genome("g-live", "Live Strategy", 2);
+        let g_sim = make_genome("g-sim", "Sim Strategy", 5);
+
+        store
+            .save_evaluation_with_source(
+                &g_live,
+                "AS12345_Test",
+                &make_report(0.88),
+                EvalSource::Live,
+            )
+            .unwrap();
+        // Attempting to overwrite a live row with a sim row must NOT overwrite live!
+        store
+            .save_evaluation_with_source(
+                &g_live,
+                "AS12345_Test",
+                &make_report(0.99),
+                EvalSource::Sim,
+            )
+            .unwrap();
+        // Pure sim strategy must NOT appear in top_strategies (live only)
+        store
+            .save_evaluation_with_source(
+                &g_sim,
+                "AS12345_Test",
+                &make_report(0.98),
+                EvalSource::Sim,
+            )
+            .unwrap();
+
+        let top_live = store.top_strategies("AS12345_Test", 10).unwrap();
+        assert_eq!(top_live.len(), 1);
+        assert_eq!(top_live[0].genome.id, "g-live");
+        assert!((top_live[0].fitness - 0.88).abs() < 1e-6);
+
+        let prefix = &g_live.canonical_hash()[..12];
+        let filtered = store
+            .top_strategies_filtered("AS12345_Test", 10, Some(3600), Some(prefix))
+            .unwrap();
+        assert!(filtered.is_empty(), "degraded active hash must be excluded");
     }
 }

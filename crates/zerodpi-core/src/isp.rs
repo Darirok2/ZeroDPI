@@ -13,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
+use crate::config::{IspLookupMode, StorageConfig};
 use crate::probe::net::{connect_tcp, resolve_first_addr};
 
 #[derive(Deserialize)]
@@ -39,6 +40,23 @@ pub fn sanitize_isp_key(raw: &str) -> String {
     } else {
         trimmed.chars().take(48).collect()
     }
+}
+
+pub async fn detect_isp_key_for_config(
+    storage: &StorageConfig,
+    override_tag: Option<&str>,
+) -> String {
+    if let Some(tag) = override_tag {
+        return sanitize_isp_key(tag);
+    }
+    if storage.offline_asn || storage.isp_lookup == IspLookupMode::Manual {
+        return match storage.manual_isp_tag.as_deref() {
+            Some(t) if !t.trim().is_empty() => sanitize_isp_key(t),
+            _ if storage.offline_asn => "offline-local".to_string(),
+            _ => "manual-isp".to_string(),
+        };
+    }
+    detect_isp_key(false, None).await
 }
 
 pub async fn detect_isp_key(offline: bool, override_tag: Option<&str>) -> String {
@@ -74,10 +92,13 @@ async fn fetch_asn_org_from_ipinfo() -> Option<String> {
     tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let sni = ServerName::try_from("ipinfo.io".to_string()).ok()?;
-    let mut tls = timeout(total_tmo, TlsConnector::from(Arc::new(tls_cfg)).connect(sni, tcp))
-        .await
-        .ok()?
-        .ok()?;
+    let mut tls = timeout(
+        total_tmo,
+        TlsConnector::from(Arc::new(tls_cfg)).connect(sni, tcp),
+    )
+    .await
+    .ok()?
+    .ok()?;
 
     let req = b"GET /json HTTP/1.1\r\nHost: ipinfo.io\r\nUser-Agent: ZeroDPI/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
     timeout(total_tmo, tls.write_all(req)).await.ok()?.ok()?;
@@ -91,5 +112,21 @@ async fn fetch_asn_org_from_ipinfo() -> Option<String> {
         None
     } else {
         Some(parsed.org)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_manual_isp_lookup_never_hits_network() {
+        let cfg = StorageConfig {
+            isp_lookup: IspLookupMode::Manual,
+            manual_isp_tag: Some("AS64512 Home/Net!".to_string()),
+            ..Default::default()
+        };
+        let key = detect_isp_key_for_config(&cfg, None).await;
+        assert_eq!(key, "AS64512_Home_Net");
     }
 }

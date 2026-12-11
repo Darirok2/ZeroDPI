@@ -264,12 +264,25 @@ fn default_cache_max_age_hours() -> i64 {
     24
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IspLookupMode {
+    #[default]
+    Auto,
+    Ipinfo,
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
     #[serde(default = "default_cache_db_path")]
     pub cache_db_path: PathBuf,
     #[serde(default)]
     pub offline_asn: bool,
+    #[serde(default)]
+    pub isp_lookup: IspLookupMode,
+    #[serde(default)]
+    pub manual_isp_tag: Option<String>,
 }
 
 impl Default for StorageConfig {
@@ -277,6 +290,8 @@ impl Default for StorageConfig {
         Self {
             cache_db_path: default_cache_db_path(),
             offline_asn: false,
+            isp_lookup: IspLookupMode::Auto,
+            manual_isp_tag: None,
         }
     }
 }

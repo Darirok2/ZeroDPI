@@ -21,7 +21,7 @@ use crate::probe::model::{
     AggregatedProbeResult, DomainReport, ProbeProtocol, ProbeVerdict, ScanReport,
 };
 use crate::probe::{compute_scan_report, summarize_domain};
-use crate::store::{CacheStore, RankedStrategy};
+use crate::store::{CacheStore, EvalSource, RankedStrategy};
 
 /// Compact zero-dependency deterministic PRNG (SplitMix64 + Xoshiro256**).
 #[derive(Debug, Clone)]
@@ -85,6 +85,10 @@ impl Rng64 {
 }
 
 pub trait StrategyEvaluator {
+    fn eval_source(&self) -> EvalSource {
+        EvalSource::Live
+    }
+
     fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport;
 
     /// Optional fast canary evaluation (e.g. 1 repeat on 2-3 key domains) for Successive Halving.
@@ -110,6 +114,10 @@ impl DryRunEvaluator {
 }
 
 impl StrategyEvaluator for DryRunEvaluator {
+    fn eval_source(&self) -> EvalSource {
+        EvalSource::Sim
+    }
+
     fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport {
         let branch_map: HashMap<BranchKind, &BranchPolicy> = genome
             .branches
@@ -270,7 +278,8 @@ fn eval_tcp_tls_verdict(bp: Option<&BranchPolicy>, host: &str) -> ProbeVerdict {
                 | DesyncAction::TlsRecordSplit
         )
     });
-    let has_fooling = b.fooling.iter().any(|f| *f != FoolingMode::None) || b.ttl.is_some() || b.autottl.is_some();
+    let has_fooling =
+        b.fooling.iter().any(|f| *f != FoolingMode::None) || b.ttl.is_some() || b.autottl.is_some();
 
     if host.contains("youtube") || host.contains("googlevideo") {
         // Simulates harder TSPU on YouTube TLS 1.3: requires split + (fooling or TlsRecordSplit or Multidisorder+seqovl)
@@ -310,7 +319,8 @@ fn eval_h2_bulk_verdict(bp: Option<&BranchPolicy>, bulk_64kb: bool, host: &str) 
                 | DesyncAction::TlsRecordSplit
                 | DesyncAction::Hostfakesplit
         )
-    }) || (b.actions.contains(&DesyncAction::Fake) && b.seqovl.unwrap_or(0) >= 400);
+    }) || (b.actions.contains(&DesyncAction::Fake)
+        && b.seqovl.unwrap_or(0) >= 400);
 
     if defeats_16kb {
         ProbeVerdict::Ok
@@ -383,7 +393,9 @@ pub fn build_initial_population_with_seeds(
         .or_else(|| lib.genomes.first())
     {
         for native in synthesize_native_presets(base) {
-            if native.validate(Some(&bin_dir)).is_ok() && seen_hashes.insert(native.canonical_hash()) {
+            if native.validate(Some(&bin_dir)).is_ok()
+                && seen_hashes.insert(native.canonical_hash())
+            {
                 pop.push(native);
             }
         }
@@ -426,7 +438,11 @@ fn synthesize_native_presets(base: &StrategyGenome) -> Vec<StrategyGenome> {
             if !b.actions.contains(&DesyncAction::InboundRstShield) {
                 b.actions.push(DesyncAction::InboundRstShield);
             }
-            if !b.actions.iter().any(|a| matches!(a, DesyncAction::Wssize { .. })) {
+            if !b
+                .actions
+                .iter()
+                .any(|a| matches!(a, DesyncAction::Wssize { .. }))
+            {
                 b.actions.push(DesyncAction::Wssize {
                     window: 1024,
                     scale: 0,
@@ -1057,6 +1073,7 @@ pub fn run_evolution_with_seeds(
         );
     }
 
+    let eval_source = evaluator.eval_source();
     let evo_start = Instant::now();
     if let Some(cb) = on_progress.as_deref_mut() {
         cb(EvolutionProgressEvent::Started {
@@ -1122,8 +1139,8 @@ pub fn run_evolution_with_seeds(
             }
 
             let cand_start = Instant::now();
-            let (fitness, success_ratio, from_cache) = if let Some(cached) =
-                store.get_cached_eval(&hash, isp_key, evo.cache_max_age_hours)?
+            let (fitness, success_ratio, from_cache) = if let Some(cached) = store
+                .get_cached_eval_for_source(&hash, isp_key, evo.cache_max_age_hours, eval_source)?
                 && cached_report_covers_targets(&cached.report, targets)
             {
                 gen_hits += 1;
@@ -1180,7 +1197,7 @@ pub fn run_evolution_with_seeds(
                         }
                         break;
                     }
-                    store.save_evaluation(g, isp_key, &report)?;
+                    store.save_evaluation_with_source(g, isp_key, &report, eval_source)?;
                     gen_new += 1;
                     let fit = report.fitness;
                     let sr = report.raw_success_ratio;
@@ -1340,9 +1357,8 @@ pub fn run_evolution_with_seeds(
         current_genomes = next_gen;
     }
 
-    let mut pool = store.top_strategies(isp_key, 200)?;
-    let mut pool_hashes: HashSet<String> =
-        pool.iter().map(|r| r.genome_hash.clone()).collect();
+    let mut pool = store.top_strategies_for_source(isp_key, 200, eval_source)?;
+    let mut pool_hashes: HashSet<String> = pool.iter().map(|r| r.genome_hash.clone()).collect();
     for (_, item) in map_elites {
         if cached_report_covers_targets(&item.report, targets)
             && pool_hashes.insert(item.genome_hash.clone())

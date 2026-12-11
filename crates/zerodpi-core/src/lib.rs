@@ -11,9 +11,9 @@ pub mod report;
 pub mod store;
 
 pub use config::{
-    AppConfig, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, ProbeConfig, SafetyConfig,
-    StorageConfig, TargetSpec, TargetsConfig, ZapretDirSource, atomic_write, is_valid_zapret_dir,
-    read_zapret_hostlist, set_hub_auto_report,
+    AppConfig, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, IspLookupMode,
+    ProbeConfig, SafetyConfig, StorageConfig, TargetSpec, TargetsConfig, ZapretDirSource,
+    atomic_write, is_valid_zapret_dir, read_zapret_hostlist, set_hub_auto_report,
 };
 pub use evolve::{
     DryRunEvaluator, EvolutionProgressEvent, EvolutionSummary, GenerationStat, Rng64,
@@ -22,7 +22,7 @@ pub use evolve::{
     run_evolution_with_progress, run_evolution_with_seeds, select_canary_targets,
     tournament_select,
 };
-pub use isp::detect_isp_key;
+pub use isp::{detect_isp_key, detect_isp_key_for_config};
 pub use logging::{AuditLogger, MemoryStats, current_memory_stats};
 pub use probe::{
     AggregatedProbeResult, DomainReport, DomainStatus, ProbeProtocol, ProbeVerdict,
@@ -31,4 +31,4 @@ pub use probe::{
     run_scan_with_progress,
 };
 pub use report::{ReportContext, generate_html_report};
-pub use store::{CacheStore, CachedEvaluation, RankedStrategy, WatchSample};
+pub use store::{CacheStore, CachedEvaluation, EvalSource, RankedStrategy, WatchSample};

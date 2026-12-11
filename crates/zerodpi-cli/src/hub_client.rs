@@ -16,7 +16,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use zerodpi_core::{
-    AppConfig, AuditLogger, CacheStore, DomainStatus, ProbeProtocol, ScanReport, detect_isp_key,
+    AppConfig, AuditLogger, CacheStore, DomainStatus, ProbeProtocol, ScanReport,
+    detect_isp_key_for_config,
 };
 use zerodpi_engine::{
     OFFICIAL_HUB_PUBKEY_HEX, StrategyGenome, solve_pow_nonce, verify_hub_signature,
@@ -128,6 +129,40 @@ pub fn resolve_hub_url_with_cfg(override_url: Option<&str>, cfg_url: Option<&str
     "http://127.0.0.1:8080".to_string()
 }
 
+const PUBLIC_PROBE_SUFFIXES: &[&str] = &[
+    "youtube.com",
+    "ytimg.com",
+    "googlevideo.com",
+    "ggpht.com",
+    "youtu.be",
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.media",
+    "cloudflare.com",
+    "stun.l.google.com",
+    "zerodpi.space",
+];
+
+/// Returns true only for built-in public diagnostic domains so user private hostlists
+/// or `zerodpi test <private>` entries are never sent to the public Hub.
+pub fn is_public_probe_host(host_spec: &str) -> bool {
+    let bare = host_spec
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare.is_empty() {
+        return false;
+    }
+    PUBLIC_PROBE_SUFFIXES
+        .iter()
+        .any(|sfx| bare == *sfx || bare.ends_with(&format!(".{sfx}")))
+}
+
 pub async fn run_hub_top(
     app_cfg: &AppConfig,
     asn_override: Option<&str>,
@@ -140,7 +175,7 @@ pub async fn run_hub_top(
     let asn = match asn_override {
         Some(a) => a.trim().to_string(),
         None => {
-            let isp_key = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+            let isp_key = detect_isp_key_for_config(&app_cfg.storage, None).await;
             isp_key.split('_').next().unwrap_or(&isp_key).to_string()
         }
     };
@@ -163,7 +198,9 @@ pub async fn run_hub_top(
         .context("Hub response rejected: missing X-ZeroDPI-Signature header")?;
     let pub_hdr = find_header(&headers, "X-ZeroDPI-PubKey").unwrap_or(OFFICIAL_HUB_PUBKEY_HEX);
     if !pub_hdr.eq_ignore_ascii_case(OFFICIAL_HUB_PUBKEY_HEX) {
-        bail!("Hub response rejected: untrusted public key {pub_hdr} (expected official ZeroDPI Hub key)");
+        bail!(
+            "Hub response rejected: untrusted public key {pub_hdr} (expected official ZeroDPI Hub key)"
+        );
     }
     verify_hub_signature(&body, sig, OFFICIAL_HUB_PUBKEY_HEX)
         .map_err(|e| anyhow::anyhow!("Hub response rejected: {e}"))?;
@@ -173,7 +210,9 @@ pub async fn run_hub_top(
 
     println!("ZeroDPI Hub: {base} | Signature: Ed25519 VERIFIED | Filter: {asn}");
     if entries.is_empty() {
-        println!("No strategies found for {asn} yet. Try omitting --asn or submit yours with `zerodpi hub submit`.");
+        println!(
+            "No strategies found for {asn} yet. Try omitting --asn or submit yours with `zerodpi hub submit`."
+        );
         return Ok(());
     }
 
@@ -209,11 +248,22 @@ pub async fn run_hub_top(
         let store = CacheStore::open(db_path)?;
         store.upsert_strategy(&genome)?;
         let hash12: String = genome.canonical_hash().chars().take(12).collect();
-        audit.info("hub_top", &format!("imported rank={rank_idx} hash={hash12}"));
-        println!("\nImported #{} '{}' ({hash12}) into {}", rank_idx, genome.name, db_path.display());
+        audit.info(
+            "hub_top",
+            &format!("imported rank={rank_idx} hash={hash12}"),
+        );
+        println!(
+            "\nImported #{} '{}' ({hash12}) into {}",
+            rank_idx,
+            genome.name,
+            db_path.display()
+        );
         println!("Apply with: zerodpi apply {hash12} --apply");
     } else {
-        audit.info("hub_top", &format!("fetched count={} asn={asn}", entries.len()));
+        audit.info(
+            "hub_top",
+            &format!("fetched count={} asn={asn}", entries.len()),
+        );
     }
 
     Ok(())
@@ -236,7 +286,7 @@ pub async fn run_hub_submit(
         .to_share_code()
         .map_err(|e| anyhow::anyhow!("share encode failed: {e}"))?;
 
-    let detected = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+    let detected = detect_isp_key_for_config(&app_cfg.storage, None).await;
     let (det_asn, det_isp) = match detected.split_once('_') {
         Some((a, b)) => (a.to_string(), b.replace('_', " ")),
         None => ("AS00000".to_string(), detected.clone()),
@@ -268,7 +318,8 @@ pub async fn run_hub_submit(
         pow_nonce: nonce,
     };
     let body_bytes = serde_json::to_vec(&payload)?;
-    let (st_sub, _, sub_body) = hub_http(&format!("{base}/api/submit"), "POST", Some(&body_bytes)).await?;
+    let (st_sub, _, sub_body) =
+        hub_http(&format!("{base}/api/submit"), "POST", Some(&body_bytes)).await?;
     if st_sub != 201 {
         bail!(
             "Hub submit failed (HTTP {st_sub}): {}",
@@ -277,7 +328,10 @@ pub async fn run_hub_submit(
     }
     let hash12: String = genome.canonical_hash().chars().take(12).collect();
     audit.info("hub_submit", &format!("submitted hash={hash12} asn={asn}"));
-    println!("Submitted '{}' ({hash12}) for {asn} ({isp_name}) to {base}.", genome.name);
+    println!(
+        "Submitted '{}' ({hash12}) for {asn} ({isp_name}) to {base}.",
+        genome.name
+    );
     Ok(())
 }
 
@@ -289,7 +343,7 @@ pub async fn upload_scan_diagnostic(
     app_cfg: &AppConfig,
 ) -> Result<String> {
     let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
-    let detected = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+    let detected = detect_isp_key_for_config(&app_cfg.storage, None).await;
     let (asn, isp_name) = match detected.split_once('_') {
         Some((a, b)) => (a.to_string(), b.replace('_', " ")),
         None => ("AS00000".to_string(), detected),
@@ -311,10 +365,9 @@ pub async fn upload_scan_diagnostic(
     let domains: Vec<HubDiagnosticDomain<'_>> = report
         .domains
         .iter()
+        .filter(|d| is_public_probe_host(&d.host))
         .map(|d| {
-            let find_p = |proto: ProbeProtocol| {
-                d.probes.iter().find(|p| p.protocol == proto)
-            };
+            let find_p = |proto: ProbeProtocol| d.probes.iter().find(|p| p.protocol == proto);
             let tls12 = find_p(ProbeProtocol::Tls12)
                 .map(|p| p.verdict.badge().to_string())
                 .unwrap_or_else(|| "-".to_string());
@@ -343,9 +396,24 @@ pub async fn upload_scan_diagnostic(
         })
         .collect();
 
-    let (st_ch, _, ch_body) =
-        hub_http_with_timeout(&format!("{base}/api/challenge"), "GET", None, Duration::from_secs(3))
-            .await?;
+    if domains.is_empty() {
+        bail!("no public probe domains in report; skipping Hub upload for privacy");
+    }
+
+    let public_needs_tunnel: Vec<String> = report
+        .needs_tunnel
+        .iter()
+        .filter(|h| is_public_probe_host(h))
+        .cloned()
+        .collect();
+
+    let (st_ch, _, ch_body) = hub_http_with_timeout(
+        &format!("{base}/api/challenge"),
+        "GET",
+        None,
+        Duration::from_secs(3),
+    )
+    .await?;
     if st_ch != 200 {
         bail!("Hub challenge returned HTTP {st_ch}");
     }
@@ -364,7 +432,7 @@ pub async fn upload_scan_diagnostic(
         success_ratio: report.raw_success_ratio,
         median_latency_ms,
         domains,
-        needs_tunnel: &report.needs_tunnel,
+        needs_tunnel: &public_needs_tunnel,
         pow_challenge: &ch.challenge,
         pow_nonce: nonce,
     };
@@ -377,7 +445,10 @@ pub async fn upload_scan_diagnostic(
     )
     .await?;
     if st != 201 {
-        bail!("Hub diagnostics returned HTTP {st}: {}", String::from_utf8_lossy(&resp_body));
+        bail!(
+            "Hub diagnostics returned HTTP {st}: {}",
+            String::from_utf8_lossy(&resp_body)
+        );
     }
     let ok: HubDiagnosticResp = serde_json::from_slice(&resp_body)?;
     Ok(format!("{base}{}", ok.url_path))
@@ -406,7 +477,10 @@ pub async fn maybe_auto_report_scan(
     .await
     {
         Ok(url) => {
-            audit.info("hub_auto", &format!("diagnostic_uploaded src={source} url={url}"));
+            audit.info(
+                "hub_auto",
+                &format!("diagnostic_uploaded src={source} url={url}"),
+            );
             if !quiet {
                 println!(
                     "[Hub] Отчёт диагностики: {url} (отключить: [9] в меню или --no-hub-report)"
@@ -437,7 +511,7 @@ pub async fn maybe_auto_report_evolution_winner(
     let hash_full = genome.canonical_hash();
     if fitness >= 0.70 {
         let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
-        let detected = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+        let detected = detect_isp_key_for_config(&app_cfg.storage, None).await;
         let (asn, isp_name) = match detected.split_once('_') {
             Some((a, b)) => (a.to_string(), b.replace('_', " ")),
             None => ("AS00000".to_string(), detected),
@@ -451,7 +525,11 @@ pub async fn maybe_auto_report_evolution_winner(
                 .filter(|&v| v > 0)
                 .collect();
             lats.sort_unstable();
-            let med = if lats.is_empty() { 120 } else { lats[lats.len() / 2] };
+            let med = if lats.is_empty() {
+                120
+            } else {
+                lats[lats.len() / 2]
+            };
             (
                 rep.raw_success_ratio.clamp(0.0, 1.0),
                 med,
@@ -501,7 +579,10 @@ pub async fn maybe_auto_report_evolution_winner(
                 .await
             {
                 let h12: String = hash_full.chars().take(12).collect();
-                audit.info("hub_auto", &format!("strategy_submitted hash={h12} asn={asn}"));
+                audit.info(
+                    "hub_auto",
+                    &format!("strategy_submitted hash={h12} asn={asn}"),
+                );
                 if !quiet {
                     println!("[Hub] Лучшая стратегия ({h12}) отправлена в рейтинг для {asn}");
                 }
@@ -577,13 +658,14 @@ pub async fn fetch_hub_warm_start_genomes(
         format!("{base}/api/top?limit=5")
     };
 
-    let (st, headers, body) = match hub_http_with_timeout(&url, "GET", None, Duration::from_secs(3)).await {
-        Ok(r) => r,
-        Err(err) => {
-            audit.warn("hub_warm", &format!("skip err={err:#}"));
-            return Vec::new();
-        }
-    };
+    let (st, headers, body) =
+        match hub_http_with_timeout(&url, "GET", None, Duration::from_secs(3)).await {
+            Ok(r) => r,
+            Err(err) => {
+                audit.warn("hub_warm", &format!("skip err={err:#}"));
+                return Vec::new();
+            }
+        };
     if st != 200 {
         return Vec::new();
     }
@@ -630,11 +712,7 @@ pub(crate) async fn check_hub_health(app_cfg: &AppConfig) -> Result<String> {
     Ok(format!("{base} (v{ver})"))
 }
 
-async fn hub_http(
-    url: &str,
-    method: &str,
-    body: Option<&[u8]>,
-) -> Result<(u16, String, Vec<u8>)> {
+async fn hub_http(url: &str, method: &str, body: Option<&[u8]>) -> Result<(u16, String, Vec<u8>)> {
     hub_http_with_timeout(url, method, body, Duration::from_secs(6)).await
 }
 
@@ -876,5 +954,17 @@ mod tests {
         assert!(!voice);
         assert!(stream);
         assert!(cf);
+    }
+
+    #[test]
+    fn public_probe_host_allowlist_strips_private_domains() {
+        use super::is_public_probe_host;
+        assert!(is_public_probe_host("www.youtube.com"));
+        assert!(is_public_probe_host("rr1---sn-4g5ednsd.googlevideo.com"));
+        assert!(is_public_probe_host("discord.media:2053"));
+        assert!(is_public_probe_host("cdnjs.cloudflare.com"));
+        assert!(!is_public_probe_host("intranet.corp.local"));
+        assert!(!is_public_probe_host("my-private-bank.ru"));
+        assert!(!is_public_probe_host(""));
     }
 }

@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvolutionProgressEvent,
     ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets,
-    atomic_write, detect_isp_key, generate_html_report, run_evolution_with_progress,
+    atomic_write, detect_isp_key_for_config, generate_html_report, run_evolution_with_progress,
     run_scan_with_progress, set_hub_auto_report,
 };
 use zerodpi_engine::{StrategyGenome, import_zapret_seeds};
@@ -599,7 +599,7 @@ async fn handle_guided_evolve(
     )
     .await?;
 
-    let isp_key = detect_isp_key(app_cfg.storage.offline_asn, None).await;
+    let isp_key = detect_isp_key_for_config(&app_cfg.storage, None).await;
     if let Ok(top) = store.top_strategies(&isp_key, 1)
         && let Some(best) = top.first()
     {
@@ -688,7 +688,7 @@ async fn resolve_preferred_isp(store: &CacheStore, app_cfg: &AppConfig) -> Strin
     {
         return "dryrun-sim".to_string();
     }
-    detect_isp_key(app_cfg.storage.offline_asn, None).await
+    detect_isp_key_for_config(&app_cfg.storage, None).await
 }
 
 async fn handle_pick_and_apply(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {

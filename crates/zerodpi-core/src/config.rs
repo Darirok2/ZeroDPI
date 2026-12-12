@@ -1055,6 +1055,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.hub.auto_report);
         assert!(cfg.hub.check_updates);
+        assert!(!cfg.storage.offline_asn);
 
         let tmp =
             std::env::temp_dir().join(format!("zerodpi_cfg_toggle_{}.yaml", std::process::id()));

@@ -425,10 +425,7 @@ pub struct ImportedSyncBundle {
     pub healthy_observations: usize,
 }
 
-/// Parses and validates a desktop sync bundle JSON payload (or raw `zdpi1:...` share code).
-///
-/// When Z-905 (`zdpi-sync1:...`) lands in `zerodpi-core`, `decode_sync_code` can be
-/// plugged directly into the `zdpi-sync1:` branch below.
+/// Parses and validates a desktop sync bundle JSON payload, `zdpi-sync1:...` bundle, or raw `zdpi1:...` share code.
 pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileError> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
@@ -437,12 +434,38 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
         ));
     }
 
-    if trimmed.starts_with("zdpi-sync1:") {
-        // TODO(Z-905): plug `zerodpi_core::decode_sync_code(trimmed)` here.
-        return Err(MobileError::InvalidSyncBundle(
-            "compressed zdpi-sync1: codec is not yet linked; pass sync bundle JSON or zdpi1: code"
-                .to_string(),
-        ));
+    if trimmed.starts_with(zerodpi_core::SYNC_CODE_PREFIX) {
+        let (decoded, genome) = zerodpi_core::decode_sync_code(trimmed)
+            .map_err(|e| MobileError::InvalidSyncBundle(format!("invalid zdpi-sync1 code: {e}")))?;
+        let tg_proxy = SyncTgProxyConfig {
+            enabled: decoded.tg_proxy.enabled,
+            bind_addr: decoded.tg_proxy.listen_addr,
+            relay_url: decoded.tg_proxy.relay_url,
+            split_chunk_len: if decoded.tg_proxy.split_client_hello {
+                2
+            } else {
+                0
+            },
+        };
+        parse_socket_addr("tg_proxy.bind_addr", &tg_proxy.bind_addr)?;
+        if let Some(ref relay) = tg_proxy.relay_url {
+            let relay_trimmed = relay.trim();
+            if relay_trimmed.is_empty()
+                || (!relay_trimmed.starts_with("wss://") && !relay_trimmed.starts_with("ws://"))
+            {
+                return Err(MobileError::InvalidSyncBundle(
+                    "tg_proxy.relay_url must use ws:// or wss:// scheme".to_string(),
+                ));
+            }
+        }
+        return Ok(ImportedSyncBundle {
+            strategy_name: Some(genome.name),
+            strategy_id: Some(genome.id),
+            strategy_share_code: Some(decoded.strategy_share_code),
+            tg_proxy,
+            custom_targets: Vec::new(),
+            healthy_observations: 0,
+        });
     }
 
     let bundle = if trimmed.starts_with("zdpi1:") {

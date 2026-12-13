@@ -22,10 +22,12 @@ use progress::{
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainReport, DpiFingerprint, DryRunEvaluator, EvalSource,
     EvolutionProgressEvent, EvolutionSummary, InterfaceMode, OptimizationProfile, ProbeProtocol,
-    ProbeVerdict, ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec,
-    TargetsConfig, append_local_youtube_ggc_targets, current_memory_stats, generate_html_report,
-    pick_winner_for_profile, probe_dpi_fingerprint, probe_evaluator_fooling,
-    run_evolution_with_progress, run_evolution_with_seeds, run_scan_with_progress,
+    ProbeVerdict, QrEcLevel, ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator,
+    SyncBundleV1, SyncTgProxyConfig, TargetSpec, TargetsConfig, append_local_youtube_ggc_targets,
+    current_memory_stats, decode_sync_code, encode_qr, encode_sync_code, generate_html_report,
+    pick_winner_for_profile, probe_dpi_fingerprint, probe_evaluator_fooling, render_qr_svg,
+    render_qr_terminal, run_evolution_with_progress, run_evolution_with_seeds,
+    run_scan_with_progress,
 };
 use zerodpi_dns::{
     DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
@@ -462,6 +464,33 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Generate cross-device QR sync bundle (PC <-> Android <-> Router) with redacted secrets
+    SyncQr {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        svg: Option<PathBuf>,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        include_secrets: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a zdpi-sync1:... cross-device bundle into local SQLite cache (optionally --apply)
+    ImportSync {
+        code: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
         #[arg(long)]
@@ -650,6 +679,8 @@ async fn main() -> Result<()> {
         Commands::Reload { .. } => "reload",
         Commands::Relay { .. } => "relay",
         Commands::Router { .. } => "router",
+        Commands::SyncQr { .. } => "sync-qr",
+        Commands::ImportSync { .. } => "import-sync",
         Commands::Watchdog { .. } => "watchdog",
     };
 
@@ -1309,6 +1340,35 @@ async fn main() -> Result<()> {
                 &audit,
             )
             .await?;
+        }
+        Commands::SyncQr {
+            id,
+            svg,
+            config,
+            db,
+            include_secrets,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_sync_qr_cli(
+                &app_cfg,
+                db.as_deref(),
+                id.as_deref(),
+                svg.as_deref(),
+                include_secrets,
+                json,
+                &audit,
+            )?;
+        }
+        Commands::ImportSync {
+            code,
+            config,
+            db,
+            apply,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_import_sync_cli(&app_cfg, db.as_deref(), &code, apply, json, &audit).await?;
         }
         Commands::CheckUpdate { json } => {
             let st = updater::check_for_updates(Duration::from_secs(6)).await;
@@ -3863,6 +3923,159 @@ pub(crate) async fn run_router_cli(
     Ok(())
 }
 
+pub(crate) fn run_sync_qr_cli(
+    app_cfg: &AppConfig,
+    db: Option<&Path>,
+    strategy_id: Option<&str>,
+    svg_out: Option<&Path>,
+    include_secrets: bool,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let db_path = db.unwrap_or(&app_cfg.storage.cache_db_path);
+    let store = CacheStore::open(db_path)?;
+    let genome = resolve_default_share_genome(&store, app_cfg, db_path, strategy_id)?;
+    let mut needs_tunnel = Vec::new();
+    if let Ok(Some(isp_key)) = store.latest_real_isp_key()
+        && let Ok(top) = store.top_strategies_for_profile(&isp_key, 1)
+        && let Some(first) = top.first()
+    {
+        needs_tunnel = first.report.needs_tunnel.clone();
+    }
+
+    let bundle = SyncBundleV1::from_genome(
+        &genome,
+        "windows",
+        SyncTgProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:1080".to_string(),
+            relay_url: None,
+            split_client_hello: true,
+        },
+        needs_tunnel,
+        Vec::new(),
+    )?;
+    let sync_code = encode_sync_code(&bundle, !include_secrets)?;
+    let qr = encode_qr(sync_code.as_bytes(), QrEcLevel::L)?;
+
+    if let Some(svg_path) = svg_out {
+        if let Some(parent) = svg_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let svg_str = render_qr_svg(&qr, 4);
+        zerodpi_core::atomic_write(svg_path, svg_str.as_bytes())?;
+    }
+
+    let hash12: String = genome.canonical_hash().chars().take(12).collect();
+    audit.info(
+        "sync_qr",
+        &format!(
+            "strategy={} hash={} qr_version={} svg={}",
+            genome.name,
+            hash12,
+            qr.version,
+            svg_out.is_some()
+        ),
+    );
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "strategy_name": genome.name,
+                "hash12": hash12,
+                "sync_code": sync_code,
+                "qr_version": qr.version,
+                "qr_size": qr.size,
+                "svg_path": svg_out.map(|p| p.display().to_string()),
+                "redacted": !include_secrets,
+            }))?
+        );
+    } else {
+        println!("=== ZeroDPI Cross-Device QR Sync (ПК <-> Android <-> Роутер) ===");
+        println!("Стратегия : {} ({hash12})", genome.name);
+        println!(
+            "QR-матрица: Version {} ({}x{}) | Redacted: {}",
+            qr.version, qr.size, qr.size, !include_secrets
+        );
+        if let Some(svg_path) = svg_out {
+            println!("SVG-файл  : {}", svg_path.display());
+        }
+        println!();
+        println!("{}", render_qr_terminal(&qr));
+        println!();
+        println!("Код синхронизации:");
+        println!("{sync_code}");
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_import_sync_cli(
+    app_cfg: &AppConfig,
+    db: Option<&Path>,
+    code: &str,
+    apply: bool,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let (bundle, genome) = decode_sync_code(code)?;
+    let db_path = db.unwrap_or(&app_cfg.storage.cache_db_path);
+    let store = CacheStore::open(db_path)?;
+    store.upsert_strategy(&genome)?;
+    let hash12: String = genome.canonical_hash().chars().take(12).collect();
+    audit.info(
+        "import_sync",
+        &format!(
+            "name={} hash={} source={} needs_tunnel={} apply={apply}",
+            genome.name,
+            hash12,
+            bundle.source_platform,
+            bundle.needs_tunnel.len()
+        ),
+    );
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "imported": true,
+                "strategy_name": genome.name,
+                "hash12": hash12,
+                "source_platform": bundle.source_platform,
+                "tg_proxy": bundle.tg_proxy,
+                "needs_tunnel": bundle.needs_tunnel,
+                "applied": apply,
+            }))?
+        );
+    } else {
+        println!(
+            "[OK] Импортирован sync-бандл с '{}': '{}' ({hash12}, tg_proxy={}, needs_tunnel={}).",
+            bundle.source_platform,
+            genome.name,
+            bundle.tg_proxy.listen_addr,
+            bundle.needs_tunnel.len()
+        );
+    }
+
+    if apply {
+        run_apply_command(
+            app_cfg,
+            db_path,
+            Path::new("backups"),
+            &hash12,
+            true,
+            false,
+            None,
+            true,
+            audit,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4012,5 +4225,27 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(rtr.command, Some(Commands::Router { .. })));
+
+        let sqr =
+            Cli::try_parse_from(["zerodpi", "sync-qr", "--svg", "sync.svg", "--json"]).unwrap();
+        assert!(matches!(
+            sqr.command,
+            Some(Commands::SyncQr {
+                include_secrets: false,
+                json: true,
+                ..
+            })
+        ));
+
+        let isync =
+            Cli::try_parse_from(["zerodpi", "import-sync", "zdpi-sync1:abc", "--json"]).unwrap();
+        assert!(matches!(
+            isync.command,
+            Some(Commands::ImportSync {
+                apply: false,
+                json: true,
+                ..
+            })
+        ));
     }
 }

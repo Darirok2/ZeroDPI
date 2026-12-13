@@ -45,8 +45,8 @@ use crate::win::uri::register_zerodpi_uri_scheme_hkcu;
 use crate::{
     clean_domain_and_port, current_active_strategy_pair, print_dc_probe_table,
     print_evolution_summary, print_scan_report, run_apply_command, run_doctor_command,
-    run_export_tunnel_command, run_live_evolution, run_relay_cli, run_reload_cli, run_router_cli,
-    run_stats_cli, run_test_domain_command,
+    run_export_tunnel_command, run_import_sync_cli, run_live_evolution, run_relay_cli,
+    run_reload_cli, run_router_cli, run_stats_cli, run_sync_qr_cli, run_test_domain_command,
 };
 
 pub async fn run_wizard(
@@ -1340,8 +1340,9 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
         println!("  [9] Hot-reload списков без перезапуска службы (zerodpi reload)");
         println!("  [10] Relay / LAN Proxy для IpBlocked и раздачи в Wi-Fi (zerodpi relay)");
         println!("  [11] Гибрид DPI + личный VPN (zerodpi router / sing-box)");
+        println!("  [12] QR-синхронизация (ПК ↔ Android ↔ Роутер: экспорт и импорт)");
         println!("  [0] Назад в главное меню");
-        let sub = prompt_line("Выбор [0-11]: ")?;
+        let sub = prompt_line("Выбор [0-12]: ")?;
         match sub.trim() {
             "0" | "" => break,
             "1" => run_doctor_command(app_cfg, audit).await?,
@@ -1531,6 +1532,41 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                     println!("[INFO] {err}");
                 }
             }
+            "12" => {
+                let mode = prompt_line(
+                    "[1] Показать QR-код / zdpi-sync1 для телефона/роутера | [2] Импортировать zdpi-sync1: ",
+                )?;
+                if mode.trim() == "2" {
+                    let raw = prompt_line("Вставьте код zdpi-sync1:...: ")?;
+                    if !raw.trim().is_empty()
+                        && let Err(err) =
+                            run_import_sync_cli(app_cfg, None, raw.trim(), false, false, audit)
+                                .await
+                    {
+                        println!("[INFO] {err}");
+                    }
+                } else {
+                    let svg_in = prompt_line(
+                        "Сохранить QR в SVG (путь, Enter=только показать в консоли): ",
+                    )?;
+                    let svg_path = if svg_in.trim().is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(svg_in.trim()))
+                    };
+                    if let Err(err) = run_sync_qr_cli(
+                        app_cfg,
+                        None,
+                        None,
+                        svg_path.as_deref(),
+                        false,
+                        false,
+                        audit,
+                    ) {
+                        println!("[INFO] {err}");
+                    }
+                }
+            }
             other => println!("Неизвестный пункт '{other}'."),
         }
     }
@@ -1641,6 +1677,7 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi dns-proxy [--listen 127.0.0.1:5353] [--upstream cloudflare-doh,google-doh] [--allow-type65] [--flush-cache]\n\
      zerodpi relay [--listen 127.0.0.1:1088] [--relay-url wss://...] [--fallback-url wss://...] [--lan]\n\
      zerodpi router [--listen 127.0.0.1:1090] [--vpn-uri ...] [--upstream-socks ...] [--tg-proxy ...]\n\
+     zerodpi sync-qr [--svg sync.svg] | zerodpi import-sync <zdpi-sync1:...>\n\
      zerodpi stats [--json] | zerodpi reload [--json]\n\
      zerodpi test <domain> [--repeats 2]\n\
      zerodpi doctor\n\
@@ -1741,6 +1778,8 @@ mod tests {
             "dns-proxy",
             "relay",
             "router",
+            "sync-qr",
+            "import-sync",
             "stats",
             "reload",
             "test",

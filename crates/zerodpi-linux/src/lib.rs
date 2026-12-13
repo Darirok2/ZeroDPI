@@ -132,6 +132,30 @@ pub fn parse_policy_or_sync(raw: &str) -> Result<SyncBundle> {
         bail!("policy input is empty");
     }
 
+    if trimmed.starts_with(zerodpi_core::SYNC_CODE_PREFIX) {
+        let (decoded_bundle, genome) = zerodpi_core::decode_sync_code(trimmed)?;
+        let tg_proxy = if decoded_bundle.tg_proxy.enabled {
+            let bind_addr: SocketAddr = decoded_bundle
+                .tg_proxy
+                .listen_addr
+                .parse()
+                .context("invalid tg_proxy.listen_addr in zdpi-sync1 bundle")?;
+            let mut cfg = build_tg_proxy_config(bind_addr);
+            cfg.split_client_hello = decoded_bundle.tg_proxy.split_client_hello;
+            cfg.relay_url = decoded_bundle.tg_proxy.relay_url;
+            Some(cfg)
+        } else {
+            None
+        };
+        return Ok(SyncBundle {
+            version: u32::from(decoded_bundle.version),
+            strategy_code: Some(decoded_bundle.strategy_share_code),
+            genome: Some(genome),
+            targets: Vec::new(),
+            tg_proxy,
+        });
+    }
+
     if trimmed.starts_with("zdpi1:") {
         let genome = StrategyGenome::from_share_code(trimmed)
             .map_err(|e| anyhow::anyhow!("invalid share code: {e}"))?;

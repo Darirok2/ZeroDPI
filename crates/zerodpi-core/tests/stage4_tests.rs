@@ -575,3 +575,116 @@ fn test_canary_early_rejection_skips_full_eval_and_cache() {
         "canary-rejected strategy must not pollute full SQLite eval cache"
     );
 }
+
+#[test]
+fn test_evolve_fingerprint_seeding_populates_recommended_ttl_and_mode_in_gen0() {
+    use zerodpi_core::evolve::{
+        build_initial_population_with_fingerprint, mutate_genome_with_fingerprint,
+        run_evolution_with_fingerprint,
+    };
+    use zerodpi_core::probe::fingerprint::{
+        ClientHelloOutcome, DpiFingerprint, DpiType, FingerprintObservations,
+        classify_fingerprint_observations,
+    };
+    use zerodpi_engine::FoolingMode;
+
+    let fp = classify_fingerprint_observations(&FingerprintObservations {
+        direct_outcome: Some(ClientHelloOutcome::Reset),
+        split_outcome: Some(ClientHelloOutcome::Reset),
+        ttl_transition_hop: Some(6),
+        resets_on_16kb: false,
+        probe_duration_ms: 850,
+        notes: Vec::new(),
+    });
+    assert_eq!(fp.dpi_type, DpiType::Tspu);
+    assert_eq!(fp.recommended_fake_ttl, Some(5));
+
+    let fp_custom = DpiFingerprint {
+        preferred_fooling: Some(vec!["md5_sig".into()]),
+        ..fp
+    };
+
+    // Serde round-trip check
+    let json = serde_json::to_string(&fp_custom).expect("serialize fingerprint");
+    let decoded: DpiFingerprint = serde_json::from_str(&json).expect("deserialize fingerprint");
+    assert_eq!(decoded, fp_custom);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let zapret_dir = dir.path().join("no_zapret_fallback");
+    let mut rng = Rng64::from_seed(99);
+    let (pop, payloads) =
+        build_initial_population_with_fingerprint(&zapret_dir, 12, &mut rng, &[], Some(&fp_custom))
+            .expect("build fingerprint-seeded pop");
+
+    assert_eq!(pop.len(), 12);
+    let has_ttl5_md5 = pop.iter().any(|g| {
+        g.branches.iter().any(|b| {
+            b.enabled
+                && b.ttl == Some(5)
+                && b.fooling.contains(&FoolingMode::Md5Sig)
+                && (b.actions.contains(&DesyncAction::Fake)
+                    || b.actions.contains(&DesyncAction::Fakedsplit))
+        })
+    });
+    assert!(
+        has_ttl5_md5,
+        "generation 0 must include fingerprint-seeded fake_ttl=5 + md5_sig variant"
+    );
+
+    // Mutate repeatedly with fingerprint bias; all outputs must remain valid
+    for i in 0..40 {
+        let mut_g =
+            mutate_genome_with_fingerprint(&pop[0], &payloads, None, &mut rng, i, Some(&fp_custom));
+        assert!(mut_g.validate(None).is_ok());
+    }
+
+    // Run DryRunEvaluator evolution wired with EvolutionConfig::fingerprint
+    let app_cfg = AppConfig {
+        zapret_dir,
+        evolution: zerodpi_core::EvolutionConfig {
+            fingerprint: Some(fp_custom.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let targets = vec![zerodpi_core::TargetSpec {
+        name: "YT".into(),
+        host: "www.youtube.com".into(),
+        port: 443,
+        path: "/".into(),
+        tls12: true,
+        tls13: true,
+        http2: true,
+        bulk_64kb: true,
+        quic: false,
+        discord_udp: false,
+        weight: 2.0,
+    }];
+    let store = CacheStore::open(&dir.path().join("fp_evo.db")).expect("open db");
+    let mut eval = DryRunEvaluator::new(app_cfg.clone());
+
+    let sum = run_evolution_with_fingerprint(
+        &app_cfg,
+        &targets,
+        &store,
+        &mut eval,
+        "fp-isp",
+        Some(10),
+        Some(2),
+        Some(17),
+        &[],
+        Some(&fp_custom),
+        None,
+        None,
+        None,
+    )
+    .expect("run evolution with fingerprint");
+
+    assert!(!sum.top5.is_empty());
+    assert!(
+        sum.top5[0].fitness > 0.5,
+        "expected fingerprint-seeded DryRun evolution to converge cleanly: {:?}",
+        sum.top5[0].fitness
+    );
+}

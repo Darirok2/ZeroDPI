@@ -232,6 +232,8 @@ pub struct EvolutionConfig {
     pub stagnation_generations: usize,
     #[serde(default = "default_cache_max_age_hours")]
     pub cache_max_age_hours: i64,
+    #[serde(default)]
+    pub fingerprint: Option<crate::probe::fingerprint::DpiFingerprint>,
 }
 
 impl Default for EvolutionConfig {
@@ -246,6 +248,7 @@ impl Default for EvolutionConfig {
             early_stop_fitness: default_early_stop_fitness(),
             stagnation_generations: default_stagnation_gens(),
             cache_max_age_hours: default_cache_max_age_hours(),
+            fingerprint: None,
         }
     }
 }

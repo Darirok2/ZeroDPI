@@ -502,6 +502,47 @@ impl CacheStore {
         self.top_strategies_for_source(isp_key, limit, EvalSource::Live)
     }
 
+    /// Queries top live strategies for a composite `(asn, net_profile)` key, falling back
+    /// to the legacy base `isp_key` if no profile-specific evaluations exist yet.
+    pub fn top_strategies_for_profile(
+        &self,
+        composite_isp_key: &str,
+        limit: usize,
+    ) -> Result<Vec<RankedStrategy>> {
+        let rows = self.top_strategies(composite_isp_key, limit)?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        if let (base, Some(_)) = crate::isp::split_isp_profile_key(composite_isp_key) {
+            return self.top_strategies(base, limit);
+        }
+        Ok(rows)
+    }
+
+    /// Filtered variant of [`Self::top_strategies_for_profile`] supporting `max_age_secs`
+    /// and `exclude_hash_prefix` with legacy base-key fallback.
+    pub fn top_strategies_filtered_for_profile(
+        &self,
+        composite_isp_key: &str,
+        limit: usize,
+        max_age_secs: Option<i64>,
+        exclude_hash_prefix: Option<&str>,
+    ) -> Result<Vec<RankedStrategy>> {
+        let rows = self.top_strategies_filtered(
+            composite_isp_key,
+            limit,
+            max_age_secs,
+            exclude_hash_prefix,
+        )?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        if let (base, Some(_)) = crate::isp::split_isp_profile_key(composite_isp_key) {
+            return self.top_strategies_filtered(base, limit, max_age_secs, exclude_hash_prefix);
+        }
+        Ok(rows)
+    }
+
     pub fn top_strategies_for_source(
         &self,
         isp_key: &str,
@@ -1054,5 +1095,63 @@ mod tests {
             "stale engine_version cache row must not be returned"
         );
         assert!(store.top_strategies("AS12345_Test", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_profile_cache_keys_isolate_and_fallback_to_legacy_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("cache.db");
+        let store = CacheStore::open(&db).unwrap();
+
+        let g_eth = make_genome("g-eth", "Ethernet Winner", 1);
+        let g_tether = make_genome("g-tether", "Tether Winner", 3);
+        let g_legacy = make_genome("g-legacy", "Legacy Winner", 2);
+
+        store
+            .save_evaluation(&g_eth, "as64500#home_ethernet", &make_report(0.95))
+            .unwrap();
+        store
+            .save_evaluation(&g_tether, "as64500#mobile_tether", &make_report(0.89))
+            .unwrap();
+        store
+            .save_evaluation(&g_legacy, "as64500", &make_report(0.82))
+            .unwrap();
+
+        let eth_top = store
+            .top_strategies_for_profile("as64500#home_ethernet", 5)
+            .unwrap();
+        assert_eq!(eth_top.len(), 1);
+        assert_eq!(eth_top[0].genome.id, "g-eth");
+        assert_eq!(eth_top[0].isp_key, "as64500#home_ethernet");
+
+        let tether_top = store
+            .top_strategies_for_profile("as64500#mobile_tether", 5)
+            .unwrap();
+        assert_eq!(tether_top.len(), 1);
+        assert_eq!(tether_top[0].genome.id, "g-tether");
+        assert_eq!(tether_top[0].isp_key, "as64500#mobile_tether");
+
+        // Saving the same genome under another profile must not overwrite the first profile
+        store
+            .save_evaluation(&g_eth, "as64500#mobile_tether", &make_report(0.40))
+            .unwrap();
+        let eth_after = store
+            .top_strategies_for_profile("as64500#home_ethernet", 5)
+            .unwrap();
+        assert!((eth_after[0].fitness - 0.95).abs() < 1e-6);
+
+        // Absent profile falls back cleanly to legacy base `as64500`
+        let wifi_fallback = store
+            .top_strategies_for_profile("as64500#home_wifi", 5)
+            .unwrap();
+        assert_eq!(wifi_fallback.len(), 1);
+        assert_eq!(wifi_fallback[0].genome.id, "g-legacy");
+        assert_eq!(wifi_fallback[0].isp_key, "as64500");
+
+        let filtered_fallback = store
+            .top_strategies_filtered_for_profile("as64500#home_wifi", 5, Some(3600), None)
+            .unwrap();
+        assert_eq!(filtered_fallback.len(), 1);
+        assert_eq!(filtered_fallback[0].genome.id, "g-legacy");
     }
 }

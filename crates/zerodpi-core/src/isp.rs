@@ -3,12 +3,13 @@
 //! Resolves only the ASN/org tag (e.g. `AS12345_Example_ISP`) for SQLite cache scoping
 //! and never stores or logs the user's raw IP address.
 
+use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -19,6 +20,206 @@ use crate::probe::net::{connect_tcp, resolve_first_addr};
 const ISP_CACHE_TTL: Duration = Duration::from_secs(600);
 const MAX_ASN_HTTP_BYTES: usize = 64 * 1024;
 static ISP_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetProfileKind {
+    HomeEthernet,
+    HomeWifi,
+    MobileTether,
+    Cellular,
+    VpnTunnel,
+    Unknown,
+}
+
+impl NetProfileKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HomeEthernet => "home_ethernet",
+            Self::HomeWifi => "home_wifi",
+            Self::MobileTether => "mobile_tether",
+            Self::Cellular => "cellular",
+            Self::VpnTunnel => "vpn_tunnel",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "home_ethernet" => Self::HomeEthernet,
+            "home_wifi" => Self::HomeWifi,
+            "mobile_tether" => Self::MobileTether,
+            "cellular" => Self::Cellular,
+            "vpn_tunnel" => Self::VpnTunnel,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl fmt::Display for NetProfileKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn contains_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(token) {
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + token.len();
+        let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_any_token(haystack: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|token| contains_token(haystack, token))
+}
+
+fn is_vm_or_loopback_adapter(combined: &str) -> bool {
+    contains_any(
+        combined,
+        &["virtualbox", "vbox", "hyper-v", "vmware", "wsl", "loopback"],
+    )
+}
+
+/// Classifies a Windows network adapter into a stable [`NetProfileKind`] from its
+/// NDIS interface type (`if_type`), friendly alias (`name`), and adapter description.
+pub fn classify_adapter_profile(if_type: u32, name: &str, description: &str) -> NetProfileKind {
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+    const IF_TYPE_IEEE80211: u32 = 71;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    const IF_TYPE_WWANPP: u32 = 243;
+    const IF_TYPE_WWANPP2: u32 = 244;
+
+    let combined = format!(
+        "{} {}",
+        name.trim().to_ascii_lowercase(),
+        description.trim().to_ascii_lowercase()
+    );
+
+    if contains_any(
+        &combined,
+        &[
+            "rndis",
+            "tether",
+            "hotspot",
+            "iphone",
+            "ipad",
+            "apple mobile",
+            "android",
+            "usbncm",
+            "internet sharing",
+            "usb ethernet",
+            "gadget",
+        ],
+    ) || contains_any_token(&combined, &["ncm"])
+    {
+        return NetProfileKind::MobileTether;
+    }
+
+    if if_type == IF_TYPE_WWANPP
+        || if_type == IF_TYPE_WWANPP2
+        || contains_any(
+            &combined,
+            &["wwan", "mobile broadband", "cellular", "wcdma", "hspa"],
+        )
+        || contains_any_token(&combined, &["mbb", "lte", "4g", "5g", "gsm", "cdma"])
+    {
+        return NetProfileKind::Cellular;
+    }
+
+    let is_vm = is_vm_or_loopback_adapter(&combined);
+    if contains_any(
+        &combined,
+        &[
+            "wireguard",
+            "wintun",
+            "openvpn",
+            "zerotier",
+            "tailscale",
+            "happ",
+            "radmin",
+            "hamachi",
+            "nordlynx",
+            "protonvpn",
+            "amnezia",
+            "sing-box",
+            "mihomo",
+            "nekobox",
+            "tun2socks",
+            "tap-windows",
+            "wintap",
+            "tunnel",
+            "utun",
+        ],
+    ) || contains_any_token(&combined, &["vpn", "tap", "tun"])
+        || ((if_type == IF_TYPE_PROP_VIRTUAL || if_type == IF_TYPE_TUNNEL) && !is_vm)
+    {
+        return NetProfileKind::VpnTunnel;
+    }
+
+    if if_type == IF_TYPE_IEEE80211
+        || contains_any(
+            &combined,
+            &[
+                "wi-fi", "wifi", "wlan", "wireless", "802.11", "ax200", "ax201", "ax210", "ax211",
+                "be200",
+            ],
+        )
+    {
+        return NetProfileKind::HomeWifi;
+    }
+
+    if if_type == IF_TYPE_ETHERNET_CSMACD
+        || (!is_vm
+            && (contains_any(
+                &combined,
+                &["ethernet", "realtek", "intel", "gigabit", "pci"],
+            ) || contains_any_token(&combined, &["gbe"])))
+    {
+        return NetProfileKind::HomeEthernet;
+    }
+
+    NetProfileKind::Unknown
+}
+
+/// Splits a composite `(asn, net_profile)` cache key (`"as12345#mobile_tether"`) into
+/// its base ISP key and parsed [`NetProfileKind`], if present.
+pub fn split_isp_profile_key(composite_key: &str) -> (&str, Option<NetProfileKind>) {
+    let trimmed = composite_key.trim();
+    match trimmed.split_once('#') {
+        Some((base, suffix)) if !suffix.trim().is_empty() => {
+            (base.trim(), Some(NetProfileKind::from_str_lossy(suffix)))
+        }
+        Some((base, _)) => (base.trim(), None),
+        None => (trimmed, None),
+    }
+}
+
+/// Composes a sanitized composite cache key `"{sanitized_base}#{profile}"`.
+/// Calling this on an already-composed key strips any prior `#...` suffix first.
+pub fn compose_isp_profile_key(base_isp_key: &str, profile: NetProfileKind) -> String {
+    let (base, _) = split_isp_profile_key(base_isp_key);
+    let sanitized_base = sanitize_isp_key(base);
+    format!("{sanitized_base}#{}", profile.as_str())
+}
+
+/// Clears the in-process cached ASN/ISP lookup so the next lookup reflects any network change.
+pub fn invalidate_isp_cache() {
+    let lock = ISP_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = None;
+    }
+}
 
 #[derive(Deserialize)]
 struct IpInfoOrgOnly {
@@ -367,5 +568,114 @@ mod tests {
             parse_hub_asn_org(br#"{"asn":"AS00000","isp_name":"unknown-isp"}"#),
             None
         );
+    }
+
+    #[test]
+    fn test_classify_adapter_profile_variants() {
+        assert_eq!(
+            classify_adapter_profile(6, "Ethernet", "Realtek PCIe GbE Family Controller"),
+            NetProfileKind::HomeEthernet
+        );
+        assert_eq!(
+            classify_adapter_profile(0, "Ethernet", "Realtek PCIe GbE Family Controller"),
+            NetProfileKind::HomeEthernet
+        );
+        assert_eq!(
+            classify_adapter_profile(0, "LAN", "Intel(R) I225-V Gigabit Network Connection"),
+            NetProfileKind::HomeEthernet
+        );
+        assert_eq!(
+            classify_adapter_profile(71, "Wi-Fi", "Intel(R) Wi-Fi 6 AX201 160MHz"),
+            NetProfileKind::HomeWifi
+        );
+        assert_eq!(
+            classify_adapter_profile(0, "WLAN 5GHz", "Broadcom 802.11ac Wireless"),
+            NetProfileKind::HomeWifi
+        );
+        assert_eq!(
+            classify_adapter_profile(6, "Ethernet 2", "Remote NDIS based Internet Sharing Device"),
+            NetProfileKind::MobileTether
+        );
+        assert_eq!(
+            classify_adapter_profile(6, "Ethernet 3", "Apple Mobile Device Ethernet"),
+            NetProfileKind::MobileTether
+        );
+        assert_eq!(
+            classify_adapter_profile(6, "Android Tether", "USB NCM Host Device"),
+            NetProfileKind::MobileTether
+        );
+        assert_eq!(
+            classify_adapter_profile(243, "Cellular", "Generic Mobile Broadband Adapter"),
+            NetProfileKind::Cellular
+        );
+        assert_eq!(
+            classify_adapter_profile(0, "WWAN", "Fibocom L860-GL LTE 5G Modem"),
+            NetProfileKind::Cellular
+        );
+        assert_eq!(
+            classify_adapter_profile(53, "wg0", "WireGuard Tunnel"),
+            NetProfileKind::VpnTunnel
+        );
+        assert_eq!(
+            classify_adapter_profile(6, "OpenVPN", "TAP-Windows Adapter V9"),
+            NetProfileKind::VpnTunnel
+        );
+        assert_eq!(
+            classify_adapter_profile(131, "Tailscale", "Wintun Userspace Tunnel"),
+            NetProfileKind::VpnTunnel
+        );
+        assert_eq!(
+            classify_adapter_profile(53, "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"),
+            NetProfileKind::Unknown
+        );
+        assert_eq!(
+            classify_adapter_profile(0, "Custom", "Unclassified Device"),
+            NetProfileKind::Unknown
+        );
+    }
+
+    #[test]
+    fn test_compose_split_isp_profile_key_and_idempotence() {
+        let composed = compose_isp_profile_key("as12345", NetProfileKind::MobileTether);
+        assert_eq!(composed, "as12345#mobile_tether");
+        assert_eq!(
+            split_isp_profile_key(&composed),
+            ("as12345", Some(NetProfileKind::MobileTether))
+        );
+
+        let recomposed = compose_isp_profile_key(&composed, NetProfileKind::HomeEthernet);
+        assert_eq!(recomposed, "as12345#home_ethernet");
+        assert_eq!(
+            compose_isp_profile_key(&recomposed, NetProfileKind::HomeEthernet),
+            recomposed
+        );
+
+        let sanitized = compose_isp_profile_key("AS64500 My/ISP!", NetProfileKind::HomeWifi);
+        assert_eq!(sanitized, "AS64500_My_ISP#home_wifi");
+
+        assert_eq!(
+            split_isp_profile_key("AS64500_Legacy"),
+            ("AS64500_Legacy", None)
+        );
+        assert_eq!(
+            split_isp_profile_key("AS64500#cellular"),
+            ("AS64500", Some(NetProfileKind::Cellular))
+        );
+        assert_eq!(
+            NetProfileKind::from_str_lossy("VPN_TUNNEL"),
+            NetProfileKind::VpnTunnel
+        );
+        assert_eq!(
+            NetProfileKind::from_str_lossy("something_else"),
+            NetProfileKind::Unknown
+        );
+    }
+
+    #[test]
+    fn test_invalidate_isp_cache_clears_cached_entry() {
+        store_cached_isp_key("AS64500_Cached_Test");
+        assert_eq!(get_cached_isp_key().as_deref(), Some("AS64500_Cached_Test"));
+        invalidate_isp_cache();
+        assert_eq!(get_cached_isp_key(), None);
     }
 }

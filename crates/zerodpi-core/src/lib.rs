@@ -23,7 +23,10 @@ pub use evolve::{
     run_evolution_with_progress, run_evolution_with_seeds, select_canary_targets,
     tournament_select,
 };
-pub use isp::{detect_isp_key, detect_isp_key_for_config};
+pub use isp::{
+    NetProfileKind, classify_adapter_profile, compose_isp_profile_key, detect_isp_key,
+    detect_isp_key_for_config, invalidate_isp_cache, split_isp_profile_key,
+};
 pub use logging::{AuditLogger, MemoryStats, current_memory_stats};
 pub use probe::{
     AggregatedProbeResult, ClientHelloOutcome, DomainReport, DomainStatus, DpiFingerprint, DpiType,

@@ -12,8 +12,8 @@ use anyhow::{Result, bail};
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvolutionProgressEvent,
     ReportContext, ScanProgressEvent, TargetsConfig, append_local_youtube_ggc_targets,
-    atomic_write, detect_isp_key_for_config, generate_html_report, run_evolution_with_progress,
-    run_scan_with_progress, set_hub_auto_report,
+    atomic_write, generate_html_report, run_evolution_with_progress, run_scan_with_progress,
+    set_hub_auto_report,
 };
 use zerodpi_dns::{
     DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
@@ -33,6 +33,7 @@ use crate::progress::{
 };
 use crate::updater::{self, RELEASES_LATEST_URL, UpdateStatus};
 use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use crate::win::net_watch::resolve_isp_profile_key;
 use crate::win::process::{elevate_self_runas, find_running_processes, is_elevated_admin};
 use crate::win::scm::{
     START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_SERVICE_NAME, delete_service,
@@ -421,7 +422,7 @@ fn print_status_banner(
         .and_then(|store| {
             let isp_key = resolve_preferred_isp_sync(&store);
             store
-                .top_strategies(&isp_key, 1)
+                .top_strategies_for_profile(&isp_key, 1)
                 .ok()
                 .and_then(|v| v.into_iter().next())
                 .map(|r| {
@@ -697,8 +698,8 @@ async fn handle_guided_evolve(
     )
     .await?;
 
-    let isp_key = detect_isp_key_for_config(&app_cfg.storage, None).await;
-    if let Ok(top) = store.top_strategies(&isp_key, 1)
+    let isp_key = resolve_isp_profile_key(&app_cfg.storage, None).await;
+    if let Ok(top) = store.top_strategies_for_profile(&isp_key, 1)
         && let Some(best) = top.first()
     {
         let hash12: String = best.genome_hash.chars().take(12).collect();
@@ -786,14 +787,14 @@ async fn resolve_preferred_isp(store: &CacheStore, app_cfg: &AppConfig) -> Strin
     {
         return "dryrun-sim".to_string();
     }
-    detect_isp_key_for_config(&app_cfg.storage, None).await
+    resolve_isp_profile_key(&app_cfg.storage, None).await
 }
 
 async fn handle_pick_and_apply(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
     let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
     let isp_key = resolve_preferred_isp(&store, app_cfg).await;
 
-    let top5 = store.top_strategies(&isp_key, 5)?;
+    let top5 = store.top_strategies_for_profile(&isp_key, 5)?;
     let (chosen_name, hash12) = if top5.is_empty() {
         let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
         let preview: Vec<_> = lib.genomes.into_iter().take(10).collect();
@@ -1056,7 +1057,7 @@ async fn handle_report_and_open(app_cfg: &AppConfig, audit: &AuditLogger) -> Res
     );
     println!("Отчёт сохранён: {}", out.display());
     if app_cfg.hub.auto_report
-        && let Ok(top) = store.top_strategies(&isp_key, 1)
+        && let Ok(top) = store.top_strategies_for_profile(&isp_key, 1)
         && let Some(best) = top.first()
         && !best.report.domains.is_empty()
     {

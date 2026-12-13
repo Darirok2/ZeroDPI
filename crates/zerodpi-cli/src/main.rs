@@ -1273,6 +1273,11 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
                     needs_tunnel: Vec::new(),
                     invalid_policy: true,
                     network_down: false,
+                    avg_throughput_mbps: None,
+                    throughput_penalty: 0.0,
+                    broken_ipv6_detected: false,
+                    whitelist_suspected: false,
+                    diagnosis_summary: Vec::new(),
                 };
             }
         }
@@ -1346,6 +1351,11 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
                     needs_tunnel: Vec::new(),
                     invalid_policy: true,
                     network_down: false,
+                    avg_throughput_mbps: None,
+                    throughput_penalty: 0.0,
+                    broken_ipv6_detected: false,
+                    whitelist_suspected: false,
+                    diagnosis_summary: Vec::new(),
                 });
             }
         }
@@ -1997,16 +2007,43 @@ pub(crate) fn print_scan_report(report: &ScanReport, cfg: &AppConfig, repeats: u
     }
 
     println!();
-    println!(
-        "Fitness: {:.4} (success_ratio={:.3}, latency_penalty={:.4}, complexity_penalty={:.4})",
-        report.fitness, report.raw_success_ratio, report.latency_penalty, report.complexity_penalty
-    );
-
-    if report.needs_tunnel.is_empty() {
-        println!("Needs Tunnel (IP-block / unreachable): none detected");
+    if let Some(mbps) = report.avg_throughput_mbps {
+        println!(
+            "Fitness: {:.4} (success_ratio={:.3}, latency_penalty={:.4}, complexity_penalty={:.4}, speed={:.2} Mbps, speed_penalty={:.4})",
+            report.fitness,
+            report.raw_success_ratio,
+            report.latency_penalty,
+            report.complexity_penalty,
+            mbps,
+            report.throughput_penalty
+        );
     } else {
         println!(
-            "Needs Tunnel (IP-block / unreachable, DPI tricks will not help): {}",
+            "Fitness: {:.4} (success_ratio={:.3}, latency_penalty={:.4}, complexity_penalty={:.4})",
+            report.fitness,
+            report.raw_success_ratio,
+            report.latency_penalty,
+            report.complexity_penalty
+        );
+    }
+
+    if report.broken_ipv6_detected {
+        println!("Diagnosis: broken IPv6 detected on ISP line (fell back to IPv4)");
+    }
+    if report.whitelist_suspected {
+        println!(
+            "Diagnosis: whitelist mode suspected (Cloudflare unreachable while domestic control reachable)"
+        );
+    }
+    for note in &report.diagnosis_summary {
+        println!("Diagnosis: {note}");
+    }
+
+    if report.needs_tunnel.is_empty() {
+        println!("Needs Tunnel (IP-block): none detected");
+    } else {
+        println!(
+            "Needs Tunnel (IP-block, DPI tricks will not help): {}",
             report.needs_tunnel.join(", ")
         );
     }
@@ -2502,16 +2539,38 @@ pub(crate) async fn run_test_domain_command(
         println!();
         match d.status {
             zerodpi_core::DomainStatus::Ok => {
-                println!("[Вердикт] {host} открывается стабильно (прямой обход/сеть ОК).");
-            }
-            zerodpi_core::DomainStatus::NeedsTunnel => {
                 println!(
-                    "[Вердикт] {host} недоступен напрямую (жёсткий IP-блок / недоступен). DPI-обход не поможет — добавьте домен в Happ / VPN (`zerodpi export-tunnel`)."
+                    "[Вердикт] {host} открывается стабильно ({}).",
+                    d.status.diagnosis_ru()
+                );
+            }
+            zerodpi_core::DomainStatus::IpBlocked | zerodpi_core::DomainStatus::NeedsTunnel => {
+                println!(
+                    "[Вердикт] {host}: {}. DPI-обход не поможет — добавьте домен в Happ / VPN (`zerodpi export-tunnel`).",
+                    d.status.diagnosis_ru()
+                );
+            }
+            zerodpi_core::DomainStatus::WhitelistSuspected => {
+                println!(
+                    "[Вердикт] {host}: {} — внешний релей также недоступен.",
+                    d.status.diagnosis_ru()
+                );
+            }
+            zerodpi_core::DomainStatus::DnsError
+            | zerodpi_core::DomainStatus::DnsSpoofed
+            | zerodpi_core::DomainStatus::ConnRefused
+            | zerodpi_core::DomainStatus::BrokenIpv6
+            | zerodpi_core::DomainStatus::MtuBlackhole => {
+                println!(
+                    "[Вердикт] {host}: {} ({}).",
+                    d.status.diagnosis_ru(),
+                    d.status.label()
                 );
             }
             _ => {
                 println!(
-                    "[Вердикт] На {host} обнаружена блокировка DPI ({}). Добавьте домен в `lists\\list-general-user.txt` (пункт [D] -> [3] в меню) или запустите `zerodpi evolve`.",
+                    "[Вердикт] На {host}: {} ({}). Добавьте домен в `lists\\list-general-user.txt` (пункт [D] -> [3] в меню) или запустите `zerodpi evolve`.",
+                    d.status.diagnosis_ru(),
                     d.status.label()
                 );
             }

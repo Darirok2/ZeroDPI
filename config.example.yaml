@@ -22,6 +22,8 @@ probe:
 fitness:
   latency_penalty_per_sec: 0.05
   complexity_penalty_per_unit: 0.002
+  slow_throughput_penalty_max: 0.15
+  min_good_throughput_mbps: 2.0
 
 safety:
   game_filter_locked_port: 12

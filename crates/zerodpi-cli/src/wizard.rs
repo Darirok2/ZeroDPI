@@ -541,26 +541,61 @@ fn print_menu(auto_report: bool) {
 }
 
 fn print_friendly_scan_hint(report: &zerodpi_core::ScanReport) {
-    let blocked: Vec<&str> = report
+    let dpi_blocked: Vec<&str> = report
         .domains
         .iter()
-        .filter(|d| !matches!(d.status, DomainStatus::Ok | DomainStatus::NeedsTunnel))
+        .filter(|d| {
+            matches!(
+                d.status,
+                DomainStatus::DpiBlocked | DomainStatus::Freeze16Kb | DomainStatus::PartialBypass
+            )
+        })
         .map(|d| d.host.as_str())
+        .collect();
+    let other_issues: Vec<(&str, &str)> = report
+        .domains
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.status,
+                DomainStatus::DnsError
+                    | DomainStatus::DnsSpoofed
+                    | DomainStatus::ConnRefused
+                    | DomainStatus::BrokenIpv6
+                    | DomainStatus::MtuBlackhole
+                    | DomainStatus::WhitelistSuspected
+            )
+        })
+        .map(|d| (d.host.as_str(), d.status.diagnosis_ru()))
         .collect();
 
     println!();
-    if blocked.is_empty() && report.needs_tunnel.is_empty() {
+    if let Some(mbps) = report.avg_throughput_mbps {
+        println!("[Скорость] Средняя измеренная скорость загрузки: {mbps:.2} Мбит/с");
+    }
+    if report.broken_ipv6_detected {
+        println!("[IPv6] Обнаружен сломанный IPv6 у провайдера — трафик переключён на IPv4.");
+    }
+    if report.whitelist_suspected {
+        println!(
+            "[Внимание] Подозрение на режим белых списков: Cloudflare и зарубежные узлы недоступны (релей WS не поможет)."
+        );
+    }
+    if dpi_blocked.is_empty() && other_issues.is_empty() && report.needs_tunnel.is_empty() {
         println!("[Итог] Все проверенные домены открываются стабильно.");
     } else {
-        if !blocked.is_empty() {
+        if !dpi_blocked.is_empty() {
             println!(
                 "[Итог] Проблемы DPI обнаружены на: {}. Рекомендуется пункт [2] (Автоподбор).",
-                blocked.join(", ")
+                dpi_blocked.join(", ")
             );
+        }
+        for (host, reason) in other_issues {
+            println!("[Диагноз] {host}: {reason}");
         }
         if !report.needs_tunnel.is_empty() {
             println!(
-                "[Внимание] Эти домены заблокированы по IP (DPI-обход не поможет, нужен VPN): {}",
+                "[Внимание] Эти домены заблокированы по IP (DPI-обход не поможет, нужен релей/VPN): {}",
                 report.needs_tunnel.join(", ")
             );
         }

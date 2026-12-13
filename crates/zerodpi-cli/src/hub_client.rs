@@ -618,10 +618,12 @@ pub(crate) fn compute_hub_group_flags(rep: &ScanReport) -> (bool, bool, bool, bo
         if matched.is_empty() {
             return true;
         }
-        if matched
-            .iter()
-            .all(|d| matches!(d.status, DomainStatus::Ok | DomainStatus::NeedsTunnel))
-        {
+        if matched.iter().all(|d| {
+            matches!(
+                d.status,
+                DomainStatus::Ok | DomainStatus::NeedsTunnel | DomainStatus::IpBlocked
+            )
+        }) {
             return true;
         }
         let avg = matched.iter().map(|d| d.domain_score).sum::<f64>() / matched.len() as f64;
@@ -1073,6 +1075,7 @@ mod tests {
             probes: vec![],
             domain_score: score,
             median_latency_ms: 100,
+            throughput_mbps: None,
         };
         let make_rep = |domains: Vec<DomainReport>| ScanReport {
             timestamp: String::new(),
@@ -1086,6 +1089,11 @@ mod tests {
             needs_tunnel: vec![],
             invalid_policy: false,
             network_down: false,
+            avg_throughput_mbps: None,
+            throughput_penalty: 0.0,
+            broken_ipv6_detected: false,
+            whitelist_suspected: false,
+            diagnosis_summary: vec![],
         };
 
         // 1 slight partial among several OKs in YT GGC passes (>= 0.85 avg and >= 0.65 each),

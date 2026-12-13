@@ -316,11 +316,13 @@ fn eval_h2_bulk_verdict(bp: Option<&BranchPolicy>, bulk_64kb: bool, host: &str) 
     if !bulk_64kb {
         return ProbeVerdict::Ok;
     }
-    // Against 16KB freeze: Wssize / InboundRstShield / Hostfakesplit+Fake / TlsRecordSplit / Multisplit+seqovl
+    // Against 16KB freeze: Wssize / YoutubeWs / StreamThrottleBypass / InboundRstShield / Hostfakesplit+Fake / TlsRecordSplit / Multisplit+seqovl
     let defeats_16kb = b.actions.iter().any(|a| {
         matches!(
             a,
             DesyncAction::Wssize { .. }
+                | DesyncAction::YoutubeWs { .. }
+                | DesyncAction::StreamThrottleBypass { .. }
                 | DesyncAction::InboundRstShield
                 | DesyncAction::TlsRecordSplit
                 | DesyncAction::Hostfakesplit
@@ -826,14 +828,30 @@ fn mutate_branch(
                 next_actions.push(DesyncAction::InboundRstShield);
             }
             if (fp.is_some_and(|f| f.resets_on_16kb) || rng.gen_bool(0.4))
-                && !next_actions
-                    .iter()
-                    .any(|a| matches!(a, DesyncAction::Wssize { .. }))
+                && !next_actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        DesyncAction::Wssize { .. }
+                            | DesyncAction::YoutubeWs { .. }
+                            | DesyncAction::StreamThrottleBypass { .. }
+                    )
+                })
             {
-                next_actions.push(DesyncAction::Wssize {
-                    window: if rng.gen_bool(0.5) { 1024 } else { 512 },
-                    scale: 0,
-                });
+                match rng.gen_range(3) {
+                    0 => next_actions.push(DesyncAction::YoutubeWs {
+                        window: if rng.gen_bool(0.5) { 1 } else { 2 },
+                        scale: 6,
+                        cutoff_pkts: 4,
+                    }),
+                    1 => next_actions.push(DesyncAction::StreamThrottleBypass {
+                        max_segment: if rng.gen_bool(0.5) { 1024 } else { 1200 },
+                        cutoff_bytes: 65_536,
+                    }),
+                    _ => next_actions.push(DesyncAction::Wssize {
+                        window: if rng.gen_bool(0.5) { 1024 } else { 512 },
+                        scale: 0,
+                    }),
+                }
             }
             bp.actions = next_actions;
         }

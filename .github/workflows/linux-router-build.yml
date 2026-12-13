@@ -1,0 +1,104 @@
+name: Linux Router Build (NFQUEUE + musl)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+    paths:
+      - 'crates/zerodpi-linux/**'
+      - '.github/workflows/linux-router-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Note: Stock closed-firmware consumer routers (e.g. TP-Link Archer C6 v4.0) are not
+# hardware-supported by zerodpi-linux; use PC LAN Proxy (Z-912) or Android (Z-814) instead.
+
+jobs:
+  test-linux-crate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check formatting
+        run: cargo fmt -p zerodpi-linux -- --check
+      - name: Run Clippy
+        run: cargo clippy -p zerodpi-linux --all-targets --locked -- -D warnings
+      - name: Run zerodpi-linux tests
+        run: cargo test -p zerodpi-linux --locked
+
+  build-musl:
+    needs: test-linux-crate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Tier 2 musl target (OpenWrt ARM64 / modern routers)
+          - target: aarch64-unknown-linux-musl
+            toolchain: stable
+            needs_build_std: false
+          # Tier 3 musl target (Keenetic Entware / MT7621 MIPS32EL routers):
+          # requires nightly rust-src (-Z build-std) + cross musl C toolchain for ring/libc.
+          - target: mipsel-unknown-linux-musl
+            toolchain: nightly
+            needs_build_std: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install toolchain and cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.toolchain }}" = "nightly" ]; then
+            rustup toolchain install nightly --profile minimal --component rust-src
+          else
+            rustup target add "${{ matrix.target }}"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          # Install cross for C/asm musl sysroots (required by transitive ring crate on aarch64/mipsel)
+          cargo install cross --locked || true
+      - name: Build static musl binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          if [ "${{ matrix.needs_build_std }}" = "true" ]; then
+            if command -v cross >/dev/null 2>&1; then
+              cross +nightly build --release -p zerodpi-linux --target "$TARGET" \
+                -Z build-std=core,alloc,std,panic_abort --locked
+            else
+              cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
+                -Z build-std=core,alloc,std,panic_abort --locked
+            fi
+          else
+            if command -v cross >/dev/null 2>&1; then
+              cross build --release -p zerodpi-linux --target "$TARGET" --locked
+            else
+              cargo build --release -p zerodpi-linux --target "$TARGET" --locked
+            fi
+          fi
+      - name: Package router tarball and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          TARGET="${{ matrix.target }}"
+          PKG="zerodpi-linux-${TAG}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/zerodpi-linux" "dist/${PKG}/zerodpi-linux"
+          chmod +x "dist/${PKG}/zerodpi-linux"
+
+          # Generate host-side helper templates using native host build
+          cargo run --locked -p zerodpi-linux -- print-nftables --queue-num 200 > "dist/${PKG}/zerodpi.nft"
+          cargo run --locked -p zerodpi-linux -- print-init-script --target openwrt --queue-num 200 > "dist/${PKG}/openwrt-zerodpi.init"
+          cargo run --locked -p zerodpi-linux -- print-init-script --target entware --queue-num 200 > "dist/${PKG}/S99zerodpi"
+
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "SHA256SUMS-${TARGET}.txt")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zerodpi-linux-${{ matrix.target }}
+          path: |
+            dist/zerodpi-linux-*.tar.gz
+            dist/SHA256SUMS-*.txt

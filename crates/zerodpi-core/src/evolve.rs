@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use zerodpi_engine::{
     BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
     import_zapret_seeds,
@@ -17,6 +18,9 @@ use zerodpi_engine::{
 
 use crate::config::{AppConfig, InterfaceMode, TargetSpec};
 use crate::logging::AuditLogger;
+use crate::nsga2::{
+    OptimizationProfile, ParetoRankedCandidate, pick_winner_from_pareto, select_nsga2_pareto_front,
+};
 use crate::probe::fingerprint::{DpiFingerprint, DpiType};
 use crate::probe::model::{
     AggregatedProbeResult, DomainReport, DomainStatus, ProbeProtocol, ProbeVerdict, ScanReport,
@@ -1030,7 +1034,7 @@ pub fn repair_branch(bp: &mut BranchPolicy) {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationStat {
     pub generation: usize,
     pub best_fitness: f64,
@@ -1040,7 +1044,7 @@ pub struct GenerationStat {
     pub new_evals: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvolutionSummary {
     pub isp_key: String,
     pub generations_run: usize,
@@ -1050,6 +1054,17 @@ pub struct EvolutionSummary {
     pub history: Vec<GenerationStat>,
     pub top5: Vec<RankedStrategy>,
     pub needs_tunnel: Vec<String>,
+    #[serde(default)]
+    pub pareto_front: Vec<ParetoRankedCandidate>,
+}
+
+/// Selects the winning [`RankedStrategy`] from `summary` for the requested
+/// [`OptimizationProfile`], falling back to `summary.top5.first()` when `pareto_front` is empty.
+pub fn pick_winner_for_profile(
+    summary: &EvolutionSummary,
+    profile: OptimizationProfile,
+) -> Option<&RankedStrategy> {
+    pick_winner_from_pareto(&summary.pareto_front, profile).or_else(|| summary.top5.first())
 }
 
 #[derive(Debug, Clone)]
@@ -2205,7 +2220,7 @@ pub fn run_evolution_with_seeds(
             }
         }
     }
-    let mut top5 = select_diverse_top5(pool);
+    let mut top5 = select_diverse_top5(pool.clone());
     if eval_source == EvalSource::Live && !early_stopped && !cancel_check.is_some_and(|f| f()) {
         verify_top_finalists(
             targets,
@@ -2217,7 +2232,16 @@ pub fn run_evolution_with_seeds(
             audit,
             cancel_check,
         )?;
+        for verified in &top5 {
+            if let Some(entry) = pool
+                .iter_mut()
+                .find(|p| p.genome_hash == verified.genome_hash)
+            {
+                *entry = verified.clone();
+            }
+        }
     }
+    let pareto_front = select_nsga2_pareto_front(&pool, 8, OptimizationProfile::Balanced);
     let needs_tunnel = top5
         .first()
         .map(|t| t.report.needs_tunnel.clone())
@@ -2250,6 +2274,7 @@ pub fn run_evolution_with_seeds(
         history,
         top5,
         needs_tunnel,
+        pareto_front,
     })
 }
 

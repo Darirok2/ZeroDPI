@@ -7,6 +7,7 @@ pub mod config;
 pub mod evolve;
 pub mod isp;
 pub mod logging;
+pub mod nsga2;
 pub mod probe;
 pub mod report;
 pub mod store;
@@ -26,15 +27,20 @@ pub use evolve::{
     StrategyEvaluator, assemble_cooperative_super_genome, branch_for_domain_report,
     build_initial_population, build_initial_population_with_fingerprint,
     build_initial_population_with_seeds, classify_strategy_niche, crossover_genomes, mutate_genome,
-    mutate_genome_with_fingerprint, repair_branch, run_evolution, run_evolution_with_fingerprint,
-    run_evolution_with_progress, run_evolution_with_seeds, score_branch_on_report,
-    select_canary_targets, tournament_select,
+    mutate_genome_with_fingerprint, pick_winner_for_profile, repair_branch, run_evolution,
+    run_evolution_with_fingerprint, run_evolution_with_progress, run_evolution_with_seeds,
+    score_branch_on_report, select_canary_targets, tournament_select,
 };
 pub use isp::{
     NetProfileKind, classify_adapter_profile, compose_isp_profile_key, detect_isp_key,
     detect_isp_key_for_config, invalidate_isp_cache, split_isp_profile_key,
 };
 pub use logging::{AuditLogger, MemoryStats, current_memory_stats};
+pub use nsga2::{
+    ObjectivePoint, OptimizationProfile, ParetoRankedCandidate, crowding_distance, dominates,
+    extract_objectives, fast_non_dominated_sort, pick_winner_from_pareto,
+    select_nsga2_pareto_front,
+};
 pub use probe::{
     AggregatedProbeResult, ClientHelloOutcome, DomainReport, DomainStatus, DpiFingerprint, DpiType,
     FingerprintObservations, ProbeProtocol, ProbeVerdict, ScanProgressEvent, ScanReport,

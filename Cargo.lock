@@ -1217,6 +1217,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerodpi-edge"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
+ "zerodpi-core",
+]
+
+[[package]]
 name = "zerodpi-engine"
 version = "0.4.2"
 dependencies = [

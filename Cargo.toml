@@ -6,6 +6,7 @@ members = [
     "crates/zerodpi-cli",
     "crates/zerodpi-tgproxy",
     "crates/zerodpi-dns",
+    "crates/zerodpi-edge",
 ]
 
 [workspace.package]

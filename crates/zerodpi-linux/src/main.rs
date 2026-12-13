@@ -1,3 +1,9 @@
-fn main() {
-    println!("zerodpi-linux {}", zerodpi_linux::crate_version());
+use anyhow::Result;
+use clap::Parser;
+use zerodpi_linux::{Cli, run_cli};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    run_cli(cli).await
 }

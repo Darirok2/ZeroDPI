@@ -9,8 +9,10 @@ pub mod isp;
 pub mod logging;
 pub mod nsga2;
 pub mod probe;
+pub mod qr;
 pub mod report;
 pub mod store;
+pub mod sync_bundle;
 
 pub use bandit::{
     BanditArmStats, BanditSelection, TimeOfDayBucket, compute_bandit_reward, sample_beta,
@@ -50,5 +52,10 @@ pub use probe::{
     extract_googlevideo_hosts_from_html, probe_dpi_fingerprint, probe_evaluator_fooling,
     probe_evaluator_fooling_on_targets, run_scan, run_scan_with_progress,
 };
+pub use qr::{QrEcLevel, QrMatrix, encode_qr, render_qr_svg, render_qr_terminal};
 pub use report::{ReportContext, generate_html_report};
 pub use store::{CacheStore, CachedEvaluation, EvalSource, RankedStrategy, WatchSample};
+pub use sync_bundle::{
+    SYNC_CODE_PREFIX, SyncBundleV1, SyncRelayEndpoint, SyncTgProxyConfig, decode_sync_code,
+    encode_sync_code,
+};

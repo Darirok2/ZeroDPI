@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZeroDPI Quick Bypass</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <div class="brand">
+        <span class="title">ZeroDPI</span>
+        <span class="subtitle">Quick Bypass</span>
+      </div>
+      <div id="traffic-badge" class="badge badge-red" title="Состояние службы ZeroDPI">
+        <span class="dot"></span>
+        <span id="badge-text">Offline</span>
+      </div>
+    </header>
+
+    <section class="card status-card">
+      <div class="row">
+        <span class="label">Стратегия</span>
+        <span id="strategy-name" class="value mono">—</span>
+      </div>
+      <div class="row">
+        <span class="label">Desync / Reflex</span>
+        <span id="stats-summary" class="value mono">0 / 0</span>
+      </div>
+    </section>
+
+    <section class="card domain-card">
+      <div class="label">Текущий домен</div>
+      <div id="active-domain" class="domain-value mono">Не определён</div>
+      <div class="actions">
+        <button id="btn-bypass" class="btn btn-primary" type="button" disabled>
+          Сайт не грузится — добавить в обход
+        </button>
+        <div class="actions-secondary">
+          <button id="btn-exclude" class="btn btn-secondary" type="button" disabled>
+            Исключить
+          </button>
+          <button id="btn-reload" class="btn btn-secondary" type="button">
+            Обновить списки
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <div id="feedback" class="feedback" role="status" aria-live="polite"></div>
+
+    <details id="settings-panel" class="card settings-card">
+      <summary class="settings-summary">Подключение к zerodpi-tray (127.0.0.1)</summary>
+      <div class="settings-body">
+        <label class="field-label" for="bridge-url">Локальный адрес</label>
+        <input id="bridge-url" class="input mono" type="url" value="http://127.0.0.1:18499" spellcheck="false" />
+
+        <label class="field-label" for="bearer-token">Bearer Token</label>
+        <input id="bearer-token" class="input mono" type="password" placeholder="Вставьте 64-символьный токен" autocomplete="off" spellcheck="false" />
+
+        <button id="btn-save-settings" class="btn btn-secondary" type="button">
+          Сохранить токен
+        </button>
+      </div>
+    </details>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

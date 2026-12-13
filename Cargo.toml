@@ -8,6 +8,7 @@ members = [
     "crates/zerodpi-dns",
     "crates/zerodpi-edge",
     "crates/zerodpi-router",
+    "crates/zerodpi-tray",
 ]
 
 [workspace.package]

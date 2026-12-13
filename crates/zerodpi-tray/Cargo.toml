@@ -1,0 +1,27 @@
+[package]
+name = "zerodpi-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "zerodpi_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zerodpi-tray"
+path = "src/main.rs"
+
+[dependencies]
+zerodpi-engine = { path = "../zerodpi-engine" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ring.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

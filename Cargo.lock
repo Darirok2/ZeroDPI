@@ -1276,6 +1276,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerodpi-tray"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.59.0",
+ "zerodpi-engine",
+]
+
+[[package]]
 name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

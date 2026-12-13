@@ -33,6 +33,7 @@ use crate::progress::{
 };
 use crate::updater::{self, RELEASES_LATEST_URL, UpdateStatus};
 use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use crate::win::ipc_pipe::{IpcResponse, request_service_reload};
 use crate::win::net_watch::resolve_isp_profile_key;
 use crate::win::process::{elevate_self_runas, find_running_processes, is_elevated_admin};
 use crate::win::scm::{
@@ -44,7 +45,8 @@ use crate::win::uri::register_zerodpi_uri_scheme_hkcu;
 use crate::{
     clean_domain_and_port, current_active_strategy_pair, print_dc_probe_table,
     print_evolution_summary, print_scan_report, run_apply_command, run_doctor_command,
-    run_export_tunnel_command, run_live_evolution, run_test_domain_command,
+    run_export_tunnel_command, run_live_evolution, run_relay_cli, run_reload_cli, run_stats_cli,
+    run_test_domain_command,
 };
 
 pub async fn run_wizard(
@@ -1334,8 +1336,11 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
         println!("  [5] Экспорт заблокированных по IP (needs_tunnel) для Happ / sing-box");
         println!("  [6] Зарегистрировать ссылки zerodpi://import/... в Windows");
         println!("  [7] Локальный DoH/DoT DNS-резолвер (очистка Type 65 / ECH)");
+        println!("  [8] Живая статистика службы (zerodpi stats)");
+        println!("  [9] Hot-reload списков без перезапуска службы (zerodpi reload)");
+        println!("  [10] Relay / LAN Proxy для IpBlocked и раздачи в Wi-Fi (zerodpi relay)");
         println!("  [0] Назад в главное меню");
-        let sub = prompt_line("Выбор [0-7]: ")?;
+        let sub = prompt_line("Выбор [0-10]: ")?;
         match sub.trim() {
             "0" | "" => break,
             "1" => run_doctor_command(app_cfg, audit).await?,
@@ -1353,9 +1358,19 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                         "list-general-user.txt",
                         &dom,
                     )? {
-                        true => println!(
-                            "[OK] Домен добавлен. При следующем запуске/перезапуске службы будет обходиться."
-                        ),
+                        true => {
+                            if let Ok(IpcResponse::Reloaded { generation, .. }) =
+                                request_service_reload(None)
+                            {
+                                println!(
+                                    "[OK] Домен добавлен и списки службы обновлены на лету (поколение #{generation})."
+                                );
+                            } else {
+                                println!(
+                                    "[OK] Домен добавлен. При следующем запуске/перезапуске службы будет обходиться."
+                                );
+                            }
+                        }
                         false => println!("[INFO] Этот домен уже есть в списке."),
                     }
                 }
@@ -1368,7 +1383,17 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                         "list-exclude-user.txt",
                         &dom,
                     )? {
-                        true => println!("[OK] Домен добавлен в исключения."),
+                        true => {
+                            if let Ok(IpcResponse::Reloaded { generation, .. }) =
+                                request_service_reload(None)
+                            {
+                                println!(
+                                    "[OK] Домен добавлен в исключения и применён на лету (поколение #{generation})."
+                                );
+                            } else {
+                                println!("[OK] Домен добавлен в исключения.");
+                            }
+                        }
                         false => println!("[INFO] Этот домен уже есть в исключениях."),
                     }
                 }
@@ -1392,6 +1417,67 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
             }
             "7" => {
                 start_interactive_dns_proxy(audit).await?;
+            }
+            "8" => {
+                if let Err(err) = run_stats_cli(None, false) {
+                    println!("[INFO] {err}");
+                }
+            }
+            "9" => {
+                if let Err(err) = run_reload_cli(None, false, audit) {
+                    println!("[INFO] {err}");
+                }
+            }
+            "10" => {
+                let lan_in =
+                    prompt_line("Разрешить подключения из локальной Wi-Fi сети (--lan)? [Y/n]: ")?;
+                let lan_mode = parse_yes_no(&lan_in, true);
+                let default_listen = if lan_mode {
+                    "0.0.0.0:1088"
+                } else {
+                    "127.0.0.1:1088"
+                };
+                let listen_in =
+                    prompt_line(&format!("Адрес SOCKS5/HTTP [Enter={default_listen}]: "))?;
+                let listen = if listen_in.trim().is_empty() {
+                    default_listen.to_string()
+                } else {
+                    listen_in.trim().to_string()
+                };
+                let relay_in =
+                    prompt_line("URL релея (wss://..., Enter=только прямой LAN bypass): ")?;
+                let fallback_in =
+                    prompt_line("Резервный URL релея вне Cloudflare (wss://..., Enter=нет): ")?;
+                let relay_url = if relay_in.trim().is_empty() {
+                    None
+                } else {
+                    Some(relay_in.trim().to_string())
+                };
+                let fallback_url = if fallback_in.trim().is_empty() {
+                    None
+                } else {
+                    Some(fallback_in.trim().to_string())
+                };
+                if let Err(err) = run_relay_cli(
+                    app_cfg,
+                    None,
+                    &listen,
+                    relay_url.as_deref(),
+                    fallback_url.as_deref(),
+                    None,
+                    None,
+                    &[],
+                    lan_mode,
+                    None,
+                    None,
+                    true,
+                    false,
+                    audit,
+                )
+                .await
+                {
+                    println!("[INFO] {err}");
+                }
             }
             other => println!("Неизвестный пункт '{other}'."),
         }
@@ -1501,6 +1587,8 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi fingerprint [--timeout-ms 5000] [--json]\n\
      zerodpi tg-proxy [--listen 127.0.0.1:1080] [--relay wss://...] [--check-dcs] [--no-split] [--json]\n\
      zerodpi dns-proxy [--listen 127.0.0.1:5353] [--upstream cloudflare-doh,google-doh] [--allow-type65] [--flush-cache]\n\
+     zerodpi relay [--listen 127.0.0.1:1088] [--relay-url wss://...] [--fallback-url wss://...] [--lan]\n\
+     zerodpi stats [--json] | zerodpi reload [--json]\n\
      zerodpi test <domain> [--repeats 2]\n\
      zerodpi doctor\n\
      zerodpi export-tunnel [--format happ|singbox|txt] [-o file]\n\
@@ -1598,6 +1686,9 @@ mod tests {
             "fingerprint",
             "tg-proxy",
             "dns-proxy",
+            "relay",
+            "stats",
+            "reload",
             "test",
             "doctor",
             "export-tunnel",

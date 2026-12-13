@@ -1173,6 +1173,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "zerodpi-core",
  "zerodpi-dns",
+ "zerodpi-edge",
  "zerodpi-engine",
  "zerodpi-tgproxy",
 ]

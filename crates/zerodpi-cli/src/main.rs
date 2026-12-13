@@ -30,6 +30,10 @@ use zerodpi_core::{
 use zerodpi_dns::{
     DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
 };
+use zerodpi_edge::{
+    EdgeProxyConfig, EdgeProxyServer, RelayEndpoint, RelayEndpointKind, WHITELIST_RELAY_WARNING,
+    build_relay_plan_from_scan,
+};
 use zerodpi_engine::conntrack::ConntrackTable;
 use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
 use zerodpi_engine::packet::{
@@ -47,6 +51,7 @@ use zerodpi_tgproxy::{
 
 use backup::{create_backup, execute_rollback, restore_original_zapret_config_only};
 use watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use win::ipc_pipe::{IpcResponse, query_service_stats, request_service_reload};
 use win::net_watch::{detect_active_network_snapshot, resolve_isp_profile_key};
 use win::process::{is_elevated_admin, wait_for_games_to_exit};
 use win::scm::{
@@ -372,6 +377,49 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Query live packet/reflex/RAM/CPU telemetry from the running ZeroDPI service via named pipe
+    Stats {
+        #[arg(long)]
+        pipe: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hot-reload hostlists and active policy in the running ZeroDPI service without restart
+    Reload {
+        #[arg(long)]
+        pipe: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Edge WebSocket relay (strictly for confirmed IpBlocked/NeedsTunnel hosts) + optional LAN Proxy
+    Relay {
+        #[arg(long, default_value = "127.0.0.1:1088")]
+        listen: String,
+        #[arg(long)]
+        relay_url: Option<String>,
+        #[arg(long)]
+        fallback_url: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        fallback_token: Option<String>,
+        #[arg(long)]
+        host: Vec<String>,
+        #[arg(long)]
+        lan: bool,
+        #[arg(long)]
+        lan_user: Option<String>,
+        #[arg(long)]
+        lan_pass: Option<String>,
+        #[arg(long)]
+        no_direct_passthrough: bool,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
         #[arg(long)]
@@ -556,6 +604,9 @@ async fn main() -> Result<()> {
         Commands::TgProxy { .. } => "tg-proxy",
         Commands::Fingerprint { .. } => "fingerprint",
         Commands::DnsProxy { .. } => "dns-proxy",
+        Commands::Stats { .. } => "stats",
+        Commands::Reload { .. } => "reload",
+        Commands::Relay { .. } => "relay",
         Commands::Watchdog { .. } => "watchdog",
     };
 
@@ -1142,6 +1193,46 @@ async fn main() -> Result<()> {
             json,
         } => {
             run_dns_proxy_cli(&listen, &upstream, !allow_type65, flush_cache, json, &audit).await?;
+        }
+        Commands::Stats { pipe, json } => {
+            run_stats_cli(pipe.as_deref(), json)?;
+        }
+        Commands::Reload { pipe, json } => {
+            run_reload_cli(pipe.as_deref(), json, &audit)?;
+        }
+        Commands::Relay {
+            listen,
+            relay_url,
+            fallback_url,
+            token,
+            fallback_token,
+            host,
+            lan,
+            lan_user,
+            lan_pass,
+            no_direct_passthrough,
+            config,
+            db,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_relay_cli(
+                &app_cfg,
+                db.as_deref(),
+                &listen,
+                relay_url.as_deref(),
+                fallback_url.as_deref(),
+                token.as_deref(),
+                fallback_token.as_deref(),
+                &host,
+                lan,
+                lan_user.as_deref(),
+                lan_pass.as_deref(),
+                !no_direct_passthrough,
+                json,
+                &audit,
+            )
+            .await?;
         }
         Commands::CheckUpdate { json } => {
             let st = updater::check_for_updates(Duration::from_secs(6)).await;
@@ -3152,6 +3243,311 @@ async fn run_dns_proxy_cli(
     Ok(())
 }
 
+pub(crate) fn run_stats_cli(pipe: Option<&str>, json: bool) -> Result<()> {
+    match query_service_stats(pipe) {
+        Ok(stats) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                let d = &stats.stats;
+                println!("=== ZeroDPI Live Service Stats ===");
+                println!(
+                    "PID         : {} | Uptime: {}s",
+                    stats.pid, stats.uptime_secs
+                );
+                println!(
+                    "Стратегия   : {} ({}..., поколение #{})",
+                    stats.strategy_name,
+                    stats.genome_hash.chars().take(12).collect::<String>(),
+                    stats.policy_generation
+                );
+                println!(
+                    "Память/CPU  : RSS {:.2} МБ | Private {:.2} МБ | CPU {:.1}%",
+                    stats.memory_rss_mb, stats.memory_private_mb, stats.cpu_percent
+                );
+                println!(
+                    "Пакеты      : seen={} desynced={} passed={} emitted={}",
+                    d.packets_seen, d.packets_desynced, d.packets_passed, d.packets_emitted
+                );
+                println!(
+                    "Обход/Щиты  : rst_drop={} wssize={} yt_ws={} anti16kb={} quic={} ds_voice={} ds_udp={}",
+                    d.fake_rsts_dropped,
+                    d.wssize_clamped,
+                    d.youtube_ws_clamped,
+                    d.stream_anti16kb_applied,
+                    d.quic_desynced,
+                    d.discord_voice_desynced,
+                    d.discord_process_udp_desynced
+                );
+                println!(
+                    "Рефлекс/Игры: promoted={} hits={} protected_skips={} proc_excluded={} v6={} sub_ttl={}",
+                    d.reflex_promoted_hosts,
+                    d.reflex_hits,
+                    d.reflex_protected_skips,
+                    d.process_excluded,
+                    d.ipv6_packets_desynced,
+                    d.subnet_autottl_hits
+                );
+                println!(
+                    "Ошибки      : recv_err={} send_err={}",
+                    d.recv_errors, d.send_errors
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            bail!(
+                "Служба ZeroDPI не запущена или недоступен канал управления ({err:#}). Запустите службу от Администратора или используйте `zerodpi run-policy`."
+            );
+        }
+    }
+}
+
+pub(crate) fn run_reload_cli(pipe: Option<&str>, json: bool, audit: &AuditLogger) -> Result<()> {
+    match request_service_reload(pipe) {
+        Ok(resp) => {
+            match &resp {
+                IpcResponse::Reloaded {
+                    strategy_name,
+                    genome_hash,
+                    generation,
+                    reloaded_at_unix,
+                } => {
+                    audit.info(
+                        "ipc_reload",
+                        &format!(
+                            "strategy={strategy_name} hash={} gen={generation} ts={reloaded_at_unix}",
+                            genome_hash.chars().take(12).collect::<String>()
+                        ),
+                    );
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    } else {
+                        println!(
+                            "[OK] Списки и политика перечитаны на лету без перезапуска службы: {} ({}..., поколение #{}).",
+                            strategy_name,
+                            genome_hash.chars().take(12).collect::<String>(),
+                            generation
+                        );
+                    }
+                }
+                IpcResponse::Error { message } => {
+                    bail!("Служба отклонила hot-reload: {message}");
+                }
+                other => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&other)?);
+                    } else {
+                        println!("[INFO] Ответ службы: {other:?}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(err) => {
+            bail!(
+                "Не удалось выполнить hot-reload по каналу управления ({err:#}). Проверьте, что служба ZeroDPI запущена."
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_relay_cli(
+    app_cfg: &AppConfig,
+    db: Option<&Path>,
+    listen: &str,
+    relay_url: Option<&str>,
+    fallback_url: Option<&str>,
+    token: Option<&str>,
+    fallback_token: Option<&str>,
+    extra_hosts: &[String],
+    lan_mode: bool,
+    lan_user: Option<&str>,
+    lan_pass: Option<&str>,
+    allow_direct_passthrough: bool,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let resolved_listen = if lan_mode && listen == "127.0.0.1:1088" {
+        "0.0.0.0:1088"
+    } else {
+        listen
+    };
+    let listen_addr: std::net::SocketAddr = resolved_listen
+        .parse()
+        .with_context(|| format!("некорректный адрес --listen '{resolved_listen}'"))?;
+
+    let mut endpoints = Vec::new();
+    if let Some(url) = relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        endpoints.push(RelayEndpoint {
+            name: "primary-relay".to_string(),
+            url: url.to_string(),
+            kind: if url.to_ascii_lowercase().contains("workers.dev")
+                || url.to_ascii_lowercase().contains("cloudflare")
+            {
+                RelayEndpointKind::CloudflareWorker
+            } else {
+                RelayEndpointKind::CustomWsRelay
+            },
+            auth_token: token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+            priority: 1,
+        });
+    }
+    if let Some(url) = fallback_url.map(str::trim).filter(|s| !s.is_empty()) {
+        endpoints.push(RelayEndpoint {
+            name: "custom-fallback-relay".to_string(),
+            url: url.to_string(),
+            kind: RelayEndpointKind::CustomWsRelay,
+            auth_token: fallback_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+            priority: 2,
+        });
+    }
+    if endpoints.is_empty() && !(lan_mode && allow_direct_passthrough) {
+        bail!(
+            "Укажите --relay-url <wss://...> (и опционально --fallback-url <wss://...> для резерва вне Cloudflare), либо запускайте с --lan для раздачи локального обхода по Wi-Fi."
+        );
+    }
+
+    let db_path = db.unwrap_or(&app_cfg.storage.cache_db_path);
+    let mut plan_opt = None;
+    if let Ok(store) = CacheStore::open(db_path) {
+        let isp_key = store
+            .latest_real_isp_key()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "dryrun-sim".to_string());
+        if let Ok(top) = store.top_strategies_for_profile(&isp_key, 1)
+            && let Some(first) = top.first()
+        {
+            plan_opt = Some(build_relay_plan_from_scan(&first.report));
+        }
+    }
+
+    let mut cfg = if let Some(plan) = &plan_opt {
+        EdgeProxyConfig::from_relay_plan(listen_addr, plan, endpoints.clone())
+    } else {
+        EdgeProxyConfig {
+            listen_addr,
+            endpoints: endpoints.clone(),
+            ..Default::default()
+        }
+    };
+    cfg.lan_mode = lan_mode;
+    cfg.lan_allow_private_only = true;
+    cfg.allow_direct_passthrough = allow_direct_passthrough;
+    if let (Some(u), Some(p)) = (lan_user, lan_pass) {
+        cfg.lan_auth = Some((u.to_string(), p.to_string()));
+    }
+    for raw in extra_hosts {
+        if let Ok((host, _)) = clean_domain_and_port(raw) {
+            cfg.relay_hosts.insert(host);
+        }
+    }
+
+    if cfg.whitelist_suspected && !json {
+        println!("[WARN] {WHITELIST_RELAY_WARNING}");
+    }
+
+    let server = EdgeProxyServer::bind(cfg.clone()).await?;
+    let bound = server.local_addr()?;
+    let stats = server.stats();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode": "relay",
+                "listen": bound.to_string(),
+                "lan_mode": cfg.lan_mode,
+                "whitelist_suspected": cfg.whitelist_suspected,
+                "relay_hosts": cfg.relay_hosts,
+                "endpoints": endpoints.iter().map(|e| &e.name).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        println!("========================================================================");
+        println!("  [Relay] ZeroDPI Edge Relay & LAN Proxy (режим: relay, НЕ DPI-обход)");
+        println!("  SOCKS5/HTTP   : {bound}");
+        println!(
+            "  LAN режим     : {}",
+            if cfg.lan_mode {
+                "ВКЛ (только локальная подсеть RFC1918 / link-local)"
+            } else {
+                "ВЫКЛ (только localhost)"
+            }
+        );
+        println!(
+            "  Direct bypass : {}",
+            if cfg.allow_direct_passthrough {
+                "ВКЛ (обычные сайты напрямую через DPI-движок ПК)"
+            } else {
+                "ВЫКЛ (только relay_hosts)"
+            }
+        );
+        println!("  IpBlocked хост: {}", cfg.relay_hosts.len());
+        println!("  Релеи         : {} endpoint(ов)", cfg.endpoints.len());
+        println!("  Нажмите Ctrl+C для остановки...");
+        println!("========================================================================");
+    }
+
+    audit.info(
+        "relay",
+        &format!(
+            "started mode=relay listen={bound} lan={} hosts={} endpoints={} whitelist_suspected={}",
+            cfg.lan_mode,
+            cfg.relay_hosts.len(),
+            cfg.endpoints.len(),
+            cfg.whitelist_suspected
+        ),
+    );
+
+    let handle = tokio::spawn(async move { server.run(rx).await });
+    tokio::signal::ctrl_c().await?;
+    let _ = tx.send(true);
+    match handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(join_err) => bail!("relay task failed: {join_err}"),
+    }
+
+    let snap = stats.snapshot();
+    audit.info(
+        "relay",
+        &format!(
+            "stopped mode={} total={} relay={} fallback={} direct={} rejected_lan={} rejected_auth={} rejected_elig={} tx={} rx={}",
+            snap.route_mode,
+            snap.connections_total,
+            snap.relay_connections,
+            snap.relay_fallback_used,
+            snap.direct_passthrough_connections,
+            snap.rejected_non_lan,
+            snap.rejected_unauthorized,
+            snap.rejected_not_eligible,
+            snap.bytes_tx,
+            snap.bytes_rx
+        ),
+    );
+    if !json {
+        println!(
+            "\n[Relay] Остановлен (всего={}, relay={}, fallback={}, direct={}, rejected={}, tx={}B, rx={}B).",
+            snap.connections_total,
+            snap.relay_connections,
+            snap.relay_fallback_used,
+            snap.direct_passthrough_connections,
+            snap.rejected_non_lan + snap.rejected_unauthorized + snap.rejected_not_eligible,
+            snap.bytes_tx,
+            snap.bytes_rx
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3238,6 +3634,41 @@ mod tests {
             Some(Commands::DnsProxy {
                 flush_cache: true,
                 allow_type65: false,
+                ..
+            })
+        ));
+
+        let st = Cli::try_parse_from(["zerodpi", "stats", "--json"]).unwrap();
+        assert!(matches!(
+            st.command,
+            Some(Commands::Stats { json: true, .. })
+        ));
+
+        let rl = Cli::try_parse_from(["zerodpi", "reload", "--json"]).unwrap();
+        assert!(matches!(
+            rl.command,
+            Some(Commands::Reload { json: true, .. })
+        ));
+
+        let relay = Cli::try_parse_from([
+            "zerodpi",
+            "relay",
+            "--listen",
+            "0.0.0.0:1088",
+            "--relay-url",
+            "wss://relay.example.invalid/ws",
+            "--fallback-url",
+            "wss://backup.example.invalid/ws",
+            "--host",
+            "blocked.example.com",
+            "--lan",
+        ])
+        .unwrap();
+        assert!(matches!(
+            relay.command,
+            Some(Commands::Relay {
+                lan: true,
+                no_direct_passthrough: false,
                 ..
             })
         ));

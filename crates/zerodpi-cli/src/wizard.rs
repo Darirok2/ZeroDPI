@@ -1005,6 +1005,10 @@ async fn handle_guided_watch(
         dry_run: !is_elevated_admin(),
         isp_override: None,
         db_path: app_cfg.storage.cache_db_path.clone(),
+        profile_ttl: Duration::from_secs(hub_client::DEFAULT_HUB_PROFILE_TTL_SECS as u64),
+        probation_checks: 3,
+        probation_interval: Duration::from_secs(45),
+        lease_path: PathBuf::from("data/hub_profile_lease.json"),
     };
     run_watch_loop(app_cfg, resolved_targets, opts, audit).await
 }

@@ -11,6 +11,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use zerodpi_engine::StrategyGenome;
 
+use crate::bandit::{BanditArmStats, TimeOfDayBucket, compute_bandit_reward, update_arm_posterior};
 use crate::probe::ScanReport;
 
 const SQLITE_OK: c_int = 0;
@@ -293,6 +294,17 @@ impl CacheStore {
                  fitness REAL NOT NULL,
                  success_ratio REAL NOT NULL,
                  needs_tunnel_count INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS watch_bandit_arms (
+                 isp_key TEXT NOT NULL,
+                 time_bucket TEXT NOT NULL,
+                 genome_hash TEXT NOT NULL,
+                 alpha REAL NOT NULL,
+                 beta REAL NOT NULL,
+                 pulls INTEGER NOT NULL,
+                 avg_fitness REAL NOT NULL,
+                 updated_at_unix INTEGER NOT NULL,
+                 PRIMARY KEY (isp_key, time_bucket, genome_hash)
              );",
         )?;
         store.ensure_evaluations_source_column()?;
@@ -783,6 +795,171 @@ impl CacheStore {
         Ok(out)
     }
 
+    pub fn record_bandit_outcome(
+        &self,
+        isp_key: &str,
+        bucket: TimeOfDayBucket,
+        genome_hash: &str,
+        fitness: f64,
+        threshold: f64,
+        network_down: bool,
+    ) -> Result<Option<BanditArmStats>> {
+        let Some(reward) = compute_bandit_reward(fitness, threshold, network_down) else {
+            return Ok(None);
+        };
+        let clean_isp = isp_key.trim();
+        let clean_hash = genome_hash.trim();
+        if clean_isp.is_empty() || clean_hash.is_empty() {
+            return Ok(None);
+        }
+
+        let bucket_str = bucket.as_str();
+        let existing = {
+            let guard = self.prepare(
+                "SELECT alpha, beta, pulls, avg_fitness
+                 FROM watch_bandit_arms
+                 WHERE isp_key = ?1 AND time_bucket = ?2 AND genome_hash = ?3
+                 LIMIT 1",
+            )?;
+            self.bind_text(&guard, 1, clean_isp)?;
+            self.bind_text(&guard, 2, bucket_str)?;
+            self.bind_text(&guard, 3, clean_hash)?;
+
+            let rc = unsafe { (self.api.step)(guard.stmt) };
+            if rc == SQLITE_ROW {
+                let alpha = unsafe { (self.api.column_double)(guard.stmt, 0) };
+                let beta = unsafe { (self.api.column_double)(guard.stmt, 1) };
+                let pulls = unsafe { (self.api.column_int64)(guard.stmt, 2) }.max(0) as u64;
+                let avg_fitness = unsafe { (self.api.column_double)(guard.stmt, 3) };
+                Some((alpha, beta, pulls, avg_fitness))
+            } else if rc == SQLITE_DONE {
+                None
+            } else {
+                bail!(
+                    "sqlite3_step(record_bandit_outcome select) failed: {}",
+                    self.last_err()
+                );
+            }
+        };
+
+        let (prev_alpha, prev_beta, prev_pulls, prev_avg) = existing.unwrap_or((1.0, 1.0, 0, 0.0));
+        let (alpha, beta) = update_arm_posterior(prev_alpha, prev_beta, reward);
+        let pulls = prev_pulls.saturating_add(1);
+        let avg_fitness = if prev_pulls == 0 {
+            fitness
+        } else {
+            ((prev_avg * prev_pulls as f64) + fitness) / (pulls as f64)
+        };
+        let updated_at_unix = Utc::now().timestamp();
+
+        let upsert = self.prepare(
+            "INSERT INTO watch_bandit_arms (isp_key, time_bucket, genome_hash, alpha, beta, pulls, avg_fitness, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(isp_key, time_bucket, genome_hash) DO UPDATE SET
+                 alpha = excluded.alpha,
+                 beta = excluded.beta,
+                 pulls = excluded.pulls,
+                 avg_fitness = excluded.avg_fitness,
+                 updated_at_unix = excluded.updated_at_unix",
+        )?;
+        self.bind_text(&upsert, 1, clean_isp)?;
+        self.bind_text(&upsert, 2, bucket_str)?;
+        self.bind_text(&upsert, 3, clean_hash)?;
+        self.bind_f64(&upsert, 4, alpha)?;
+        self.bind_f64(&upsert, 5, beta)?;
+        self.bind_i64(&upsert, 6, pulls as i64)?;
+        self.bind_f64(&upsert, 7, avg_fitness)?;
+        self.bind_i64(&upsert, 8, updated_at_unix)?;
+        self.step_done(&upsert, "record_bandit_outcome")?;
+
+        Ok(Some(BanditArmStats {
+            isp_key: clean_isp.to_string(),
+            time_bucket: bucket,
+            genome_hash: clean_hash.to_string(),
+            alpha,
+            beta,
+            pulls,
+            avg_fitness,
+            updated_at_unix,
+        }))
+    }
+
+    pub fn list_bandit_arms(
+        &self,
+        isp_key: &str,
+        bucket: Option<TimeOfDayBucket>,
+    ) -> Result<Vec<BanditArmStats>> {
+        let rows = self.list_bandit_arms_exact(isp_key, bucket)?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        if let (base, Some(_)) = crate::isp::split_isp_profile_key(isp_key) {
+            return self.list_bandit_arms_exact(base, bucket);
+        }
+        Ok(rows)
+    }
+
+    fn list_bandit_arms_exact(
+        &self,
+        isp_key: &str,
+        bucket: Option<TimeOfDayBucket>,
+    ) -> Result<Vec<BanditArmStats>> {
+        let guard = match bucket {
+            Some(b) => {
+                let g = self.prepare(
+                    "SELECT isp_key, time_bucket, genome_hash, alpha, beta, pulls, avg_fitness, updated_at_unix
+                     FROM watch_bandit_arms
+                     WHERE isp_key = ?1 AND time_bucket = ?2
+                     ORDER BY pulls DESC, updated_at_unix DESC",
+                )?;
+                self.bind_text(&g, 1, isp_key)?;
+                self.bind_text(&g, 2, b.as_str())?;
+                g
+            }
+            None => {
+                let g = self.prepare(
+                    "SELECT isp_key, time_bucket, genome_hash, alpha, beta, pulls, avg_fitness, updated_at_unix
+                     FROM watch_bandit_arms
+                     WHERE isp_key = ?1
+                     ORDER BY time_bucket ASC, pulls DESC, updated_at_unix DESC",
+                )?;
+                self.bind_text(&g, 1, isp_key)?;
+                g
+            }
+        };
+
+        let mut out = Vec::new();
+        loop {
+            let rc = unsafe { (self.api.step)(guard.stmt) };
+            if rc == SQLITE_DONE {
+                break;
+            }
+            if rc != SQLITE_ROW {
+                bail!("sqlite3_step(list_bandit_arms) failed: {}", self.last_err());
+            }
+            let row_isp = self.col_text(&guard, 0)?;
+            let bucket_raw = self.col_text(&guard, 1)?;
+            let genome_hash = self.col_text(&guard, 2)?;
+            let alpha = unsafe { (self.api.column_double)(guard.stmt, 3) };
+            let beta = unsafe { (self.api.column_double)(guard.stmt, 4) };
+            let pulls = unsafe { (self.api.column_int64)(guard.stmt, 5) }.max(0) as u64;
+            let avg_fitness = unsafe { (self.api.column_double)(guard.stmt, 6) };
+            let updated_at_unix = unsafe { (self.api.column_int64)(guard.stmt, 7) };
+
+            out.push(BanditArmStats {
+                isp_key: row_isp,
+                time_bucket: TimeOfDayBucket::from_str_lossy(&bucket_raw),
+                genome_hash,
+                alpha,
+                beta,
+                pulls,
+                avg_fitness,
+                updated_at_unix,
+            });
+        }
+        Ok(out)
+    }
+
     fn exec_batch(&self, sql: &str) -> Result<()> {
         let c_sql = CString::new(sql).context("SQL contains NUL byte")?;
         let mut errmsg: *mut c_char = null_mut();
@@ -1153,5 +1330,104 @@ mod tests {
             .unwrap();
         assert_eq!(filtered_fallback.len(), 1);
         assert_eq!(filtered_fallback[0].genome.id, "g-legacy");
+    }
+
+    #[test]
+    fn test_bandit_arms_sqlite_roundtrip_bucket_isolation_and_legacy_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("cache.db");
+        let store = CacheStore::open(&db).unwrap();
+
+        // Outage must not record or mutate any arm
+        assert!(
+            store
+                .record_bandit_outcome(
+                    "as64500#home_ethernet",
+                    TimeOfDayBucket::EveningPeak,
+                    "hash_a",
+                    0.0,
+                    0.75,
+                    true,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        let a1 = store
+            .record_bandit_outcome(
+                "as64500#home_ethernet",
+                TimeOfDayBucket::EveningPeak,
+                "hash_a",
+                0.92,
+                0.75,
+                false,
+            )
+            .unwrap()
+            .expect("arm recorded");
+        assert_eq!(a1.pulls, 1);
+        assert!((a1.avg_fitness - 0.92).abs() < 1e-6);
+
+        let a2 = store
+            .record_bandit_outcome(
+                "as64500#home_ethernet",
+                TimeOfDayBucket::EveningPeak,
+                "hash_a",
+                0.88,
+                0.75,
+                false,
+            )
+            .unwrap()
+            .expect("arm updated");
+        assert_eq!(a2.pulls, 2);
+        assert!((a2.avg_fitness - 0.90).abs() < 1e-6);
+
+        // Separate bucket for same genome remains isolated
+        store
+            .record_bandit_outcome(
+                "as64500#home_ethernet",
+                TimeOfDayBucket::Day,
+                "hash_a",
+                0.35,
+                0.75,
+                false,
+            )
+            .unwrap();
+
+        let eve_arms = store
+            .list_bandit_arms("as64500#home_ethernet", Some(TimeOfDayBucket::EveningPeak))
+            .unwrap();
+        assert_eq!(eve_arms.len(), 1);
+        assert_eq!(eve_arms[0].pulls, 2);
+        assert!(eve_arms[0].posterior_mean() > 0.65);
+
+        let day_arms = store
+            .list_bandit_arms("as64500#home_ethernet", Some(TimeOfDayBucket::Day))
+            .unwrap();
+        assert_eq!(day_arms.len(), 1);
+        assert_eq!(day_arms[0].pulls, 1);
+        assert!(day_arms[0].posterior_mean() < 0.60);
+
+        let all_eth = store
+            .list_bandit_arms("as64500#home_ethernet", None)
+            .unwrap();
+        assert_eq!(all_eth.len(), 2);
+
+        // Legacy base fallback when composite profile has no bandit arms yet
+        store
+            .record_bandit_outcome(
+                "as64500",
+                TimeOfDayBucket::Night,
+                "hash_legacy",
+                0.94,
+                0.75,
+                false,
+            )
+            .unwrap();
+        let fallback = store
+            .list_bandit_arms("as64500#home_wifi", Some(TimeOfDayBucket::Night))
+            .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].isp_key, "as64500");
+        assert_eq!(fallback[0].genome_hash, "hash_legacy");
     }
 }

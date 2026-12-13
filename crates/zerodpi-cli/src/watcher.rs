@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use tokio::sync::mpsc;
 use zerodpi_core::{
-    AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvalSource,
-    EvolutionProgressEvent, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec,
-    invalidate_isp_cache, run_evolution_with_progress, run_scan_with_progress,
+    AppConfig, AuditLogger, BanditArmStats, CacheStore, DomainStatus, DryRunEvaluator, EvalSource,
+    EvolutionProgressEvent, RankedStrategy, ScanProgressEvent, ScanReport, StrategyEvaluator,
+    TargetSpec, TimeOfDayBucket, invalidate_isp_cache, run_evolution_with_progress,
+    run_scan_with_progress, select_thompson_candidate,
 };
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
 use zerodpi_engine::windivert::{WinDivertApi, detect_physical_if_index};
@@ -251,6 +252,56 @@ fn resolve_active_watch_target() -> (String, Option<String>) {
     (active_strategy, active_hash_prefix)
 }
 
+fn resolve_full_genome_hash(
+    store: &CacheStore,
+    isp_key: &str,
+    prefix: Option<&str>,
+) -> Option<String> {
+    let raw = prefix?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(raw.to_ascii_lowercase());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Ok(top) = store.top_strategies_for_profile(isp_key, 20)
+        && let Some(found) = top
+            .into_iter()
+            .find(|r| r.genome_hash.to_ascii_lowercase().starts_with(&lower))
+    {
+        return Some(found.genome_hash);
+    }
+    store
+        .get_strategy(raw)
+        .ok()
+        .flatten()
+        .map(|g| g.canonical_hash())
+}
+
+pub(crate) fn select_cached_recovery_candidate_bandit(
+    cached_top: &[RankedStrategy],
+    arms: &[BanditArmStats],
+    bucket: TimeOfDayBucket,
+    threshold: f64,
+    seed: u64,
+) -> Option<(RankedStrategy, f64, u64)> {
+    let passing: Vec<RankedStrategy> = cached_top
+        .iter()
+        .filter(|r| r.fitness.is_finite() && r.fitness >= threshold)
+        .cloned()
+        .collect();
+    if passing.is_empty() {
+        return None;
+    }
+    let selected = select_thompson_candidate(&passing, arms, bucket, seed)?;
+    Some((
+        selected.candidate.clone(),
+        selected.sampled_score,
+        selected.pulls,
+    ))
+}
+
 async fn resolve_watch_isp_key(
     app_cfg: &AppConfig,
     opts: &WatchOptions,
@@ -472,6 +523,22 @@ pub async fn run_watch_loop(
         .await;
         printer.finish();
         store.record_watch_sample(&active_strategy, None, &isp_key, &report)?;
+        if let Some(full_hash) =
+            resolve_full_genome_hash(&store, &isp_key, active_hash_prefix.as_deref())
+            && let Err(err) = store.record_bandit_outcome(
+                &isp_key,
+                TimeOfDayBucket::current_local(),
+                &full_hash,
+                report.fitness,
+                opts.threshold,
+                report.network_down,
+            )
+        {
+            audit.warn(
+                "watch",
+                &format!("bandit_record_outcome_failed err={err:#}"),
+            );
+        }
 
         audit.info(
             "watch",
@@ -870,23 +937,39 @@ async fn handle_degradation(
         Some(MAX_CACHE_AGE_SECS),
         active_strategy_hash,
     )?;
-    let best_candidate: Option<RecoveryCandidate> = if let Some(top1) = cached_top.first()
-        && top1.fitness >= opts.threshold
-    {
+    let active_bucket = TimeOfDayBucket::current_local();
+    let bandit_arms = store
+        .list_bandit_arms(isp_key, Some(active_bucket))
+        .unwrap_or_default();
+    let bandit_seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let best_candidate: Option<RecoveryCandidate> = if let Some((chosen, sampled, pulls)) =
+        select_cached_recovery_candidate_bandit(
+            &cached_top,
+            &bandit_arms,
+            active_bucket,
+            opts.threshold,
+            bandit_seed,
+        ) {
+        let hash12: String = chosen.genome_hash.chars().take(12).collect();
         audit.info(
             "watch",
             &format!(
-                "cached_candidate_found name={} hash={} fitness={:.4}",
-                top1.genome.name,
-                &top1.genome_hash[..12],
-                top1.fitness
+                "bandit_selected bucket={} name={} hash={} sample={:.4} pulls={}",
+                active_bucket.as_str(),
+                chosen.genome.name,
+                hash12,
+                sampled,
+                pulls
             ),
         );
         Some(RecoveryCandidate {
-            genome: top1.genome.clone(),
-            hash: top1.genome_hash.clone(),
-            fitness: top1.fitness,
-            complexity: top1.complexity,
+            genome: chosen.genome,
+            hash: chosen.genome_hash,
+            fitness: chosen.fitness,
+            complexity: chosen.complexity,
             source: "cache".to_string(),
         })
     } else {
@@ -1086,6 +1169,19 @@ async fn handle_degradation(
                             failed_domains,
                             reason,
                         } => {
+                            if let Err(err) = store.record_bandit_outcome(
+                                isp_key,
+                                active_bucket,
+                                &best.hash,
+                                fitness,
+                                opts.threshold,
+                                false,
+                            ) {
+                                audit.warn(
+                                    "watch",
+                                    &format!("bandit_probation_record_failed err={err:#}"),
+                                );
+                            }
                             audit.warn(
                                 "watch",
                                 &format!(
@@ -1139,6 +1235,19 @@ async fn handle_degradation(
                             last_fitness,
                             last_failed_domains,
                         } => {
+                            if let Err(err) = store.record_bandit_outcome(
+                                isp_key,
+                                active_bucket,
+                                &best.hash,
+                                last_fitness,
+                                opts.threshold,
+                                false,
+                            ) {
+                                audit.warn(
+                                    "watch",
+                                    &format!("bandit_probation_record_failed err={err:#}"),
+                                );
+                            }
                             let now_unix = chrono::Utc::now().timestamp();
                             let lease = HubProfileLease {
                                 genome_hash: best.hash.clone(),
@@ -1467,5 +1576,115 @@ mod tests {
         assert!(changed);
         assert_eq!(snap, tether_snap);
         assert_eq!(isp_key, "AS64500_TestISP#mobile_tether");
+    }
+
+    #[test]
+    fn select_cached_recovery_candidate_bandit_prefers_time_of_day_winners() {
+        let mut g_day = make_genome("day-winner", "Daytime Strategy");
+        g_day.branches[0].repeats = 1;
+        let mut g_eve = make_genome("eve-winner", "Evening Strategy");
+        g_eve.branches[0].repeats = 2;
+        let mut g_low = make_genome("below-thresh", "Below Threshold");
+        g_low.branches[0].repeats = 3;
+        let hash_day = g_day.canonical_hash();
+        let hash_eve = g_eve.canonical_hash();
+        let hash_low = g_low.canonical_hash();
+        assert_ne!(hash_day, hash_eve);
+        assert_ne!(hash_eve, hash_low);
+
+        let mk_ranked = |genome: StrategyGenome, hash: String, fitness: f64| RankedStrategy {
+            genome,
+            genome_hash: hash,
+            isp_key: "AS64500".to_string(),
+            fitness,
+            success_ratio: fitness,
+            complexity: 1,
+            evaluated_at_unix: 1000,
+            report: make_scan_report(fitness, false, 0),
+        };
+
+        let cached_top = vec![
+            mk_ranked(g_day, hash_day.clone(), 0.90),
+            mk_ranked(g_eve, hash_eve.clone(), 0.88),
+            mk_ranked(g_low, hash_low.clone(), 0.50),
+        ];
+
+        let arms = vec![
+            BanditArmStats {
+                isp_key: "AS64500".to_string(),
+                time_bucket: TimeOfDayBucket::Day,
+                genome_hash: hash_day.clone(),
+                alpha: 24.0,
+                beta: 2.0,
+                pulls: 24,
+                avg_fitness: 0.92,
+                updated_at_unix: 1000,
+            },
+            BanditArmStats {
+                isp_key: "AS64500".to_string(),
+                time_bucket: TimeOfDayBucket::Day,
+                genome_hash: hash_eve.clone(),
+                alpha: 2.0,
+                beta: 24.0,
+                pulls: 24,
+                avg_fitness: 0.45,
+                updated_at_unix: 1000,
+            },
+            BanditArmStats {
+                isp_key: "AS64500".to_string(),
+                time_bucket: TimeOfDayBucket::EveningPeak,
+                genome_hash: hash_day.clone(),
+                alpha: 2.0,
+                beta: 24.0,
+                pulls: 24,
+                avg_fitness: 0.42,
+                updated_at_unix: 1000,
+            },
+            BanditArmStats {
+                isp_key: "AS64500".to_string(),
+                time_bucket: TimeOfDayBucket::EveningPeak,
+                genome_hash: hash_eve.clone(),
+                alpha: 25.0,
+                beta: 2.0,
+                pulls: 25,
+                avg_fitness: 0.93,
+                updated_at_unix: 1000,
+            },
+            // Even if below-threshold strategy has high historical arm stats, threshold filter excludes it
+            BanditArmStats {
+                isp_key: "AS64500".to_string(),
+                time_bucket: TimeOfDayBucket::EveningPeak,
+                genome_hash: hash_low,
+                alpha: 35.0,
+                beta: 1.0,
+                pulls: 35,
+                avg_fitness: 0.99,
+                updated_at_unix: 1000,
+            },
+        ];
+
+        let (eve_sel, eve_sample, eve_pulls) = select_cached_recovery_candidate_bandit(
+            &cached_top,
+            &arms,
+            TimeOfDayBucket::EveningPeak,
+            0.75,
+            99,
+        )
+        .expect("evening candidate");
+        assert_eq!(eve_sel.genome.id, "eve-winner");
+        assert_eq!(eve_pulls, 25);
+        assert!(eve_sample > 0.0 && eve_sample < 1.0);
+
+        let (day_sel, day_sample, day_pulls) = select_cached_recovery_candidate_bandit(
+            &cached_top,
+            &arms,
+            TimeOfDayBucket::Day,
+            0.75,
+            99,
+        )
+        .expect("daytime candidate");
+        assert_eq!(day_sel.genome.id, "day-winner");
+        assert_eq!(day_pulls, 24);
+        assert!(day_sample > 0.0 && day_sample < 1.0);
     }
 }

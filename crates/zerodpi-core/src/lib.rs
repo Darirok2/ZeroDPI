@@ -2,6 +2,7 @@
 //! low-level TLS/HTTP2/QUIC/STUN probes, 16KB freeze detection, fitness scoring,
 //! native Windows SQLite cache, ISP/ASN detection, and Geneva genetic evolution.
 
+pub mod bandit;
 pub mod config;
 pub mod evolve;
 pub mod isp;
@@ -9,6 +10,11 @@ pub mod logging;
 pub mod probe;
 pub mod report;
 pub mod store;
+
+pub use bandit::{
+    BanditArmStats, BanditSelection, TimeOfDayBucket, compute_bandit_reward, sample_beta,
+    select_thompson_candidate, update_arm_posterior,
+};
 
 pub use config::{
     AppConfig, AppPaths, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, IspLookupMode,

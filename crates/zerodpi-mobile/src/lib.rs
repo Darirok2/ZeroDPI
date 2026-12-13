@@ -1,5 +1,26 @@
 //! ZeroDPI Stage 8 Mobile core (`aarch64-linux-android` + FFI + Happ compat + TG WS).
 
+pub mod ffi;
+pub mod modes;
+pub mod socket_desync;
+
+pub use ffi::{
+    zerodpi_mobile_default_disallowed_packages_json, zerodpi_mobile_export_happ_chain_json,
+    zerodpi_mobile_free_string, zerodpi_mobile_import_sync_bundle_json, zerodpi_mobile_start_json,
+    zerodpi_mobile_stats_json, zerodpi_mobile_stop, zerodpi_mobile_validate_config_json,
+    zerodpi_mobile_version,
+};
+pub use modes::{
+    AndroidCompatMode, DEFAULT_DISALLOWED_ANDROID_PACKAGES, ImportedSyncBundle, MobileConfig,
+    MobileError, SyncBundle, SyncTargetObservation, SyncTgProxyConfig, generate_happ_chain_config,
+    parse_sync_bundle,
+};
+pub use socket_desync::{
+    DEFAULT_TTL_HOP_LIMIT, MobileRuntime, MobileStatsSnapshot, TtlHopGuard, apply_ttl_hop_limit,
+    get_ttl_hop_limit, protect_socket_for_vpn, restore_default_ttl_hop_limit,
+    write_split_tls_client_hello, write_split_tls_client_hello_with_ttl,
+};
+
 pub fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

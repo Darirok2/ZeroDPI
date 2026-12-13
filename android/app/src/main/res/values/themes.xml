@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.ZeroDPI" parent="android:Theme.Material.NoActionBar" />
+</resources>

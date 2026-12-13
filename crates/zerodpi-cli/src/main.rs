@@ -302,6 +302,10 @@ enum Commands {
         isp: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long, default_value = "72h")]
+        profile_ttl: String,
+        #[arg(long, default_value_t = 3)]
+        probation_checks: usize,
     },
     /// Generate standalone HTML report with SVG fitness history, Top-5 and needs_tunnel list
     Report {
@@ -952,6 +956,8 @@ async fn main() -> Result<()> {
             dry_run,
             isp,
             db,
+            profile_ttl,
+            probation_checks,
         } => {
             let app_cfg = AppConfig::load_or_default(&config)?;
             let targets_cfg = TargetsConfig::load_or_default(&targets)?;
@@ -965,6 +971,10 @@ async fn main() -> Result<()> {
                 dry_run,
                 isp_override: isp,
                 db_path: db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone()),
+                profile_ttl: parse_duration_str(&profile_ttl)?,
+                probation_checks: probation_checks.max(1),
+                probation_interval: Duration::from_secs(45),
+                lease_path: PathBuf::from("data/hub_profile_lease.json"),
             };
             run_watch_loop(&app_cfg, &resolved, opts, &audit).await?;
         }
@@ -3012,5 +3022,33 @@ mod tests {
         let hu =
             Cli::try_parse_from(["zerodpi", "handle-uri", "zerodpi://import/zdpi1:abc"]).unwrap();
         assert!(matches!(hu.command, Some(Commands::HandleUri { .. })));
+
+        let watch_def = Cli::try_parse_from(["zerodpi", "watch"]).unwrap();
+        assert!(matches!(
+            watch_def.command,
+            Some(Commands::Watch {
+                ref profile_ttl,
+                probation_checks: 3,
+                ..
+            }) if profile_ttl == "72h"
+        ));
+
+        let watch_custom = Cli::try_parse_from([
+            "zerodpi",
+            "watch",
+            "--profile-ttl",
+            "48h",
+            "--probation-checks",
+            "5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            watch_custom.command,
+            Some(Commands::Watch {
+                ref profile_ttl,
+                probation_checks: 5,
+                ..
+            }) if profile_ttl == "48h"
+        ));
     }
 }

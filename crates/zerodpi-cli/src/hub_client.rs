@@ -2,6 +2,7 @@
 //!
 //! Never contacts any remote server unless the user explicitly invokes `zerodpi hub ...`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,16 +17,31 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use zerodpi_core::{
-    AppConfig, AuditLogger, CacheStore, DomainStatus, ProbeProtocol, ScanReport,
+    AppConfig, AuditLogger, CacheStore, DomainStatus, ProbeProtocol, ScanReport, atomic_write,
     detect_isp_key_for_config,
 };
 use zerodpi_engine::{
-    OFFICIAL_HUB_PUBKEY_HEX, StrategyGenome, generate_nonce_hex, is_trusted_hub_pubkey,
-    solve_pow_nonce, verify_hub_response_v2, verify_hub_signature,
+    OFFICIAL_HUB_PUBKEY_HEX, StrategyGenome, builtin_fallback_seeds, generate_nonce_hex,
+    is_trusted_hub_pubkey, solve_pow_nonce, verify_hub_response_v2, verify_hub_signature,
 };
 
 const MAX_HUB_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_HUB_SIG_SKEW_SECS: i64 = 600;
+pub const DEFAULT_HUB_PROFILE_TTL_SECS: i64 = 72 * 3600;
+
+/// Persistent lease record tracking an applied Hub/cache/fallback profile and its TTL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HubProfileLease {
+    pub genome_hash: String,
+    pub genome_name: String,
+    pub isp_key: String,
+    pub source: String,
+    pub applied_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub verified_fitness: f64,
+    pub previous_backup_ts: Option<String>,
+    pub rolled_back: bool,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct HubRankedEntry {
@@ -706,6 +722,53 @@ pub async fn fetch_hub_warm_start_genomes(
     genomes
 }
 
+/// Loads a [`HubProfileLease`] from `path`, returning `None` if absent or unreadable.
+pub fn load_profile_lease(path: &Path) -> Option<HubProfileLease> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Atomically persists a [`HubProfileLease`] to `path` via temp-file + rename.
+pub fn save_profile_lease(path: &Path, lease: &HubProfileLease) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(lease).context("failed to serialize HubProfileLease")?;
+    atomic_write(path, &bytes)
+}
+
+/// Returns `true` when `now_unix` has reached or passed `lease.expires_at_unix`.
+pub fn is_lease_expired(lease: &HubProfileLease, now_unix: i64) -> bool {
+    now_unix >= lease.expires_at_unix
+}
+
+/// Fetches Ed25519-verified Hub Top-5 candidates for `isp_key` (tagged `"hub"`) and appends
+/// curated offline `builtin_fallback_seeds` (tagged `"builtin-flowseal"`), deduplicated by
+/// canonical strategy hash.
+pub async fn fetch_hub_recovery_candidates(
+    app_cfg: &AppConfig,
+    isp_key: &str,
+    audit: &AuditLogger,
+) -> Vec<(StrategyGenome, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for genome in fetch_hub_warm_start_genomes(app_cfg, isp_key, audit).await {
+        if seen.insert(genome.canonical_hash()) {
+            out.push((genome, "hub".to_string()));
+        }
+    }
+
+    for genome in builtin_fallback_seeds(&[]) {
+        if seen.insert(genome.canonical_hash()) {
+            out.push((genome, "builtin-flowseal".to_string()));
+        }
+    }
+
+    audit.info(
+        "hub_recovery",
+        &format!("candidates={} isp={isp_key}", out.len()),
+    );
+    out
+}
+
 pub(crate) async fn check_hub_health(app_cfg: &AppConfig) -> Result<String> {
     let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
     let (st, _, body) = hub_http_with_timeout(
@@ -1148,5 +1211,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn hub_profile_lease_save_load_and_ttl_boundaries() {
+        use super::{
+            DEFAULT_HUB_PROFILE_TTL_SECS, HubProfileLease, is_lease_expired, load_profile_lease,
+            save_profile_lease,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("hub_profile_lease.json");
+        assert!(load_profile_lease(&path).is_none());
+
+        let lease = HubProfileLease {
+            genome_hash: "abcdef1234567890".to_string(),
+            genome_name: "Hub Winner".to_string(),
+            isp_key: "AS12345_Test".to_string(),
+            source: "hub".to_string(),
+            applied_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_000_000 + DEFAULT_HUB_PROFILE_TTL_SECS,
+            verified_fitness: 0.92,
+            previous_backup_ts: Some("20260101_000000".to_string()),
+            rolled_back: false,
+        };
+        save_profile_lease(&path, &lease).unwrap();
+        let loaded = load_profile_lease(&path).expect("saved lease should load");
+        assert_eq!(loaded, lease);
+
+        assert!(!is_lease_expired(&loaded, loaded.expires_at_unix - 1));
+        assert!(is_lease_expired(&loaded, loaded.expires_at_unix));
+        assert!(is_lease_expired(&loaded, loaded.expires_at_unix + 1));
+
+        std::fs::write(&path, "{not-valid-json").unwrap();
+        assert!(load_profile_lease(&path).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_hub_recovery_candidates_falls_back_offline_when_hub_unreachable() {
+        use super::fetch_hub_recovery_candidates;
+        use std::collections::HashSet;
+        use zerodpi_core::{AppConfig, AuditLogger};
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit = AuditLogger::new(dir.path(), "test_hub_recovery").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.hub.url = Some("http://127.0.0.1:1".to_string());
+
+        let candidates = fetch_hub_recovery_candidates(&cfg, "AS12345_Test", &audit).await;
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates
+                .iter()
+                .all(|(_, source)| source == "builtin-flowseal")
+        );
+        let unique: HashSet<String> = candidates.iter().map(|(g, _)| g.canonical_hash()).collect();
+        assert_eq!(unique.len(), candidates.len());
     }
 }

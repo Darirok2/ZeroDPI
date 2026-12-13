@@ -23,9 +23,9 @@ use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainReport, DpiFingerprint, DryRunEvaluator, EvalSource,
     EvolutionProgressEvent, EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict,
     ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig,
-    append_local_youtube_ggc_targets, current_memory_stats, detect_isp_key_for_config,
-    generate_html_report, probe_dpi_fingerprint, probe_evaluator_fooling,
-    run_evolution_with_progress, run_evolution_with_seeds, run_scan_with_progress,
+    append_local_youtube_ggc_targets, current_memory_stats, generate_html_report,
+    probe_dpi_fingerprint, probe_evaluator_fooling, run_evolution_with_progress,
+    run_evolution_with_seeds, run_scan_with_progress,
 };
 use zerodpi_dns::{
     DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
@@ -47,6 +47,7 @@ use zerodpi_tgproxy::{
 
 use backup::{create_backup, execute_rollback, restore_original_zapret_config_only};
 use watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use win::net_watch::{detect_active_network_snapshot, resolve_isp_profile_key};
 use win::process::{is_elevated_admin, wait_for_games_to_exit};
 use win::scm::{
     START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_DISPLAY_NAME,
@@ -735,7 +736,7 @@ async fn main() -> Result<()> {
 
             if dry_run {
                 let isp_key = match isp.as_deref() {
-                    Some(_) => detect_isp_key_for_config(&app_cfg.storage, isp.as_deref()).await,
+                    Some(_) => resolve_isp_profile_key(&app_cfg.storage, isp.as_deref()).await,
                     None => "dryrun-sim".to_string(),
                 };
                 let mut eval = DryRunEvaluator::new(app_cfg.clone());
@@ -1017,7 +1018,7 @@ async fn main() -> Result<()> {
                     {
                         "dryrun-sim".to_string()
                     } else {
-                        detect_isp_key_for_config(&app_cfg.storage, None).await
+                        resolve_isp_profile_key(&app_cfg.storage, None).await
                     }
                 }
             };
@@ -1069,7 +1070,7 @@ async fn main() -> Result<()> {
             );
             if app_cfg.hub.auto_report
                 && !no_hub_report
-                && let Ok(top) = store.top_strategies(&isp_key, 1)
+                && let Ok(top) = store.top_strategies_for_profile(&isp_key, 1)
                 && let Some(best) = top.first()
                 && !best.report.domains.is_empty()
             {
@@ -1571,7 +1572,7 @@ pub(crate) async fn run_live_evolution(
         )
     });
 
-    let isp_key = detect_isp_key_for_config(&app_cfg.storage, isp_override).await;
+    let isp_key = resolve_isp_profile_key(&app_cfg.storage, isp_override).await;
     let warm_seeds = if !no_hub_report {
         let seeds = hub_client::fetch_hub_warm_start_genomes(app_cfg, &isp_key, audit).await;
         if !seeds.is_empty() && !json {
@@ -1728,7 +1729,11 @@ fn resolve_default_share_genome(
     let isp_key = store
         .latest_real_isp_key()?
         .unwrap_or_else(|| "dryrun-sim".to_string());
-    if let Some(best) = store.top_strategies(&isp_key, 1)?.into_iter().next() {
+    if let Some(best) = store
+        .top_strategies_for_profile(&isp_key, 1)?
+        .into_iter()
+        .next()
+    {
         return Ok(best.genome);
     }
     import_zapret_seeds(&app_cfg.zapret_dir)?
@@ -2711,6 +2716,14 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
         }
     }
 
+    let net_snap = detect_active_network_snapshot();
+    println!(
+        "[OK]   Сетевой профиль: {} (if_index={}, адаптер={})",
+        net_snap.profile.as_str(),
+        net_snap.if_index,
+        net_snap.adapter_name
+    );
+
     let _ = DomainStatus::Ok;
     audit.info(
         "doctor",
@@ -2736,7 +2749,7 @@ pub(crate) fn run_export_tunnel_command(
     };
 
     let mut domains = Vec::<String>::new();
-    let top = store.top_strategies(&isp_key, 5)?;
+    let top = store.top_strategies_for_profile(&isp_key, 5)?;
     for item in top {
         for h in item.report.needs_tunnel {
             if !domains.iter().any(|x| x.eq_ignore_ascii_case(&h)) {

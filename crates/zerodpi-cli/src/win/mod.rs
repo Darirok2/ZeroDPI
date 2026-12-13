@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod job;
+pub mod net_watch;
 pub mod process;
 pub mod scm;
 pub mod service_host;

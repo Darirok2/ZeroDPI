@@ -672,7 +672,8 @@ pub async fn fetch_hub_warm_start_genomes(
     audit: &AuditLogger,
 ) -> Vec<StrategyGenome> {
     let base = resolve_hub_url_with_cfg(None, app_cfg.hub.url.as_deref());
-    let asn = isp_key.split('_').next().unwrap_or("");
+    let (base_isp, _) = zerodpi_core::split_isp_profile_key(isp_key);
+    let asn = base_isp.split('_').next().unwrap_or("");
     let target_path = if asn.starts_with("AS") && !asn.eq_ignore_ascii_case("AS00000") {
         format!("/api/top?asn={asn}&limit=5")
     } else {

@@ -14,10 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use tokio::sync::mpsc;
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainStatus, DryRunEvaluator, EvalSource,
     EvolutionProgressEvent, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec,
-    detect_isp_key_for_config, run_evolution_with_progress, run_scan_with_progress,
+    invalidate_isp_cache, run_evolution_with_progress, run_scan_with_progress,
 };
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
 use zerodpi_engine::windivert::{WinDivertApi, detect_physical_if_index};
@@ -30,6 +31,10 @@ use crate::hub_client::{
 };
 use crate::progress::{
     EvolutionProgressPrinter, ScanProgressPrinter, clear_inline_raw, format_eta_secs,
+};
+use crate::win::net_watch::{
+    NetChangeWatcher, NetworkSnapshot, detect_active_network_snapshot,
+    resolve_isp_profile_key_with_snapshot,
 };
 use crate::win::process::{find_running_processes, is_elevated_admin};
 use crate::win::scm::{
@@ -246,6 +251,76 @@ fn resolve_active_watch_target() -> (String, Option<String>) {
     (active_strategy, active_hash_prefix)
 }
 
+async fn resolve_watch_isp_key(
+    app_cfg: &AppConfig,
+    opts: &WatchOptions,
+    snapshot: &NetworkSnapshot,
+) -> String {
+    if opts.dry_run && opts.isp_override.is_none() {
+        return "dryrun-sim".to_string();
+    }
+    resolve_isp_profile_key_with_snapshot(&app_cfg.storage, opts.isp_override.as_deref(), snapshot)
+        .await
+}
+
+async fn apply_network_switch_if_changed(
+    app_cfg: &AppConfig,
+    opts: &WatchOptions,
+    store: &CacheStore,
+    current_snapshot: &mut NetworkSnapshot,
+    isp_key: &mut String,
+    new_snapshot: NetworkSnapshot,
+    audit: &AuditLogger,
+) -> bool {
+    if new_snapshot.net_key == current_snapshot.net_key {
+        return false;
+    }
+    invalidate_isp_cache();
+    let old_profile = current_snapshot.profile;
+    let old_key = isp_key.clone();
+    *current_snapshot = new_snapshot;
+    *isp_key = resolve_watch_isp_key(app_cfg, opts, current_snapshot).await;
+    let cached_hint = store
+        .top_strategies_for_profile(isp_key, 1)
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .map(|r| format!("{} (fitness={:.4})", r.genome.name, r.fitness))
+        .unwrap_or_else(|| "none".to_string());
+    audit.info(
+        "watch",
+        &format!(
+            "network_profile_switched old_profile={} new_profile={} if_index={} adapter={} old_isp_key={} new_isp_key={} cached_top={}",
+            old_profile.as_str(),
+            current_snapshot.profile.as_str(),
+            current_snapshot.if_index,
+            current_snapshot.adapter_name,
+            old_key,
+            isp_key,
+            cached_hint,
+        ),
+    );
+    println!(
+        "[Watch] Смена сети: {} ({}) -> {} ({}) | профиль кэша: {} | лучший кэш: {}",
+        old_profile.as_str(),
+        old_key,
+        current_snapshot.profile.as_str(),
+        current_snapshot.adapter_name,
+        isp_key,
+        cached_hint,
+    );
+    true
+}
+
+fn drain_latest_network_snapshot(
+    net_rx: &mut mpsc::UnboundedReceiver<NetworkSnapshot>,
+) -> Option<NetworkSnapshot> {
+    let mut latest = None;
+    while let Ok(snap) = net_rx.try_recv() {
+        latest = Some(snap);
+    }
+    latest
+}
+
 pub async fn run_watch_loop(
     app_cfg: &AppConfig,
     targets: &[TargetSpec],
@@ -253,25 +328,68 @@ pub async fn run_watch_loop(
     audit: &AuditLogger,
 ) -> Result<()> {
     let store = CacheStore::open(&opts.db_path)?;
-    let isp_key = match opts.isp_override.as_deref() {
-        Some(_) => detect_isp_key_for_config(&app_cfg.storage, opts.isp_override.as_deref()).await,
-        None if opts.dry_run => "dryrun-sim".to_string(),
-        None => detect_isp_key_for_config(&app_cfg.storage, None).await,
+    let mut net_snapshot = detect_active_network_snapshot();
+    let mut isp_key = resolve_watch_isp_key(app_cfg, &opts, &net_snapshot).await;
+
+    let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetworkSnapshot>();
+    let _net_watcher = if !opts.once {
+        match NetChangeWatcher::start(move |snap| {
+            let _ = net_tx.send(snap);
+        }) {
+            Ok(watcher) => {
+                audit.info(
+                    "watch",
+                    &format!(
+                        "net_watcher_started if_index={} profile={} adapter={} net_key={}",
+                        net_snapshot.if_index,
+                        net_snapshot.profile.as_str(),
+                        net_snapshot.adapter_name,
+                        net_snapshot.net_key,
+                    ),
+                );
+                Some(watcher)
+            }
+            Err(err) => {
+                audit.warn("watch", &format!("net_watcher_unavailable err={err:#}"));
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let (mut active_strategy, mut active_hash_prefix) = resolve_active_watch_target();
 
     let mut consecutive_failures = 0usize;
+    let mut just_switched = false;
     let mut cycle = 0usize;
 
     println!(
-        "[Watch] Мониторинг запущен (стратегия: {}, интервал: {}, порог: {:.2}). Ctrl+C для выхода.",
+        "[Watch] Мониторинг запущен (стратегия: {}, профиль: {} [{}], интервал: {}, порог: {:.2}). Ctrl+C для выхода.",
         active_strategy,
+        isp_key,
+        net_snapshot.profile.as_str(),
         format_eta_secs(opts.interval.as_secs()),
         opts.threshold
     );
 
     loop {
+        if let Some(pending_snap) = drain_latest_network_snapshot(&mut net_rx)
+            && apply_network_switch_if_changed(
+                app_cfg,
+                &opts,
+                &store,
+                &mut net_snapshot,
+                &mut isp_key,
+                pending_snap,
+                audit,
+            )
+            .await
+        {
+            consecutive_failures = 0;
+            just_switched = true;
+        }
+
         cycle += 1;
         let running_games = find_running_processes(&app_cfg.safety.blocked_game_processes);
         if !running_games.is_empty() {
@@ -290,10 +408,29 @@ pub async fn run_watch_loop(
                 break;
             }
             let next_cycle = cycle + 1;
-            if !sleep_with_countdown(opts.interval, next_cycle).await {
-                audit.info("watch", "ctrl_c_shutdown");
-                println!("Watch stopped by Ctrl+C.");
-                break;
+            match wait_for_next_cycle(
+                opts.interval,
+                next_cycle,
+                app_cfg,
+                &opts,
+                &store,
+                &mut net_snapshot,
+                &mut isp_key,
+                &mut net_rx,
+                audit,
+            )
+            .await
+            {
+                WaitOutcome::Elapsed => {}
+                WaitOutcome::NetworkSwitched => {
+                    consecutive_failures = 0;
+                    just_switched = true;
+                }
+                WaitOutcome::CtrlC => {
+                    audit.info("watch", "ctrl_c_shutdown");
+                    println!("Watch stopped by Ctrl+C.");
+                    break;
+                }
             }
             continue;
         }
@@ -405,28 +542,37 @@ pub async fn run_watch_loop(
                 (active_strategy, active_hash_prefix) = resolve_active_watch_target();
             }
         } else if report.fitness < opts.threshold {
-            consecutive_failures += 1;
-            println!(
-                "[Watch #{cycle}] Below threshold ({consecutive_failures}/{})",
-                opts.consecutive_limit
-            );
-            if consecutive_failures >= opts.consecutive_limit {
-                handle_degradation(
-                    app_cfg,
-                    targets,
-                    &store,
-                    &isp_key,
-                    active_hash_prefix.as_deref(),
-                    &report,
-                    &opts,
-                    audit,
-                )
-                .await?;
-                consecutive_failures = 0;
-                (active_strategy, active_hash_prefix) = resolve_active_watch_target();
+            if report.network_down && just_switched {
+                just_switched = false;
+                println!(
+                    "[Watch #{cycle}] Сеть ещё перестраивается (network_down); откладываем восстановление."
+                );
+            } else {
+                consecutive_failures += 1;
+                println!(
+                    "[Watch #{cycle}] Below threshold ({consecutive_failures}/{})",
+                    opts.consecutive_limit
+                );
+                if consecutive_failures >= opts.consecutive_limit || just_switched {
+                    handle_degradation(
+                        app_cfg,
+                        targets,
+                        &store,
+                        &isp_key,
+                        active_hash_prefix.as_deref(),
+                        &report,
+                        &opts,
+                        audit,
+                    )
+                    .await?;
+                    consecutive_failures = 0;
+                    just_switched = false;
+                    (active_strategy, active_hash_prefix) = resolve_active_watch_target();
+                }
             }
         } else {
             consecutive_failures = 0;
+            just_switched = false;
         }
 
         if opts.once {
@@ -434,17 +580,53 @@ pub async fn run_watch_loop(
         }
 
         let next_cycle = cycle + 1;
-        if !sleep_with_countdown(opts.interval, next_cycle).await {
-            audit.info("watch", "ctrl_c_shutdown");
-            println!("Watch stopped by Ctrl+C.");
-            break;
+        match wait_for_next_cycle(
+            opts.interval,
+            next_cycle,
+            app_cfg,
+            &opts,
+            &store,
+            &mut net_snapshot,
+            &mut isp_key,
+            &mut net_rx,
+            audit,
+        )
+        .await
+        {
+            WaitOutcome::Elapsed => {}
+            WaitOutcome::NetworkSwitched => {
+                consecutive_failures = 0;
+                just_switched = true;
+            }
+            WaitOutcome::CtrlC => {
+                audit.info("watch", "ctrl_c_shutdown");
+                println!("Watch stopped by Ctrl+C.");
+                break;
+            }
         }
     }
 
     Ok(())
 }
 
-async fn sleep_with_countdown(interval: Duration, next_cycle: usize) -> bool {
+enum WaitOutcome {
+    Elapsed,
+    NetworkSwitched,
+    CtrlC,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_next_cycle(
+    interval: Duration,
+    next_cycle: usize,
+    app_cfg: &AppConfig,
+    opts: &WatchOptions,
+    store: &CacheStore,
+    net_snapshot: &mut NetworkSnapshot,
+    isp_key: &mut String,
+    net_rx: &mut mpsc::UnboundedReceiver<NetworkSnapshot>,
+    audit: &AuditLogger,
+) -> WaitOutcome {
     let deadline = Instant::now() + interval;
     let mut last_inline_len = 0usize;
     let ctrl_c = tokio::signal::ctrl_c();
@@ -454,7 +636,7 @@ async fn sleep_with_countdown(interval: Duration, next_cycle: usize) -> bool {
         let now = Instant::now();
         if now >= deadline {
             clear_inline_raw(&mut last_inline_len);
-            return true;
+            return WaitOutcome::Elapsed;
         }
         let rem = deadline.saturating_duration_since(now);
         let rem_secs = rem.as_secs();
@@ -478,9 +660,30 @@ async fn sleep_with_countdown(interval: Duration, next_cycle: usize) -> bool {
 
         tokio::select! {
             _ = tokio::time::sleep(wait_for) => {}
+            maybe_snap = net_rx.recv() => {
+                if let Some(new_snap) = maybe_snap {
+                    let latest = drain_latest_network_snapshot(net_rx).unwrap_or(new_snap);
+                    if latest.net_key != net_snapshot.net_key {
+                        clear_inline_raw(&mut last_inline_len);
+                        if apply_network_switch_if_changed(
+                            app_cfg,
+                            opts,
+                            store,
+                            net_snapshot,
+                            isp_key,
+                            latest,
+                            audit,
+                        )
+                        .await
+                        {
+                            return WaitOutcome::NetworkSwitched;
+                        }
+                    }
+                }
+            }
             _ = &mut ctrl_c => {
                 clear_inline_raw(&mut last_inline_len);
-                return false;
+                return WaitOutcome::CtrlC;
             }
         }
     }
@@ -652,7 +855,7 @@ async fn handle_degradation(
     let baseline_failed_domains = count_failed_domains(baseline_report);
 
     const MAX_CACHE_AGE_SECS: i64 = 7 * 86_400;
-    let cached_top = store.top_strategies_filtered(
+    let cached_top = store.top_strategies_filtered_for_profile(
         isp_key,
         5,
         Some(MAX_CACHE_AGE_SECS),
@@ -1183,5 +1386,77 @@ mod tests {
                 last_failed_domains: 1,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn apply_network_switch_updates_profile_key_and_suppresses_duplicates() {
+        use zerodpi_core::IspLookupMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let store = CacheStore::open(&db_path).unwrap();
+        let audit = AuditLogger::new(dir.path(), "test_net_switch").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.isp_lookup = IspLookupMode::Manual;
+        cfg.storage.manual_isp_tag = Some("AS64500 TestISP".to_string());
+
+        let mut snap = NetworkSnapshot::from_adapter(
+            5,
+            6,
+            "Ethernet".to_string(),
+            "Realtek PCIe GbE".to_string(),
+        );
+        let opts = WatchOptions {
+            interval: Duration::from_secs(60),
+            threshold: 0.75,
+            consecutive_limit: 2,
+            once: true,
+            dry_run: false,
+            isp_override: None,
+            db_path: db_path.clone(),
+            profile_ttl: Duration::from_secs(3600),
+            probation_checks: 1,
+            probation_interval: Duration::from_secs(1),
+            lease_path: dir.path().join("lease.json"),
+        };
+
+        let mut isp_key = resolve_watch_isp_key(&cfg, &opts, &snap).await;
+        assert_eq!(isp_key, "AS64500_TestISP#home_ethernet");
+
+        // Identical snapshot must not trigger switch
+        let same_snap = snap.clone();
+        let changed_same = apply_network_switch_if_changed(
+            &cfg,
+            &opts,
+            &store,
+            &mut snap,
+            &mut isp_key,
+            same_snap,
+            &audit,
+        )
+        .await;
+        assert!(!changed_same);
+
+        // Switching to USB tether must recompose key with #mobile_tether
+        let tether_snap = NetworkSnapshot::from_adapter(
+            12,
+            6,
+            "Ethernet 2".to_string(),
+            "Remote NDIS based Internet Sharing Device".to_string(),
+        );
+        let changed = apply_network_switch_if_changed(
+            &cfg,
+            &opts,
+            &store,
+            &mut snap,
+            &mut isp_key,
+            tether_snap.clone(),
+            &audit,
+        )
+        .await;
+        assert!(changed);
+        assert_eq!(snap, tether_snap);
+        assert_eq!(isp_key, "AS64500_TestISP#mobile_tether");
     }
 }

@@ -159,8 +159,8 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
 
     vec![
         StrategyGenome {
-            id: "zerodpi-builtin-multisplit-badseq".into(),
-            name: "ZeroDPI (MultiSplit+BadSeq)".into(),
+            id: "zerodpi-builtin-general-alt".into(),
+            name: "ZeroDPI (General Alt)".into(),
             branches: vec![
                 make_quic(6),
                 make_voice(),
@@ -168,7 +168,11 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
-                    actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multisplit,
+                        DesyncAction::InboundRstShield,
+                    ],
                     fooling: vec![FoolingMode::BadSeq],
                     split_pos: vec![SplitPos::Abs(1)],
                     repeats: 6,
@@ -180,7 +184,11 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 BranchPolicy {
                     branch: BranchKind::TcpGeneral443,
                     enabled: true,
-                    actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multisplit,
+                        DesyncAction::InboundRstShield,
+                    ],
                     fooling: vec![FoolingMode::BadSeq],
                     split_pos: vec![SplitPos::Abs(1)],
                     repeats: 6,
@@ -189,92 +197,24 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     badseq_increment: Some(1000),
                     ..Default::default()
                 },
-            ],
-        },
-        StrategyGenome {
-            id: "zerodpi-builtin-hostfake-ts".into(),
-            name: "ZeroDPI (HostFake+TS)".into(),
-            branches: vec![
-                make_quic(8),
-                make_voice(),
-                make_media(Some(681)),
                 BranchPolicy {
-                    branch: BranchKind::TcpGoogle,
+                    branch: BranchKind::TcpGeneral80,
                     enabled: true,
-                    actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
-                    fooling: vec![FoolingMode::Ts],
+                    actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                    fooling: vec![FoolingMode::BadSeq],
                     split_pos: vec![SplitPos::MarkerOffset {
-                        marker: "midsld".into(),
-                        offset: 0,
+                        marker: "method".into(),
+                        offset: 2,
                     }],
-                    repeats: 5,
-                    hostfakesplit_mod: Some("host=www.google.com".into()),
-                    fake_payload: tls_google.clone(),
-                    ..Default::default()
-                },
-                BranchPolicy {
-                    branch: BranchKind::TcpGeneral443,
-                    enabled: true,
-                    actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
-                    fooling: vec![FoolingMode::Ts],
-                    split_pos: vec![SplitPos::Abs(1)],
-                    repeats: 5,
-                    hostfakesplit_mod: Some("host=mail.ru,altorder=1".into()),
-                    fake_payload: tls_alt.clone(),
+                    repeats: 4,
+                    autottl: Some("2:3-20".into()),
                     ..Default::default()
                 },
             ],
         },
         StrategyGenome {
-            id: "zerodpi-builtin-tlsrec-shield".into(),
-            name: "ZeroDPI (TlsRec+Wssize+RstShield)".into(),
-            branches: vec![
-                make_quic(6),
-                make_voice(),
-                make_media(None),
-                BranchPolicy {
-                    branch: BranchKind::TcpGoogle,
-                    enabled: true,
-                    actions: vec![
-                        DesyncAction::Hostfakesplit,
-                        DesyncAction::TlsRecordSplit,
-                        DesyncAction::InboundRstShield,
-                        DesyncAction::Wssize {
-                            window: 1024,
-                            scale: 0,
-                        },
-                    ],
-                    fooling: vec![FoolingMode::Ts],
-                    split_pos: vec![SplitPos::Abs(1)],
-                    repeats: 4,
-                    hostfakesplit_mod: Some("host=www.google.com".into()),
-                    fake_payload: tls_google.clone(),
-                    ..Default::default()
-                },
-                BranchPolicy {
-                    branch: BranchKind::TcpGeneral443,
-                    enabled: true,
-                    actions: vec![
-                        DesyncAction::Hostfakesplit,
-                        DesyncAction::TlsRecordSplit,
-                        DesyncAction::InboundRstShield,
-                        DesyncAction::Wssize {
-                            window: 1024,
-                            scale: 0,
-                        },
-                    ],
-                    fooling: vec![FoolingMode::Ts],
-                    split_pos: vec![SplitPos::Abs(1)],
-                    repeats: 4,
-                    hostfakesplit_mod: Some("host=mail.ru,altorder=1".into()),
-                    fake_payload: tls_alt.clone(),
-                    ..Default::default()
-                },
-            ],
-        },
-        StrategyGenome {
-            id: "zerodpi-builtin-multidisorder-seqovl".into(),
-            name: "ZeroDPI (MultiDisorder+SeqOvl)".into(),
+            id: "zerodpi-builtin-multisplit-sni".into(),
+            name: "ZeroDPI (MultiSplit SNI)".into(),
             branches: vec![
                 make_quic(6),
                 make_voice(),
@@ -282,8 +222,12 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
-                    actions: vec![DesyncAction::Fake, DesyncAction::Multidisorder],
-                    fooling: vec![FoolingMode::BadSeq],
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multisplit,
+                        DesyncAction::InboundRstShield,
+                    ],
+                    fooling: vec![FoolingMode::BadSeq, FoolingMode::Md5Sig],
                     split_pos: vec![
                         SplitPos::Abs(1),
                         SplitPos::MarkerOffset {
@@ -299,9 +243,19 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 BranchPolicy {
                     branch: BranchKind::TcpGeneral443,
                     enabled: true,
-                    actions: vec![DesyncAction::Fake, DesyncAction::Multidisorder],
-                    fooling: vec![FoolingMode::BadSeq],
-                    split_pos: vec![SplitPos::Abs(1)],
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multisplit,
+                        DesyncAction::InboundRstShield,
+                    ],
+                    fooling: vec![FoolingMode::BadSeq, FoolingMode::Md5Sig],
+                    split_pos: vec![
+                        SplitPos::Abs(1),
+                        SplitPos::MarkerOffset {
+                            marker: "midsld".into(),
+                            offset: 0,
+                        },
+                    ],
                     repeats: 4,
                     seqovl: Some(568),
                     fake_payload: tls_alt.clone(),
@@ -310,8 +264,8 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
             ],
         },
         StrategyGenome {
-            id: "zerodpi-builtin-lean-fakedsplit".into(),
-            name: "ZeroDPI (Lean AutoTTL+FakedSplit)".into(),
+            id: "zerodpi-builtin-fakedsplit-autottl".into(),
+            name: "ZeroDPI (FakedSplit AutoTTL)".into(),
             branches: vec![
                 make_quic(4),
                 make_voice(),
@@ -324,7 +278,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     split_pos: vec![SplitPos::Abs(2)],
                     repeats: 2,
                     autottl: Some("2:3-20".into()),
-                    fake_payload: tls_google,
+                    fake_payload: tls_google.clone(),
                     ..Default::default()
                 },
                 BranchPolicy {
@@ -335,6 +289,150 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     split_pos: vec![SplitPos::Abs(2)],
                     repeats: 2,
                     autottl: Some("2:3-20".into()),
+                    fake_payload: tls_alt.clone(),
+                    ..Default::default()
+                },
+            ],
+        },
+        StrategyGenome {
+            id: "zerodpi-builtin-youtube-ws-anti16kb".into(),
+            name: "ZeroDPI (YouTube WS + Anti-16KB)".into(),
+            branches: vec![
+                make_quic(6),
+                make_voice(),
+                make_media(None),
+                BranchPolicy {
+                    branch: BranchKind::TcpGoogle,
+                    enabled: true,
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multisplit,
+                        DesyncAction::TlsRecordSplit,
+                        DesyncAction::InboundRstShield,
+                        DesyncAction::YoutubeWs {
+                            window: 1,
+                            scale: 6,
+                            cutoff_pkts: 4,
+                        },
+                        DesyncAction::StreamThrottleBypass {
+                            max_segment: 1200,
+                            cutoff_bytes: 65_536,
+                        },
+                    ],
+                    fooling: vec![FoolingMode::BadSeq],
+                    split_pos: vec![SplitPos::MarkerOffset {
+                        marker: "midsld".into(),
+                        offset: 0,
+                    }],
+                    repeats: 4,
+                    autottl: Some("2:3-20".into()),
+                    fake_payload: tls_google.clone(),
+                    ..Default::default()
+                },
+                BranchPolicy {
+                    branch: BranchKind::TcpGeneral443,
+                    enabled: true,
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multisplit,
+                        DesyncAction::InboundRstShield,
+                        DesyncAction::YoutubeWs {
+                            window: 1,
+                            scale: 6,
+                            cutoff_pkts: 4,
+                        },
+                        DesyncAction::StreamThrottleBypass {
+                            max_segment: 1200,
+                            cutoff_bytes: 65_536,
+                        },
+                    ],
+                    fooling: vec![FoolingMode::BadSeq],
+                    split_pos: vec![SplitPos::Abs(1)],
+                    repeats: 4,
+                    autottl: Some("2:3-20".into()),
+                    fake_payload: tls_alt.clone(),
+                    ..Default::default()
+                },
+            ],
+        },
+        StrategyGenome {
+            id: "zerodpi-builtin-hostfakesplit-badseq".into(),
+            name: "ZeroDPI (HostFakeSplit BadSeq)".into(),
+            branches: vec![
+                make_quic(8),
+                make_voice(),
+                make_media(Some(681)),
+                BranchPolicy {
+                    branch: BranchKind::TcpGoogle,
+                    enabled: true,
+                    actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+                    fooling: vec![FoolingMode::BadSeq],
+                    split_pos: vec![SplitPos::MarkerOffset {
+                        marker: "midsld".into(),
+                        offset: 0,
+                    }],
+                    repeats: 5,
+                    badseq_increment: Some(1000),
+                    hostfakesplit_mod: Some("host=www.google.com".into()),
+                    fake_payload: tls_google.clone(),
+                    ..Default::default()
+                },
+                BranchPolicy {
+                    branch: BranchKind::TcpGeneral443,
+                    enabled: true,
+                    actions: vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+                    fooling: vec![FoolingMode::BadSeq],
+                    split_pos: vec![SplitPos::Abs(1)],
+                    repeats: 5,
+                    badseq_increment: Some(1000),
+                    hostfakesplit_mod: Some("host=mail.ru,altorder=1".into()),
+                    fake_payload: tls_alt.clone(),
+                    ..Default::default()
+                },
+            ],
+        },
+        StrategyGenome {
+            id: "zerodpi-builtin-tlsrec-disorder".into(),
+            name: "ZeroDPI (TlsRec+MultiDisorder)".into(),
+            branches: vec![
+                make_quic(6),
+                make_voice(),
+                make_media(Some(681)),
+                BranchPolicy {
+                    branch: BranchKind::TcpGoogle,
+                    enabled: true,
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multidisorder,
+                        DesyncAction::TlsRecordSplit,
+                        DesyncAction::InboundRstShield,
+                    ],
+                    fooling: vec![FoolingMode::Ts],
+                    split_pos: vec![
+                        SplitPos::Abs(1),
+                        SplitPos::MarkerOffset {
+                            marker: "midsld".into(),
+                            offset: 0,
+                        },
+                    ],
+                    repeats: 4,
+                    seqovl: Some(681),
+                    fake_payload: tls_google,
+                    ..Default::default()
+                },
+                BranchPolicy {
+                    branch: BranchKind::TcpGeneral443,
+                    enabled: true,
+                    actions: vec![
+                        DesyncAction::Fake,
+                        DesyncAction::Multidisorder,
+                        DesyncAction::TlsRecordSplit,
+                        DesyncAction::InboundRstShield,
+                    ],
+                    fooling: vec![FoolingMode::Ts],
+                    split_pos: vec![SplitPos::Abs(1)],
+                    repeats: 4,
+                    seqovl: Some(568),
                     fake_payload: tls_alt,
                     ..Default::default()
                 },
@@ -437,6 +535,8 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
     let mut filter_l7: Option<String> = None;
     let mut hostlists: Vec<String> = Vec::new();
     let mut hostlist_domains: Option<String> = None;
+    let mut wssize_opts: Option<(u16, u8)> = None;
+    let mut wssize_cutoff: Option<u8> = None;
 
     let mut policy = BranchPolicy {
         enabled: true,
@@ -455,13 +555,7 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
             "--hostlist" => hostlists.push(val.to_string()),
             "--hostlist-domains" => hostlist_domains = Some(val.to_string()),
             "--ip-id" => {
-                policy.ip_id = match val {
-                    "zero" => Some(IpIdMode::Zero),
-                    "seq" => Some(IpIdMode::Seq),
-                    "seqgroup" => Some(IpIdMode::SeqGroup),
-                    "rnd" => Some(IpIdMode::Rnd),
-                    _ => None,
-                };
+                policy.ip_id = parse_ip_id_mode(val);
             }
             "--dpi-desync" => {
                 for part in val.split(',') {
@@ -473,31 +567,27 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
                         "fakeddisorder" => Some(DesyncAction::Fakeddisorder),
                         "hostfakesplit" => Some(DesyncAction::Hostfakesplit),
                         "syndata" => Some(DesyncAction::Syndata),
+                        "tlsrec" => Some(DesyncAction::TlsRecordSplit),
                         _ => None,
                     };
-                    if let Some(a) = act
-                        && !policy.actions.contains(&a)
-                    {
-                        policy.actions.push(a);
+                    if let Some(a) = act {
+                        push_action_unique(&mut policy, a);
                     }
                 }
             }
+            "--lua-desync" => {
+                parse_lua_desync_directive(val, &mut policy);
+            }
+            "--wssize" => {
+                wssize_opts = parse_wssize_spec(val);
+            }
+            "--wssize-cutoff" => {
+                wssize_cutoff = parse_cutoff_u8(val);
+            }
             "--dpi-desync-fooling" => {
                 for part in val.split(',') {
-                    let fm = match part.trim() {
-                        "none" => Some(FoolingMode::None),
-                        "md5sig" => Some(FoolingMode::Md5Sig),
-                        "badseq" => Some(FoolingMode::BadSeq),
-                        "badsum" => Some(FoolingMode::BadSum),
-                        "datanoack" => Some(FoolingMode::DataNoAck),
-                        "ts" => Some(FoolingMode::Ts),
-                        "hopbyhop" => Some(FoolingMode::HopByHop),
-                        _ => None,
-                    };
-                    if let Some(f) = fm
-                        && !policy.fooling.contains(&f)
-                    {
-                        policy.fooling.push(f);
+                    if let Some(f) = parse_fooling_mode(part.trim()) {
+                        push_fooling_unique(&mut policy, f);
                     }
                 }
             }
@@ -514,7 +604,9 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
                 }
             }
             "--dpi-desync-ttl" => {
-                if let Ok(t) = val.parse::<u8>() {
+                if let Ok(t) = val.parse::<u8>()
+                    && t >= 1
+                {
                     policy.ttl = Some(t);
                 }
             }
@@ -553,6 +645,19 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
         }
     }
 
+    if let Some((win, scale)) = wssize_opts {
+        let act = if let Some(cutoff_pkts) = wssize_cutoff {
+            DesyncAction::YoutubeWs {
+                window: win.max(1),
+                scale: scale.min(14),
+                cutoff_pkts: cutoff_pkts.clamp(1, 64),
+            }
+        } else {
+            DesyncAction::Wssize { window: win, scale }
+        };
+        push_action_unique(&mut policy, act);
+    }
+
     if policy.actions.is_empty() {
         return None;
     }
@@ -578,6 +683,267 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
 
     policy.branch = branch;
     Some(policy)
+}
+
+fn push_action_unique(policy: &mut BranchPolicy, act: DesyncAction) {
+    if !policy.actions.contains(&act) {
+        policy.actions.push(act);
+    }
+}
+
+fn push_fooling_unique(policy: &mut BranchPolicy, fm: FoolingMode) {
+    if !policy.fooling.contains(&fm) {
+        policy.fooling.push(fm);
+    }
+}
+
+fn parse_ip_id_mode(val: &str) -> Option<IpIdMode> {
+    match val {
+        "zero" => Some(IpIdMode::Zero),
+        "seq" => Some(IpIdMode::Seq),
+        "seqgroup" => Some(IpIdMode::SeqGroup),
+        "rnd" => Some(IpIdMode::Rnd),
+        _ => None,
+    }
+}
+
+fn parse_fooling_mode(val: &str) -> Option<FoolingMode> {
+    match val {
+        "none" => Some(FoolingMode::None),
+        "md5sig" => Some(FoolingMode::Md5Sig),
+        "badseq" => Some(FoolingMode::BadSeq),
+        "badsum" => Some(FoolingMode::BadSum),
+        "datanoack" => Some(FoolingMode::DataNoAck),
+        "ts" => Some(FoolingMode::Ts),
+        "hopbyhop" => Some(FoolingMode::HopByHop),
+        _ => None,
+    }
+}
+
+fn parse_wssize_spec(val: &str) -> Option<(u16, u8)> {
+    let trimmed = val.trim();
+    if let Some((w_str, s_str)) = trimmed.split_once(':') {
+        let win = w_str.trim().parse::<u16>().ok()?;
+        let scale = s_str.trim().parse::<u8>().ok()?;
+        Some((win, scale))
+    } else {
+        let win = trimmed.parse::<u16>().ok()?;
+        Some((win, 0))
+    }
+}
+
+fn parse_cutoff_u8(val: &str) -> Option<u8> {
+    let digits = val.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+    digits.parse::<u8>().ok()
+}
+
+fn split_lua_desync_args(rest: &str) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    for part in rest.split(':') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !p.contains('=')
+            && let Some(prev) = args.last_mut()
+            && prev.starts_with("ip_autottl=")
+            && p.contains('-')
+            && p.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            prev.push(':');
+            prev.push_str(p);
+            continue;
+        }
+        args.push(p.to_string());
+    }
+    args
+}
+
+fn parse_lua_desync_directive(val: &str, policy: &mut BranchPolicy) {
+    let (func_raw, rest) = match val.split_once(':') {
+        Some((f, r)) => (f, r),
+        None => (val, ""),
+    };
+    let func = func_raw.trim().to_ascii_lowercase();
+    let args = split_lua_desync_args(rest);
+
+    if func == "wssize" {
+        let mut wsize: Option<u16> = None;
+        let mut scale: Option<u8> = None;
+        let mut cutoff: Option<u8> = None;
+        for arg in &args {
+            if let Some((k, v)) = arg.split_once('=') {
+                match k.trim() {
+                    "wsize" | "window" => {
+                        if let Ok(w) = v.trim().parse::<u16>() {
+                            wsize = Some(w);
+                        }
+                    }
+                    "scale" | "wscale" => {
+                        if let Ok(s) = v.trim().parse::<u8>() {
+                            scale = Some(s);
+                        }
+                    }
+                    "cutoff" => {
+                        cutoff = parse_cutoff_u8(v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let act = if let Some(cutoff_pkts) = cutoff {
+            DesyncAction::YoutubeWs {
+                window: wsize.unwrap_or(1).max(1),
+                scale: scale.unwrap_or(6).min(14),
+                cutoff_pkts: cutoff_pkts.clamp(1, 64),
+            }
+        } else {
+            DesyncAction::Wssize {
+                window: wsize.unwrap_or(1),
+                scale: scale.unwrap_or(0),
+            }
+        };
+        push_action_unique(policy, act);
+        return;
+    }
+
+    let action = match func.as_str() {
+        "fake" => Some(DesyncAction::Fake),
+        "multisplit" | "split2" => Some(DesyncAction::Multisplit),
+        "multidisorder" | "disorder2" => Some(DesyncAction::Multidisorder),
+        "fakedsplit" => Some(DesyncAction::Fakedsplit),
+        "fakeddisorder" => Some(DesyncAction::Fakeddisorder),
+        "hostfakesplit" => Some(DesyncAction::Hostfakesplit),
+        "tlsrec" => Some(DesyncAction::TlsRecordSplit),
+        "syndata" => Some(DesyncAction::Syndata),
+        _ => None,
+    };
+    let Some(act) = action else {
+        return;
+    };
+    push_action_unique(policy, act);
+
+    let mut hostfake_parts: Vec<String> = Vec::new();
+    for arg in &args {
+        if let Some((k, v)) = arg.split_once('=') {
+            let key = k.trim();
+            let v = v.trim();
+            match key {
+                "ip_ttl" | "ttl" => {
+                    if let Ok(t) = v.parse::<u8>()
+                        && t >= 1
+                    {
+                        policy.ttl = Some(t);
+                    }
+                }
+                "ip_autottl" | "autottl" => {
+                    let normalized = if !v.contains(':') && v.contains(',') {
+                        v.replacen(',', ":", 1)
+                    } else {
+                        v.to_string()
+                    };
+                    policy.autottl = Some(normalized);
+                }
+                "repeats" => {
+                    if let Ok(r) = v.parse::<u8>() {
+                        policy.repeats = r.clamp(1, 20);
+                    }
+                }
+                "blob" => {
+                    let cleaned = extract_bin_basename(v);
+                    if (cleaned.starts_with("0x")
+                        || cleaned.starts_with("0X")
+                        || is_bin_name(&cleaned))
+                        && (policy.fake_payload.is_none() || is_bin_name(&cleaned))
+                    {
+                        policy.fake_payload = Some(cleaned);
+                    }
+                }
+                "pos" | "midhost" => {
+                    for part in v.split(',') {
+                        if let Some(sp) = parse_split_pos(part.trim()) {
+                            policy.split_pos.push(sp);
+                        }
+                    }
+                }
+                "seqovl" => {
+                    if let Ok(ovl) = v.parse::<u16>() {
+                        policy.seqovl = Some(ovl);
+                    }
+                }
+                "seqovl_pattern" => {
+                    let cleaned = extract_bin_basename(v);
+                    if cleaned.starts_with("0x")
+                        || cleaned.starts_with("0X")
+                        || is_bin_name(&cleaned)
+                    {
+                        policy.seqovl_pattern = Some(cleaned);
+                    }
+                }
+                "tcp_md5" => {
+                    if v != "0" {
+                        push_fooling_unique(policy, FoolingMode::Md5Sig);
+                    }
+                }
+                "badsum" => {
+                    if v != "0" {
+                        push_fooling_unique(policy, FoolingMode::BadSum);
+                    }
+                }
+                "tcp_seq" => {
+                    push_fooling_unique(policy, FoolingMode::BadSeq);
+                    if let Ok(inc) = v.parse::<i64>() {
+                        policy.badseq_increment = Some(inc);
+                    }
+                }
+                "tcp_ts" => {
+                    push_fooling_unique(policy, FoolingMode::Ts);
+                }
+                "tcp_flags_unset" => {
+                    if v.eq_ignore_ascii_case("ack") {
+                        push_fooling_unique(policy, FoolingMode::DataNoAck);
+                    }
+                }
+                "fooling" => {
+                    for part in v.split(',') {
+                        if let Some(f) = parse_fooling_mode(part.trim()) {
+                            push_fooling_unique(policy, f);
+                        }
+                    }
+                }
+                "ip_id" => {
+                    policy.ip_id = parse_ip_id_mode(v);
+                }
+                "tls_mod" => {
+                    policy.fake_tls_mod = Some(v.to_string());
+                }
+                "host" | "altorder" => {
+                    hostfake_parts.push(format!("{key}={v}"));
+                }
+                _ => {}
+            }
+        } else {
+            match arg.as_str() {
+                "tcp_md5" => push_fooling_unique(policy, FoolingMode::Md5Sig),
+                "badsum" => push_fooling_unique(policy, FoolingMode::BadSum),
+                "tcp_seq" => push_fooling_unique(policy, FoolingMode::BadSeq),
+                "tcp_ts" => push_fooling_unique(policy, FoolingMode::Ts),
+                "datanoack" => push_fooling_unique(policy, FoolingMode::DataNoAck),
+                _ => {}
+            }
+        }
+    }
+
+    if !hostfake_parts.is_empty() {
+        let joined = hostfake_parts.join(",");
+        match policy.hostfakesplit_mod {
+            Some(ref mut existing) => {
+                existing.push(',');
+                existing.push_str(&joined);
+            }
+            None => policy.hostfakesplit_mod = Some(joined),
+        }
+    }
 }
 
 fn classify_branch(
@@ -609,6 +975,9 @@ fn classify_branch(
     }
     if filter_tcp == Some("80") {
         return Some(BranchKind::TcpGeneral80);
+    }
+    if filter_l7.is_some_and(|l| l.contains("tls")) {
+        return Some(BranchKind::TcpGeneral443);
     }
     None
 }

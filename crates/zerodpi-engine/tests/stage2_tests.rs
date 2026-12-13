@@ -8,7 +8,9 @@ use zerodpi_engine::parser::quic::parse_quic_initial_sni;
 use zerodpi_engine::parser::tls::{
     ClientHelloReassembler, ReasmFeed, parse_tls_client_hello, resolve_tls_marker,
 };
-use zerodpi_engine::{BranchKind, import_zapret_seeds};
+use zerodpi_engine::{
+    BranchKind, DesyncAction, FoolingMode, SplitPos, builtin_fallback_seeds, import_zapret_seeds,
+};
 
 fn build_synthetic_client_hello(sni: &str, padding_ext_len: usize) -> Vec<u8> {
     let mut extensions = Vec::new();
@@ -291,4 +293,130 @@ start "zapret2" /min "%~dp0bin\winws2.exe" --filter-tcp=443 --hostlist="%~dp0lis
     assert_eq!(lib.genomes.len(), 1);
     assert_eq!(lib.genomes[0].name, "general (W2)");
     assert!(lib.genomes[0].validate(None).is_ok());
+}
+
+#[test]
+fn test_parse_winws2_lua_desync_and_wssize_cutoff() {
+    let dir = std::env::temp_dir().join("zerodpi_winws2_lua_desync_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bat = r#"@echo off
+start "zapret2" /min "%~dp0bin\winws2.exe" ^
+--filter-tcp=443 --hostlist="%~dp0lists\list-google.txt" --lua-desync=fake:blob=fake_default_tls:ip_autottl=2:3-20:repeats=4:tcp_md5 --lua-desync=multisplit:pos=1,midsld:seqovl=681 --wssize=1:6 --wssize-cutoff=n4 ^
+--new ^
+--filter-tcp=443 --hostlist="%~dp0lists\list-general.txt" --lua-desync=tlsrec --lua-desync=hostfakesplit:host=www.google.com:altorder=1:badsum:tcp_seq=1000 --lua-desync=wssize:wsize=2:scale=5:cutoff=n6 ^
+--new ^
+--filter-tcp=80 --lua-desync=fakeddisorder:pos=method+2:tcp_ts
+"#;
+    std::fs::write(dir.join("winws2_lua.bat"), bat).unwrap();
+    let lib = import_zapret_seeds(&dir).expect("parse winws2 lua-desync bat");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(lib.genomes.len(), 1);
+    let g = &lib.genomes[0];
+    assert!(
+        g.validate(None).is_ok(),
+        "validation failed: {:?}",
+        g.validate(None).err()
+    );
+    assert_eq!(g.branches.len(), 3);
+
+    let google = g
+        .branches
+        .iter()
+        .find(|b| b.branch == BranchKind::TcpGoogle)
+        .expect("TcpGoogle branch");
+    assert!(google.actions.contains(&DesyncAction::Fake));
+    assert!(google.actions.contains(&DesyncAction::Multisplit));
+    assert!(google.actions.contains(&DesyncAction::YoutubeWs {
+        window: 1,
+        scale: 6,
+        cutoff_pkts: 4,
+    }));
+    assert_eq!(google.autottl.as_deref(), Some("2:3-20"));
+    assert_eq!(google.repeats, 4);
+    assert_eq!(google.seqovl, Some(681));
+    assert!(google.fooling.contains(&FoolingMode::Md5Sig));
+    assert_eq!(
+        google.split_pos,
+        vec![
+            SplitPos::Abs(1),
+            SplitPos::MarkerOffset {
+                marker: "midsld".into(),
+                offset: 0
+            }
+        ]
+    );
+
+    let gen443 = g
+        .branches
+        .iter()
+        .find(|b| b.branch == BranchKind::TcpGeneral443)
+        .expect("TcpGeneral443 branch");
+    assert!(gen443.actions.contains(&DesyncAction::TlsRecordSplit));
+    assert!(gen443.actions.contains(&DesyncAction::Hostfakesplit));
+    assert!(gen443.actions.contains(&DesyncAction::YoutubeWs {
+        window: 2,
+        scale: 5,
+        cutoff_pkts: 6,
+    }));
+    assert!(gen443.fooling.contains(&FoolingMode::BadSum));
+    assert!(gen443.fooling.contains(&FoolingMode::BadSeq));
+    assert_eq!(gen443.badseq_increment, Some(1000));
+    assert_eq!(
+        gen443.hostfakesplit_mod.as_deref(),
+        Some("host=www.google.com,altorder=1")
+    );
+
+    let gen80 = g
+        .branches
+        .iter()
+        .find(|b| b.branch == BranchKind::TcpGeneral80)
+        .expect("TcpGeneral80 branch");
+    assert!(gen80.actions.contains(&DesyncAction::Fakeddisorder));
+    assert!(gen80.fooling.contains(&FoolingMode::Ts));
+}
+
+#[test]
+fn test_builtin_fallback_seeds_count_and_validation() {
+    let seeds = builtin_fallback_seeds(&[]);
+    assert!(
+        seeds.len() >= 6,
+        "expected >= 6 builtin fallback seeds, got {}",
+        seeds.len()
+    );
+    let mut ids = std::collections::HashSet::new();
+    let mut has_yt_ws_anti16kb = false;
+    for g in &seeds {
+        assert!(
+            g.validate(None).is_ok(),
+            "builtin seed {} failed validate(None): {:?}",
+            g.id,
+            g.validate(None).err()
+        );
+        assert!(ids.insert(g.id.clone()), "duplicate seed id {}", g.id);
+        assert!(
+            g.branches
+                .iter()
+                .any(|b| b.branch == BranchKind::TcpGeneral443)
+        );
+        if g.id.contains("youtube-ws-anti16kb") {
+            let google = g
+                .branches
+                .iter()
+                .find(|b| b.branch == BranchKind::TcpGoogle)
+                .expect("TcpGoogle in youtube-ws-anti16kb");
+            let has_yt = google
+                .actions
+                .iter()
+                .any(|a| matches!(a, DesyncAction::YoutubeWs { .. }));
+            let has_anti16 = google
+                .actions
+                .iter()
+                .any(|a| matches!(a, DesyncAction::StreamThrottleBypass { .. }));
+            assert!(has_yt && has_anti16);
+            has_yt_ws_anti16kb = true;
+        }
+    }
+    assert!(has_yt_ws_anti16kb);
 }

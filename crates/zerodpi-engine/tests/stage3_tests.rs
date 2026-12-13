@@ -1692,3 +1692,378 @@ fn test_real_windivert_dll_process_filters_and_socket_eval_filter() {
         .expect("eval socket ABI fields against real WinDivert.dll")
     );
 }
+
+fn build_synack_with_wscale(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    window: u16,
+    wscale: u8,
+) -> Vec<u8> {
+    // 20B IPv4 + 24B TCP (20B base + 4B WScale(kind=3,len=3,shift)+NOP)
+    let tcp_hdr_len = 24usize;
+    let total_len = 20 + tcp_hdr_len;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[4..6].copy_from_slice(&0x2222u16.to_be_bytes());
+    pkt[8] = 54;
+    pkt[9] = IPPROTO_TCP;
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    recalc_ipv4_checksum(&mut pkt);
+
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..28].copy_from_slice(&9000u32.to_be_bytes());
+    pkt[28..32].copy_from_slice(&5000u32.to_be_bytes());
+    pkt[32] = ((tcp_hdr_len / 4) as u8) << 4;
+    pkt[33] = TCP_SYN | TCP_ACK;
+    pkt[34..36].copy_from_slice(&window.to_be_bytes());
+    pkt[40] = 3; // Kind = Window Scale
+    pkt[41] = 3; // Length = 3
+    pkt[42] = wscale;
+    pkt[43] = 1; // NOP
+    recalc_tcp_checksum(&mut pkt);
+    pkt
+}
+
+#[test]
+fn test_youtube_ws_clamps_synack_scale_and_releases_after_cutoff() {
+    let mut inc_ips = IpMatcher::new();
+    inc_ips.insert_cidr("142.250.74.14/32");
+    inc_ips.finalize();
+    let mut inc_hosts = HostMatcher::new();
+    inc_hosts.insert("youtube.com");
+    let rm = RuleMatcher {
+        include_hosts: inc_hosts,
+        exclude_hosts: HostMatcher::new(),
+        include_ips: inc_ips,
+        exclude_ips: IpMatcher::new(),
+    };
+    let genome = StrategyGenome {
+        id: "yt-ws-test".into(),
+        name: "yt-ws-test".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![DesyncAction::YoutubeWs {
+                window: 1,
+                scale: 6,
+                cutoff_pkts: 4,
+            }],
+            ..Default::default()
+        }],
+    };
+    let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Inbound SYN-ACK with window=65535 and wscale=8 -> clamped to window=1, wscale=6
+    let synack =
+        build_synack_with_wscale([142, 250, 74, 14], [192, 168, 0, 10], 443, 54321, 65535, 8);
+    match process_packet(&synack, false, 10, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 1);
+            let p = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(p.window, 1);
+            assert_eq!(pkts[0][42], 6);
+            let mut verify = pkts[0].clone();
+            assert!(recalc_tcp_checksum(&mut verify));
+            assert_eq!(verify, pkts[0], "TCP checksum must be valid");
+        }
+        other => panic!("expected Replace on SYN-ACK, got {other:?}"),
+    }
+    assert_eq!(stats.youtube_ws_clamped, 1);
+
+    // 2..4. Outbound ACKs #1, #2, #3 within cutoff_pkts=4 -> clamped to window=1
+    for seq_n in 0..3u32 {
+        let ack_pkt = build_synthetic_ipv4_tcp_packet(
+            [192, 168, 0, 10],
+            [142, 250, 74, 14],
+            54321,
+            443,
+            5000 + seq_n,
+            9001,
+            TCP_ACK,
+            64,
+            65535,
+            &[],
+        );
+        match process_packet(
+            &ack_pkt,
+            true,
+            20 + seq_n as u64,
+            &mut ct,
+            &policy,
+            &mut stats,
+        ) {
+            PacketAction::Replace(pkts) => {
+                assert_eq!(pkts.len(), 1);
+                let p = ParsedPacket::parse(&pkts[0]).unwrap();
+                assert_eq!(p.window, 1);
+                let mut verify = pkts[0].clone();
+                assert!(recalc_tcp_checksum(&mut verify));
+                assert_eq!(verify, pkts[0]);
+            }
+            other => panic!("expected Replace on early ACK #{seq_n}, got {other:?}"),
+        }
+    }
+    assert_eq!(stats.youtube_ws_clamped, 4);
+
+    // 5. Outbound ACK & data after cutoff_pkts=4 -> Pass untouched (uncapped streaming)
+    let uncapped_ack = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        5003,
+        9001,
+        TCP_ACK,
+        64,
+        65535,
+        &[],
+    );
+    assert_eq!(
+        process_packet(&uncapped_ack, true, 30, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    let uncapped_data = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        54321,
+        443,
+        5003,
+        9001,
+        TCP_ACK | TCP_PSH,
+        64,
+        65535,
+        &[0x17; 1400],
+    );
+    assert_eq!(
+        process_packet(&uncapped_data, true, 40, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(stats.youtube_ws_clamped, 4);
+}
+
+#[test]
+fn test_stream_throttle_bypass_segments_before_cutoff_and_passes_after() {
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![
+                DesyncAction::Fake,
+                DesyncAction::Multisplit,
+                DesyncAction::StreamThrottleBypass {
+                    max_segment: 512,
+                    cutoff_bytes: 2500,
+                },
+            ],
+            fooling: vec![FoolingMode::BadSeq],
+            split_pos: vec![SplitPos::Abs(1)],
+            repeats: 1,
+            ..Default::default()
+        }],
+        "youtube.com",
+    );
+
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Packet 1: TLS ClientHello must still undergo normal initial desync
+    let tls_ch = build_synthetic_tls_payload("www.youtube.com");
+    let ch_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 99],
+        56100,
+        443,
+        1000,
+        8000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_ch,
+    );
+    match process_packet(&ch_pkt, true, 10, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert!(pkts.len() >= 2, "ClientHello desync must emit fake+split");
+        }
+        other => panic!("expected ClientHello desync Replace, got {other:?}"),
+    }
+    assert_eq!(stats.stream_anti16kb_applied, 0);
+
+    // 2. Post-ClientHello oversized payload (1500B > 512B, prior_outbound_bytes < 2500B)
+    let stream1: Vec<u8> = (0..1500u32).map(|i| (i % 251) as u8).collect();
+    let pkt1 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 99],
+        56100,
+        443,
+        2000,
+        8000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &stream1,
+    );
+    match process_packet(&pkt1, true, 20, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(chunks) => {
+            assert_eq!(chunks.len(), 3);
+            let mut reassembled = Vec::new();
+            let expected_lens = [512usize, 512, 476];
+            let mut expected_seq = 2000u32;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let p = ParsedPacket::parse(chunk).unwrap();
+                assert_eq!(p.seq, expected_seq);
+                assert_eq!(p.payload_len, expected_lens[idx]);
+                if idx + 1 < chunks.len() {
+                    assert_eq!(p.tcp_flags & TCP_PSH, 0);
+                } else {
+                    assert_ne!(p.tcp_flags & TCP_PSH, 0);
+                }
+                let mut verify = chunk.clone();
+                assert!(recalc_ipv4_checksum(&mut verify));
+                assert!(recalc_tcp_checksum(&mut verify));
+                assert_eq!(verify, *chunk, "invalid checksum on chunk {idx}");
+                reassembled.extend_from_slice(p.payload(chunk));
+                expected_seq = expected_seq.wrapping_add(expected_lens[idx] as u32);
+            }
+            assert_eq!(reassembled, stream1);
+        }
+        other => panic!("expected segmented Replace, got {other:?}"),
+    }
+    assert_eq!(stats.stream_anti16kb_applied, 1);
+
+    // 3. Second post-ClientHello payload (1000B, prior_outbound_bytes ~ 1560 < 2500)
+    let stream2: Vec<u8> = (0..1000u32).map(|i| ((i * 7) % 253) as u8).collect();
+    let pkt2 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 99],
+        56100,
+        443,
+        3500,
+        8000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &stream2,
+    );
+    match process_packet(&pkt2, true, 30, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(chunks) => {
+            assert_eq!(chunks.len(), 2);
+            let mut reassembled = Vec::new();
+            for chunk in &chunks {
+                let p = ParsedPacket::parse(chunk).unwrap();
+                assert!(p.payload_len <= 512);
+                reassembled.extend_from_slice(p.payload(chunk));
+            }
+            assert_eq!(reassembled, stream2);
+        }
+        other => panic!("expected segmented Replace on pkt2, got {other:?}"),
+    }
+    assert_eq!(stats.stream_anti16kb_applied, 2);
+
+    // 4. Third post-ClientHello payload (1200B, prior_outbound_bytes >= 2500) -> Pass untouched
+    let stream3 = vec![0x5Au8; 1200];
+    let pkt3 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 99],
+        56100,
+        443,
+        4500,
+        8000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &stream3,
+    );
+    assert_eq!(
+        process_packet(&pkt3, true, 40, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(stats.stream_anti16kb_applied, 2);
+}
+
+#[test]
+fn test_youtube_ws_and_stream_throttle_validation_and_share_code_roundtrip() {
+    let valid = StrategyGenome {
+        id: "z913-roundtrip".into(),
+        name: "Z913 Roundtrip".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGoogle,
+            enabled: true,
+            actions: vec![
+                DesyncAction::YoutubeWs {
+                    window: 1,
+                    scale: 6,
+                    cutoff_pkts: 4,
+                },
+                DesyncAction::StreamThrottleBypass {
+                    max_segment: 1200,
+                    cutoff_bytes: 65_536,
+                },
+            ],
+            ..Default::default()
+        }],
+    };
+    assert!(valid.validate(None).is_ok());
+    let code = valid.to_share_code().expect("encode share code");
+    let decoded = StrategyGenome::from_share_code(&code).expect("decode share code");
+    assert_eq!(decoded, valid);
+    assert_eq!(decoded.canonical_hash(), valid.canonical_hash());
+    assert!(valid.complexity_score() >= 3);
+
+    for bad_action in [
+        DesyncAction::YoutubeWs {
+            window: 0,
+            scale: 6,
+            cutoff_pkts: 4,
+        },
+        DesyncAction::YoutubeWs {
+            window: 1,
+            scale: 15,
+            cutoff_pkts: 4,
+        },
+        DesyncAction::YoutubeWs {
+            window: 1,
+            scale: 6,
+            cutoff_pkts: 0,
+        },
+        DesyncAction::YoutubeWs {
+            window: 1,
+            scale: 6,
+            cutoff_pkts: 65,
+        },
+        DesyncAction::StreamThrottleBypass {
+            max_segment: 255,
+            cutoff_bytes: 65_536,
+        },
+        DesyncAction::StreamThrottleBypass {
+            max_segment: 1461,
+            cutoff_bytes: 65_536,
+        },
+        DesyncAction::StreamThrottleBypass {
+            max_segment: 1200,
+            cutoff_bytes: 1023,
+        },
+        DesyncAction::StreamThrottleBypass {
+            max_segment: 1200,
+            cutoff_bytes: 1_048_577,
+        },
+    ] {
+        let bad = StrategyGenome {
+            id: "bad".into(),
+            name: "Bad".into(),
+            branches: vec![BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![bad_action],
+                ..Default::default()
+            }],
+        };
+        assert!(bad.validate(None).is_err());
+    }
+}

@@ -7,8 +7,9 @@ use crate::conntrack::{ConntrackTable, compute_autottl, is_likely_spoofed_rst};
 use crate::genome::{BranchKind, DesyncAction, FoolingMode, IpIdMode, SplitPos};
 use crate::matcher::MatchDecision;
 use crate::packet::{
-    IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TcpCraftOpts, build_tcp_packet, build_udp_packet,
-    clamp_tcp_window, craft_fake_host_slice, split_tls_into_two_records,
+    IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_PSH, TcpCraftOpts, build_tcp_packet,
+    build_udp_packet, clamp_tcp_window, clamp_tcp_window_and_scale, craft_fake_host_slice,
+    split_tls_into_two_records,
 };
 use crate::parser::http::{HttpRequestInfo, parse_http_request};
 use crate::parser::quic::parse_quic_initial_sni;
@@ -28,6 +29,8 @@ pub struct DesyncStats {
     pub packets_emitted: u64,
     pub fake_rsts_dropped: u64,
     pub wssize_clamped: u64,
+    pub youtube_ws_clamped: u64,
+    pub stream_anti16kb_applied: u64,
     pub quic_desynced: u64,
     pub discord_voice_desynced: u64,
     pub process_excluded: u64,
@@ -112,6 +115,9 @@ fn handle_inbound(
     let key = parsed.flow_key(false);
     let entry = conntrack.get_or_insert(key, now_ms);
     entry.inbound_pkts = entry.inbound_pkts.saturating_add(1);
+    entry.inbound_bytes = entry
+        .inbound_bytes
+        .saturating_add(parsed.payload(raw).len() as u32);
     let is_excluded = policy.general_matcher.exclude_ips.matches_ip(parsed.src_ip)
         || entry.cached_decision == Some(MatchDecision::Excluded);
     let is_included = !is_excluded
@@ -122,7 +128,21 @@ fn handle_inbound(
     if parsed.is_syn_ack() {
         entry.synack_ttl = Some(parsed.ttl);
         entry.synack_ipid = Some(parsed.ip_id);
-        if is_included
+        let yt_ws = match entry.cached_branch {
+            Some(bk) => policy.branches.get(&bk).and_then(|b| b.youtube_ws),
+            None => policy.any_youtube_ws,
+        };
+        if is_included && let Some((win, scale, cutoff_pkts)) = yt_ws {
+            if entry.wssize_applied_pkts < cutoff_pkts as u16
+                && let Some(clamped) = clamp_tcp_window_and_scale(raw, parsed, win, Some(scale))
+            {
+                entry.wssize_applied_pkts = entry.wssize_applied_pkts.saturating_add(1);
+                stats.youtube_ws_clamped += 1;
+                stats.packets_desynced += 1;
+                stats.packets_emitted += 1;
+                return PacketAction::Replace(vec![clamped]);
+            }
+        } else if is_included
             && let Some(win) = policy.any_wssize
             && parsed.window > win
             && let Some(clamped) = clamp_tcp_window(raw, parsed, win)
@@ -173,6 +193,42 @@ fn handle_outbound_tcp(
             stats.packets_desynced += 1;
             stats.packets_emitted += 1;
             return PacketAction::Replace(vec![syn_pkt]);
+        }
+        if (parsed.tcp_flags & TCP_ACK) != 0 && !parsed.is_rst() && !parsed.is_syn_only() {
+            let key = parsed.flow_key(true);
+            let ip_included = !policy.general_matcher.exclude_ips.matches_ip(parsed.dst_ip)
+                && !policy.general_matcher.include_ips.is_empty()
+                && policy.general_matcher.include_ips.matches_ip(parsed.dst_ip);
+            let entry_opt = if ip_included && policy.any_youtube_ws.is_some() {
+                Some(conntrack.get_or_insert(key, now_ms))
+            } else {
+                conntrack.get_mut(&key)
+            };
+            if let Some(entry) = entry_opt
+                && entry.cached_decision != Some(MatchDecision::Excluded)
+            {
+                let yt_ws = match entry.cached_decision {
+                    Some(MatchDecision::Included) => entry
+                        .cached_branch
+                        .and_then(|bk| policy.branches.get(&bk))
+                        .and_then(|b| b.youtube_ws),
+                    None if ip_included => policy.any_youtube_ws,
+                    _ => None,
+                };
+                if let Some((win, _scale, cutoff_pkts)) = yt_ws
+                    && entry.wssize_applied_pkts < cutoff_pkts as u16
+                {
+                    entry.wssize_applied_pkts = entry.wssize_applied_pkts.saturating_add(1);
+                    if parsed.window > win
+                        && let Some(clamped) = clamp_tcp_window(raw, parsed, win)
+                    {
+                        stats.youtube_ws_clamped += 1;
+                        stats.packets_desynced += 1;
+                        stats.packets_emitted += 1;
+                        return PacketAction::Replace(vec![clamped]);
+                    }
+                }
+            }
         }
         stats.packets_passed += 1;
         return PacketAction::Pass;
@@ -274,7 +330,58 @@ fn handle_outbound_tcp(
         return PacketAction::Pass;
     };
 
+    let (prior_outbound_bytes, clamp_yt_win) = {
+        let entry = conntrack.get_or_insert(key, now_ms);
+        let prior = entry.outbound_bytes;
+        entry.outbound_bytes = entry.outbound_bytes.saturating_add(payload.len() as u32);
+        let clamp_win = if let Some((win, _scale, cutoff_pkts)) = branch.youtube_ws {
+            if entry.wssize_applied_pkts < cutoff_pkts as u16 {
+                entry.wssize_applied_pkts = entry.wssize_applied_pkts.saturating_add(1);
+                Some(win)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (prior, clamp_win)
+    };
+
     if pkt_num > branch.cutoff_pkts || matches!(l7, L7Metadata::None) {
+        if let Some((max_segment, cutoff_bytes)) = branch.stream_throttle
+            && prior_outbound_bytes < cutoff_bytes
+            && payload.len() > max_segment as usize
+        {
+            let chunks = segment_stream_payload(
+                raw,
+                parsed,
+                payload,
+                max_segment as usize,
+                branch,
+                clamp_yt_win,
+            );
+            if !chunks.is_empty() {
+                if let Some(entry) = conntrack.get_mut(&key) {
+                    entry.stream_split_pkts = entry.stream_split_pkts.saturating_add(1);
+                }
+                if clamp_yt_win.is_some_and(|win| parsed.window > win) {
+                    stats.youtube_ws_clamped += 1;
+                }
+                stats.stream_anti16kb_applied += 1;
+                stats.packets_desynced += 1;
+                stats.packets_emitted += chunks.len() as u64;
+                return PacketAction::Replace(chunks);
+            }
+        }
+        if let Some(win) = clamp_yt_win
+            && parsed.window > win
+            && let Some(clamped) = clamp_tcp_window(raw, parsed, win)
+        {
+            stats.youtube_ws_clamped += 1;
+            stats.packets_desynced += 1;
+            stats.packets_emitted += 1;
+            return PacketAction::Replace(vec![clamped]);
+        }
         stats.packets_passed += 1;
         return PacketAction::Pass;
     }
@@ -294,7 +401,7 @@ fn handle_outbound_tcp(
         active_l7 = L7Metadata::None;
     }
 
-    let out_packets = craft_tcp_desync_sequence(
+    let mut out_packets = craft_tcp_desync_sequence(
         raw,
         parsed,
         &working_payload,
@@ -308,10 +415,67 @@ fn handle_outbound_tcp(
         stats.packets_passed += 1;
         PacketAction::Pass
     } else {
+        if let Some(win) = clamp_yt_win
+            && parsed.window > win
+        {
+            for pkt in &mut out_packets {
+                if let Some(p_parsed) = ParsedPacket::parse(pkt)
+                    && let Some(clamped) = clamp_tcp_window(pkt, &p_parsed, win)
+                {
+                    *pkt = clamped;
+                }
+            }
+            stats.youtube_ws_clamped += 1;
+        }
         stats.packets_desynced += 1;
         stats.packets_emitted += out_packets.len() as u64;
         PacketAction::Replace(out_packets)
     }
+}
+
+fn segment_stream_payload(
+    raw: &[u8],
+    parsed: &ParsedPacket,
+    payload: &[u8],
+    max_segment: usize,
+    branch: &CompiledBranch,
+    clamp_win: Option<u16>,
+) -> Vec<Vec<u8>> {
+    if max_segment == 0 {
+        return Vec::new();
+    }
+    let total_chunks = payload.len().div_ceil(max_segment);
+    let mut out = Vec::with_capacity(total_chunks);
+    let mut offset = 0usize;
+    for idx in 0..total_chunks {
+        let end = (offset + max_segment).min(payload.len());
+        let chunk = &payload[offset..end];
+        let is_last = idx + 1 == total_chunks;
+        let opts = TcpCraftOpts {
+            seq_delta: offset as i64,
+            ip_id: map_ip_id(branch.policy.ip_id, parsed.ip_id),
+            flags_override: if is_last {
+                None
+            } else {
+                Some(parsed.tcp_flags & !TCP_PSH)
+            },
+            ..Default::default()
+        };
+        if let Some(mut pkt) = build_tcp_packet(raw, parsed, chunk, opts) {
+            if let Some(win) = clamp_win
+                && parsed.window > win
+                && let Some(p_parsed) = ParsedPacket::parse(&pkt)
+                && let Some(clamped) = clamp_tcp_window(&pkt, &p_parsed, win)
+            {
+                pkt = clamped;
+            }
+            out.push(pkt);
+        } else {
+            return Vec::new();
+        }
+        offset = end;
+    }
+    out
 }
 
 fn match_tcp_branch(

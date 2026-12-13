@@ -16,6 +16,10 @@ pub struct FlowEntry {
     pub synack_ipid: Option<u16>,
     pub outbound_data_pkts: u16,
     pub inbound_pkts: u16,
+    pub outbound_bytes: u32,
+    pub inbound_bytes: u32,
+    pub wssize_applied_pkts: u16,
+    pub stream_split_pkts: u16,
     pub cached_decision: Option<MatchDecision>,
     pub cached_branch: Option<BranchKind>,
     pub reassembler: Option<ClientHelloReassembler>,
@@ -78,6 +82,10 @@ impl ConntrackTable {
 
     pub fn get(&self, key: &FlowKey) -> Option<&FlowEntry> {
         self.entries.get(key)
+    }
+
+    pub fn get_mut(&mut self, key: &FlowKey) -> Option<&mut FlowEntry> {
+        self.entries.get_mut(key)
     }
 
     pub fn get_or_insert(&mut self, key: FlowKey, now_ms: u64) -> &mut FlowEntry {

@@ -37,4 +37,4 @@ pub use policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
 pub use process_map::{
     ProcessPolicyConfig, ProcessRole, ProcessSocketMap, SocketEndpointKey, SocketEntry,
 };
-pub use seed::{SeedLibrary, import_zapret_seeds};
+pub use seed::{SeedLibrary, builtin_fallback_seeds, import_zapret_seeds};

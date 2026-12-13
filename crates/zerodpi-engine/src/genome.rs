@@ -161,7 +161,19 @@ pub enum DesyncAction {
     Hostfakesplit,
     Syndata,
     TlsRecordSplit,
-    Wssize { window: u16, scale: u8 },
+    Wssize {
+        window: u16,
+        scale: u8,
+    },
+    YoutubeWs {
+        window: u16,
+        scale: u8,
+        cutoff_pkts: u8,
+    },
+    StreamThrottleBypass {
+        max_segment: u16,
+        cutoff_bytes: u32,
+    },
     InboundRstShield,
 }
 
@@ -412,6 +424,50 @@ impl BranchPolicy {
                 "{:?}: rst_ttl_threshold {th} must be within 2..=32",
                 self.branch
             ));
+        }
+
+        for act in &self.actions {
+            match act {
+                DesyncAction::YoutubeWs {
+                    window,
+                    scale,
+                    cutoff_pkts,
+                } => {
+                    if *window < 1 {
+                        errors.push(format!("{:?}: youtube_ws window must be >= 1", self.branch));
+                    }
+                    if *scale > 14 {
+                        errors.push(format!(
+                            "{:?}: youtube_ws scale {scale} exceeds maximum 14",
+                            self.branch
+                        ));
+                    }
+                    if !(1..=64).contains(cutoff_pkts) {
+                        errors.push(format!(
+                            "{:?}: youtube_ws cutoff_pkts {cutoff_pkts} must be within 1..=64",
+                            self.branch
+                        ));
+                    }
+                }
+                DesyncAction::StreamThrottleBypass {
+                    max_segment,
+                    cutoff_bytes,
+                } => {
+                    if !(256..=1460).contains(max_segment) {
+                        errors.push(format!(
+                            "{:?}: stream_throttle max_segment {max_segment} must be within 256..=1460",
+                            self.branch
+                        ));
+                    }
+                    if !(1024..=1_048_576).contains(cutoff_bytes) {
+                        errors.push(format!(
+                            "{:?}: stream_throttle cutoff_bytes {cutoff_bytes} must be within 1024..=1048576",
+                            self.branch
+                        ));
+                    }
+                }
+                _ => {}
+            }
         }
 
         errors

@@ -243,7 +243,7 @@ fn parse_l4(
     }
 }
 
-fn find_tcp_tsval_offset(opts: &[u8]) -> Option<usize> {
+fn find_tcp_opt_value_offset(opts: &[u8], target_kind: u8, target_len: usize) -> Option<usize> {
     let mut i = 0usize;
     while i < opts.len() {
         let kind = opts[i];
@@ -258,7 +258,7 @@ fn find_tcp_tsval_offset(opts: &[u8]) -> Option<usize> {
                 if len < 2 || i + len > opts.len() {
                     break;
                 }
-                if kind == 8 && len == 10 {
+                if kind == target_kind && len == target_len {
                     return Some(i + 2);
                 }
                 i += len;
@@ -266,6 +266,10 @@ fn find_tcp_tsval_offset(opts: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+fn find_tcp_tsval_offset(opts: &[u8]) -> Option<usize> {
+    find_tcp_opt_value_offset(opts, 8, 10)
 }
 
 fn ones_complement_sum(mut sum: u32, data: &[u8]) -> u32 {
@@ -534,13 +538,54 @@ pub fn build_udp_packet(
     Some(out)
 }
 
-/// Rewrites TCP receive window on inbound SYN-ACK (`DesyncAction::Wssize`).
+/// Rewrites TCP receive window on inbound SYN-ACK (`DesyncAction::Wssize`) or early outbound packets.
 pub fn clamp_tcp_window(pkt: &[u8], parsed: &ParsedPacket, new_window: u16) -> Option<Vec<u8>> {
     if parsed.l4_proto != IPPROTO_TCP || pkt.len() < parsed.l4_offset + 20 {
         return None;
     }
     let mut out = pkt.to_vec();
     out[parsed.l4_offset + 14..parsed.l4_offset + 16].copy_from_slice(&new_window.to_be_bytes());
+    recalc_tcp_checksum(&mut out);
+    Some(out)
+}
+
+/// Clamps TCP receive window and optional TCP Window Scale option (kind=3, len=3) on SYN-ACK.
+pub fn clamp_tcp_window_and_scale(
+    pkt: &[u8],
+    parsed: &ParsedPacket,
+    new_window: u16,
+    new_scale: Option<u8>,
+) -> Option<Vec<u8>> {
+    if parsed.l4_proto != IPPROTO_TCP || pkt.len() < parsed.l4_offset + parsed.l4_header_len {
+        return None;
+    }
+    let mut out = pkt.to_vec();
+    let mut changed = false;
+
+    if parsed.window > new_window {
+        out[parsed.l4_offset + 14..parsed.l4_offset + 16]
+            .copy_from_slice(&new_window.to_be_bytes());
+        changed = true;
+    }
+
+    if let Some(scale) = new_scale
+        && parsed.l4_header_len > 20
+        && let Some(rel) = find_tcp_opt_value_offset(
+            &pkt[parsed.l4_offset + 20..parsed.l4_offset + parsed.l4_header_len],
+            3,
+            3,
+        )
+    {
+        let abs = parsed.l4_offset + 20 + rel;
+        if out[abs] != scale {
+            out[abs] = scale;
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
     recalc_tcp_checksum(&mut out);
     Some(out)
 }

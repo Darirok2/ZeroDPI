@@ -23,6 +23,8 @@ pub struct CompiledBranch {
     pub cutoff_pkts: u16,
     pub fake_host_name: Option<String>,
     pub fake_host_altorder: bool,
+    pub youtube_ws: Option<(u16, u8, u8)>,
+    pub stream_throttle: Option<(u16, u32)>,
 }
 
 impl CompiledBranch {
@@ -53,6 +55,27 @@ impl CompiledBranch {
         let (fake_host_name, fake_host_altorder) =
             parse_hostfakesplit_mod(policy.hostfakesplit_mod.as_deref());
 
+        let mut youtube_ws = None;
+        let mut stream_throttle = None;
+        for act in &policy.actions {
+            match act {
+                DesyncAction::YoutubeWs {
+                    window,
+                    scale,
+                    cutoff_pkts,
+                } => {
+                    youtube_ws = Some((*window, *scale, *cutoff_pkts));
+                }
+                DesyncAction::StreamThrottleBypass {
+                    max_segment,
+                    cutoff_bytes,
+                } => {
+                    stream_throttle = Some((*max_segment, *cutoff_bytes));
+                }
+                _ => {}
+            }
+        }
+
         Self {
             policy,
             fake_payload_bytes,
@@ -60,6 +83,8 @@ impl CompiledBranch {
             cutoff_pkts,
             fake_host_name,
             fake_host_altorder,
+            youtube_ws,
+            stream_throttle,
         }
     }
 }
@@ -75,6 +100,7 @@ pub struct CompiledPolicy {
     pub discord_media_matcher: RuleMatcher,
     pub rst_ttl_threshold: u8,
     pub any_wssize: Option<u16>,
+    pub any_youtube_ws: Option<(u16, u8, u8)>,
     pub any_rst_shield: bool,
     pub process_policy: ProcessPolicyConfig,
 }
@@ -214,6 +240,7 @@ impl CompiledPolicy {
     ) -> Self {
         let mut branches = HashMap::new();
         let mut any_wssize: Option<u16> = None;
+        let mut any_youtube_ws: Option<(u16, u8, u8)> = None;
         let mut any_rst_shield = false;
         let mut rst_ttl_threshold: Option<u8> = None;
 
@@ -230,6 +257,17 @@ impl CompiledPolicy {
                 match act {
                     DesyncAction::Wssize { window, .. } => {
                         any_wssize = Some(any_wssize.map_or(*window, |prev| prev.min(*window)));
+                    }
+                    DesyncAction::YoutubeWs {
+                        window,
+                        scale,
+                        cutoff_pkts,
+                    } => {
+                        let next = (*window, *scale, *cutoff_pkts);
+                        any_youtube_ws = Some(
+                            any_youtube_ws
+                                .map_or(next, |prev| if next.0 < prev.0 { next } else { prev }),
+                        );
                     }
                     DesyncAction::InboundRstShield => {
                         any_rst_shield = true;
@@ -250,6 +288,7 @@ impl CompiledPolicy {
             discord_media_matcher,
             rst_ttl_threshold: rst_ttl_threshold.unwrap_or(6),
             any_wssize,
+            any_youtube_ws,
             any_rst_shield,
             process_policy: ProcessPolicyConfig::default(),
         }

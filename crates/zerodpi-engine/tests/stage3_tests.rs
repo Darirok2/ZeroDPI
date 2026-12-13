@@ -5,7 +5,9 @@ use std::sync::Arc;
 use zerodpi_engine::conntrack::{
     ConntrackTable, MAX_FLOWS, compute_autottl, is_likely_spoofed_rst,
 };
-use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
+use zerodpi_engine::desync::{
+    DesyncStats, PacketAction, process_packet, process_packet_with_process,
+};
 use zerodpi_engine::matcher::{HostMatcher, IpMatcher, RuleMatcher};
 use zerodpi_engine::packet::{
     FlowKey, IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN,
@@ -14,7 +16,12 @@ use zerodpi_engine::packet::{
 };
 use zerodpi_engine::parser::tls::parse_tls_client_hello;
 use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
-use zerodpi_engine::windivert::{WinDivertAddress, WinDivertApi, build_safe_filter};
+use zerodpi_engine::process_map::{ProcessPolicyConfig, ProcessRole, ProcessSocketMap};
+use zerodpi_engine::windivert::{
+    SocketEventData, WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_LAYER_SOCKET, WinDivertAddress,
+    WinDivertApi, build_safe_filter, build_safe_filter_with_process_mode,
+    build_socket_tracker_filter,
+};
 use zerodpi_engine::{
     BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
 };
@@ -1400,4 +1407,288 @@ fn test_share_code_roundtrip_and_invalid_rejection() {
     assert!(StrategyGenome::from_share_code("invalid:abc").is_err());
     assert!(StrategyGenome::from_share_code("zdpi1:").is_err());
     assert!(StrategyGenome::from_share_code("zdpi1:!!!").is_err());
+}
+
+#[test]
+fn test_process_excluded_game_bypasses_tls_and_udp_desync() {
+    let policy = make_in_memory_policy(
+        vec![
+            BranchPolicy {
+                branch: BranchKind::TcpGoogle,
+                enabled: true,
+                actions: vec![DesyncAction::Multisplit],
+                split_pos: vec![SplitPos::Abs(1)],
+                repeats: 1,
+                ..Default::default()
+            },
+            BranchPolicy {
+                branch: BranchKind::UdpDiscordVoice,
+                enabled: true,
+                actions: vec![DesyncAction::Fake],
+                repeats: 5,
+                ..Default::default()
+            },
+        ],
+        "youtube.com",
+    );
+
+    let pmap = ProcessSocketMap::new(ProcessPolicyConfig::default());
+    let game_role = pmap.insert_test_binding(
+        IPPROTO_TCP,
+        false,
+        [0u8; 16],
+        51000,
+        4001,
+        "VALORANT-Win64-Shipping.exe",
+    );
+    assert_eq!(game_role, ProcessRole::Excluded);
+    let browser_role =
+        pmap.insert_test_binding(IPPROTO_TCP, false, [0u8; 16], 51001, 4002, "Chrome.exe");
+    assert_eq!(browser_role, ProcessRole::Bypassed);
+
+    let tls = build_synthetic_tls_payload("www.youtube.com");
+    let game_tls_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        51000,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+
+    let mut stun_payload = vec![0u8; 20];
+    stun_payload[0..2].copy_from_slice(&[0x00, 0x01]);
+    stun_payload[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    let game_udp_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        51000,
+        50015,
+        &stun_payload,
+    );
+
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    let resolved_game = pmap.classify_outbound(IPPROTO_TCP, false, &[192, 168, 0, 10], 51000);
+    assert_eq!(resolved_game, Some(ProcessRole::Excluded));
+
+    assert_eq!(
+        process_packet_with_process(
+            &game_tls_pkt,
+            true,
+            100,
+            &mut ct,
+            &policy,
+            &mut stats,
+            resolved_game,
+        ),
+        PacketAction::Pass
+    );
+    assert_eq!(
+        process_packet_with_process(
+            &game_udp_pkt,
+            true,
+            110,
+            &mut ct,
+            &policy,
+            &mut stats,
+            resolved_game,
+        ),
+        PacketAction::Pass
+    );
+    assert_eq!(stats.process_excluded, 2);
+    assert_eq!(stats.packets_passed, 2);
+    assert_eq!(stats.packets_desynced, 0);
+    assert_eq!(stats.discord_voice_desynced, 0);
+
+    // Non-excluded browser traffic still desyncs normally
+    let browser_tls_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [142, 250, 74, 14],
+        51001,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    let resolved_browser = pmap.classify_outbound(IPPROTO_TCP, false, &[192, 168, 0, 10], 51001);
+    match process_packet_with_process(
+        &browser_tls_pkt,
+        true,
+        120,
+        &mut ct,
+        &policy,
+        &mut stats,
+        resolved_browser,
+    ) {
+        PacketAction::Replace(_) => {}
+        other => panic!("expected Replace for Chrome TLS ClientHello, got {other:?}"),
+    }
+    assert_eq!(stats.packets_desynced, 1);
+}
+
+#[test]
+fn test_discord_process_arbitrary_udp_port_desync_and_guards() {
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::UdpDiscordVoice,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            repeats: 5,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+
+    let pmap = ProcessSocketMap::new(ProcessPolicyConfig::default());
+    let discord_role =
+        pmap.insert_test_binding(IPPROTO_UDP, false, [0u8; 16], 52000, 5001, "Discord.exe");
+    assert_eq!(discord_role, ProcessRole::Discord);
+
+    let mut stun_payload = vec![0u8; 20];
+    stun_payload[0..2].copy_from_slice(&[0x00, 0x01]);
+    stun_payload[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+
+    // Arbitrary non-standard UDP dst port 54321 from Discord -> desyncs
+    let discord_arb_pkt = build_synthetic_ipv4_udp_packet(
+        [192, 168, 0, 10],
+        [66, 22, 200, 1],
+        52000,
+        54321,
+        &stun_payload,
+    );
+
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+    let role = pmap.classify_outbound(IPPROTO_UDP, false, &[192, 168, 0, 10], 52000);
+    assert_eq!(role, Some(ProcessRole::Discord));
+
+    match process_packet_with_process(
+        &discord_arb_pkt,
+        true,
+        100,
+        &mut ct,
+        &policy,
+        &mut stats,
+        role,
+    ) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 6);
+            assert_eq!(pkts.last().unwrap(), &discord_arb_pkt);
+        }
+        other => panic!("expected Replace for Discord arbitrary UDP port, got {other:?}"),
+    }
+    assert_eq!(stats.discord_process_udp_desynced, 1);
+    assert_eq!(stats.discord_voice_desynced, 1);
+    assert_eq!(stats.packets_desynced, 1);
+
+    // Neutral, Bypassed, or None on arbitrary port 54321 must Pass untouched
+    for non_discord in [
+        Some(ProcessRole::Neutral),
+        Some(ProcessRole::Bypassed),
+        None,
+    ] {
+        assert_eq!(
+            process_packet_with_process(
+                &discord_arb_pkt,
+                true,
+                110,
+                &mut ct,
+                &policy,
+                &mut stats,
+                non_discord,
+            ),
+            PacketAction::Pass
+        );
+    }
+
+    // Even for Discord, Riot ports (5200, 7500), DNS (53), mDNS (5353), broadcast, and multicast must Pass
+    for (dst_ip, dst_port) in [
+        ([66, 22, 200, 1], 5200),
+        ([66, 22, 200, 1], 7500),
+        ([66, 22, 200, 1], 53),
+        ([66, 22, 200, 1], 5353),
+        ([255, 255, 255, 255], 54321),
+        ([224, 0, 0, 1], 54321),
+    ] {
+        let guarded = build_synthetic_ipv4_udp_packet(
+            [192, 168, 0, 10],
+            dst_ip,
+            52000,
+            dst_port,
+            &stun_payload,
+        );
+        assert_eq!(
+            process_packet_with_process(
+                &guarded,
+                true,
+                120,
+                &mut ct,
+                &policy,
+                &mut stats,
+                Some(ProcessRole::Discord),
+            ),
+            PacketAction::Pass,
+            "expected Pass for guarded UDP dst {dst_ip:?}:{dst_port}"
+        );
+    }
+}
+
+#[test]
+fn test_real_windivert_dll_process_filters_and_socket_eval_filter() {
+    let f_wide = build_safe_filter_with_process_mode(Some(22), true);
+    let f_sock = build_socket_tracker_filter(Some(22));
+    assert!(f_wide.contains("!loopback"));
+    assert!(f_sock.contains("socket.Protocol == 6"));
+
+    let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
+        return;
+    };
+    let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
+    if !dll_path.exists() {
+        return;
+    }
+    let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
+    api.compile_filter_dry_run(&f_wide)
+        .expect("compile wide-UDP process filter");
+    api.compile_filter_dry_run_layer(&f_sock, WINDIVERT_LAYER_SOCKET)
+        .expect("compile socket tracker filter");
+
+    let mut local_v4 = [0u8; 16];
+    local_v4[..4].copy_from_slice(&[192, 168, 1, 25]);
+    let mut remote_v4 = [0u8; 16];
+    remote_v4[..4].copy_from_slice(&[162, 159, 130, 234]);
+    let ev = SocketEventData {
+        event: WINDIVERT_EVENT_SOCKET_CONNECT,
+        endpoint_id: 99,
+        parent_endpoint_id: 0,
+        pid: 4242,
+        is_ipv6: false,
+        proto: IPPROTO_UDP,
+        local_addr: local_v4,
+        remote_addr: remote_v4,
+        local_port: 54321,
+        remote_port: 50001,
+    };
+    let addr = WinDivertAddress::from_socket_event(&ev);
+    assert!(
+        api.eval_filter(&f_sock, &[], &addr)
+            .expect("eval socket tracker filter")
+    );
+    assert!(
+        api.eval_filter(
+            "socket.ProcessId == 4242 and socket.LocalPort == 54321 and socket.LocalAddr == 192.168.1.25 and socket.Protocol == 17",
+            &[],
+            &addr,
+        )
+        .expect("eval socket ABI fields against real WinDivert.dll")
+    );
 }

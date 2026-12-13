@@ -17,6 +17,8 @@ use crate::parser::tls::{
     resolve_tls_marker,
 };
 use crate::policy::{CompiledBranch, CompiledPolicy};
+use crate::process_map::ProcessRole;
+use crate::windivert::RIOT_GAME_UDP_PORTS;
 
 #[derive(Debug, Default, Clone)]
 pub struct DesyncStats {
@@ -28,6 +30,8 @@ pub struct DesyncStats {
     pub wssize_clamped: u64,
     pub quic_desynced: u64,
     pub discord_voice_desynced: u64,
+    pub process_excluded: u64,
+    pub discord_process_udp_desynced: u64,
     pub recv_errors: u64,
     pub send_errors: u64,
 }
@@ -53,7 +57,25 @@ pub fn process_packet(
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
 ) -> PacketAction {
+    process_packet_with_process(raw, is_outbound, now_ms, conntrack, policy, stats, None)
+}
+
+pub fn process_packet_with_process(
+    raw: &[u8],
+    is_outbound: bool,
+    now_ms: u64,
+    conntrack: &mut ConntrackTable,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+    process_role: Option<ProcessRole>,
+) -> PacketAction {
     stats.packets_seen += 1;
+
+    if process_role == Some(ProcessRole::Excluded) {
+        stats.packets_passed += 1;
+        stats.process_excluded += 1;
+        return PacketAction::Pass;
+    }
 
     let Some(parsed) = ParsedPacket::parse(raw) else {
         stats.packets_passed += 1;
@@ -66,7 +88,7 @@ pub fn process_packet(
 
     match parsed.l4_proto {
         IPPROTO_TCP => handle_outbound_tcp(raw, &parsed, now_ms, conntrack, policy, stats),
-        IPPROTO_UDP => handle_outbound_udp(raw, &parsed, policy, stats),
+        IPPROTO_UDP => handle_outbound_udp(raw, &parsed, policy, stats, process_role),
         _ => {
             stats.packets_passed += 1;
             PacketAction::Pass
@@ -659,14 +681,48 @@ fn is_discord_voice_port(port: u16) -> bool {
     (19294..=19344).contains(&port) || (50000..=50100).contains(&port)
 }
 
+fn is_riot_game_udp_port(port: u16) -> bool {
+    RIOT_GAME_UDP_PORTS
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&port))
+}
+
+fn is_excluded_udp_dst(ip: IpAddr, policy: &CompiledPolicy) -> bool {
+    if policy.general_matcher.exclude_ips.matches_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || v6.is_unspecified()
+                || v6.is_loopback()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn handle_outbound_udp(
     raw: &[u8],
     parsed: &ParsedPacket,
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
+    process_role: Option<ProcessRole>,
 ) -> PacketAction {
-    if is_discord_voice_port(parsed.dst_port) {
-        if policy.general_matcher.exclude_ips.matches_ip(parsed.dst_ip) {
+    let is_std_discord = is_discord_voice_port(parsed.dst_port);
+    let is_discord_process_port = process_role == Some(ProcessRole::Discord)
+        && parsed.dst_port >= 1024
+        && !is_riot_game_udp_port(parsed.dst_port)
+        && !matches!(parsed.dst_port, 1900 | 5353);
+
+    if is_std_discord || is_discord_process_port {
+        if is_excluded_udp_dst(parsed.dst_ip, policy) {
             stats.packets_passed += 1;
             return PacketAction::Pass;
         }
@@ -700,6 +756,9 @@ fn handle_outbound_udp(
         out.push(raw.to_vec());
 
         stats.discord_voice_desynced += 1;
+        if process_role == Some(ProcessRole::Discord) {
+            stats.discord_process_udp_desynced += 1;
+        }
         stats.packets_desynced += 1;
         stats.packets_emitted += out.len() as u64;
         return PacketAction::Replace(out);

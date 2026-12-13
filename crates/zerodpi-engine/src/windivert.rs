@@ -127,10 +127,20 @@ pub fn verify_windivert_integrity(dll_path: &Path) -> Result<PathBuf> {
 }
 
 use crate::conntrack::ConntrackTable;
-use crate::desync::{DesyncStats, PacketAction, process_packet};
+use crate::desync::{DesyncStats, PacketAction, process_packet_with_process};
+use crate::packet::{IPPROTO_TCP, IPPROTO_UDP};
 use crate::policy::{LocalPolicyCache, PolicyHotSwap};
+use crate::process_map::{ProcessRole, ProcessSocketMap};
 
 pub const WINDIVERT_LAYER_NETWORK: u32 = 0;
+pub const WINDIVERT_LAYER_SOCKET: u32 = 3;
+pub const WINDIVERT_FLAG_SNIFF: u64 = 0x0001;
+pub const WINDIVERT_FLAG_RECV_ONLY: u64 = 0x0004;
+pub const WINDIVERT_EVENT_SOCKET_BIND: u8 = 3;
+pub const WINDIVERT_EVENT_SOCKET_CONNECT: u8 = 4;
+pub const WINDIVERT_EVENT_SOCKET_LISTEN: u8 = 5;
+pub const WINDIVERT_EVENT_SOCKET_ACCEPT: u8 = 6;
+pub const WINDIVERT_EVENT_SOCKET_CLOSE: u8 = 7;
 pub const WINDIVERT_SHUTDOWN_BOTH: u32 = 3;
 pub const WINDIVERT_PARAM_QUEUE_LENGTH: u32 = 0;
 pub const WINDIVERT_PARAM_QUEUE_TIME: u32 = 1;
@@ -138,6 +148,23 @@ pub const WINDIVERT_PARAM_QUEUE_SIZE: u32 = 2;
 
 pub const BATCH_CAP: usize = 32;
 pub const RECV_BUF_BYTES: usize = 128 * 1024;
+
+/// Decoded socket-layer event from WinDivert 2.2 `WINDIVERT_DATA_SOCKET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketEventData {
+    pub event: u8,
+    pub endpoint_id: u64,
+    pub parent_endpoint_id: u64,
+    pub pid: u32,
+    pub is_ipv6: bool,
+    pub proto: u8,
+    /// Local address bytes: IPv4 stored in `local_addr[0..4]`, IPv6 in `local_addr[0..16]`.
+    pub local_addr: [u8; 16],
+    /// Remote address bytes: IPv4 stored in `remote_addr[0..4]`, IPv6 in `remote_addr[0..16]`.
+    pub remote_addr: [u8; 16],
+    pub local_port: u16,
+    pub remote_port: u16,
+}
 
 /// Exact C ABI layout of WinDivert 2.2 `WINDIVERT_ADDRESS` (80 bytes).
 #[repr(C)]
@@ -159,8 +186,28 @@ impl Default for WinDivertAddress {
 
 impl WinDivertAddress {
     #[inline]
+    pub fn layer(&self) -> u8 {
+        (self.flags & 0xFF) as u8
+    }
+
+    #[inline]
+    pub fn event(&self) -> u8 {
+        ((self.flags >> 8) & 0xFF) as u8
+    }
+
+    #[inline]
     pub fn is_outbound(&self) -> bool {
         (self.flags & (1 << 17)) != 0
+    }
+
+    #[inline]
+    pub fn is_loopback(&self) -> bool {
+        (self.flags & (1 << 18)) != 0
+    }
+
+    #[inline]
+    pub fn is_ipv6(&self) -> bool {
+        (self.flags & (1 << 20)) != 0
     }
 
     #[inline]
@@ -173,6 +220,96 @@ impl WinDivertAddress {
         // Clear IPChecksum (bit 21), TCPChecksum (bit 22), UDPChecksum (bit 23)
         // so WinDivert / NDIS does not overwrite crafted bad checksums or relies on our recalc.
         self.flags &= !((1 << 21) | (1 << 22) | (1 << 23));
+    }
+
+    /// Parses `WINDIVERT_DATA_SOCKET` from `self.data` when `self.layer() == WINDIVERT_LAYER_SOCKET`.
+    pub fn parse_socket_event(&self) -> Option<SocketEventData> {
+        if self.layer() != WINDIVERT_LAYER_SOCKET as u8 {
+            return None;
+        }
+        let endpoint_id = u64::from_le_bytes(self.data[0..8].try_into().ok()?);
+        let parent_endpoint_id = u64::from_le_bytes(self.data[8..16].try_into().ok()?);
+        let pid = u32::from_le_bytes(self.data[16..20].try_into().ok()?);
+        let is_ipv6 = self.is_ipv6();
+        let local_addr = decode_windivert_addr(&self.data[20..36], is_ipv6);
+        let remote_addr = decode_windivert_addr(&self.data[36..52], is_ipv6);
+        let local_port = u16::from_le_bytes([self.data[52], self.data[53]]);
+        let remote_port = u16::from_le_bytes([self.data[54], self.data[55]]);
+        let proto = self.data[56];
+
+        Some(SocketEventData {
+            event: self.event(),
+            endpoint_id,
+            parent_endpoint_id,
+            pid,
+            is_ipv6,
+            proto,
+            local_addr,
+            remote_addr,
+            local_port,
+            remote_port,
+        })
+    }
+
+    /// Encodes a `SocketEventData` into a WinDivert 2.2 `WINDIVERT_ADDRESS` (useful for filter testing).
+    pub fn from_socket_event(ev: &SocketEventData) -> Self {
+        let mut flags = (WINDIVERT_LAYER_SOCKET & 0xFF) | ((ev.event as u32) << 8);
+        if ev.is_ipv6 {
+            flags |= 1 << 20;
+        }
+        let mut data = [0u8; 64];
+        data[0..8].copy_from_slice(&ev.endpoint_id.to_le_bytes());
+        data[8..16].copy_from_slice(&ev.parent_endpoint_id.to_le_bytes());
+        data[16..20].copy_from_slice(&ev.pid.to_le_bytes());
+        encode_windivert_addr(&ev.local_addr, ev.is_ipv6, &mut data[20..36]);
+        encode_windivert_addr(&ev.remote_addr, ev.is_ipv6, &mut data[36..52]);
+        data[52..54].copy_from_slice(&ev.local_port.to_le_bytes());
+        data[54..56].copy_from_slice(&ev.remote_port.to_le_bytes());
+        data[56] = ev.proto;
+
+        Self {
+            timestamp: 0,
+            flags,
+            reserved2: 0,
+            data,
+        }
+    }
+}
+
+fn decode_windivert_addr(raw_words: &[u8], is_ipv6: bool) -> [u8; 16] {
+    let w0 = u32::from_le_bytes([raw_words[0], raw_words[1], raw_words[2], raw_words[3]]);
+    let w1 = u32::from_le_bytes([raw_words[4], raw_words[5], raw_words[6], raw_words[7]]);
+    let w2 = u32::from_le_bytes([raw_words[8], raw_words[9], raw_words[10], raw_words[11]]);
+    let w3 = u32::from_le_bytes([raw_words[12], raw_words[13], raw_words[14], raw_words[15]]);
+
+    let mut out = [0u8; 16];
+    if !is_ipv6 {
+        out[0..4].copy_from_slice(&w0.to_be_bytes());
+    } else {
+        out[0..4].copy_from_slice(&w3.to_be_bytes());
+        out[4..8].copy_from_slice(&w2.to_be_bytes());
+        out[8..12].copy_from_slice(&w1.to_be_bytes());
+        out[12..16].copy_from_slice(&w0.to_be_bytes());
+    }
+    out
+}
+
+fn encode_windivert_addr(addr: &[u8; 16], is_ipv6: bool, dst: &mut [u8]) {
+    if !is_ipv6 {
+        let w0 = u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]);
+        let w1 = 0x0000_FFFFu32;
+        dst[0..4].copy_from_slice(&w0.to_le_bytes());
+        dst[4..8].copy_from_slice(&w1.to_le_bytes());
+        dst[8..16].fill(0);
+    } else {
+        let w3 = u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]);
+        let w2 = u32::from_be_bytes([addr[4], addr[5], addr[6], addr[7]]);
+        let w1 = u32::from_be_bytes([addr[8], addr[9], addr[10], addr[11]]);
+        let w0 = u32::from_be_bytes([addr[12], addr[13], addr[14], addr[15]]);
+        dst[0..4].copy_from_slice(&w0.to_le_bytes());
+        dst[4..8].copy_from_slice(&w1.to_le_bytes());
+        dst[8..12].copy_from_slice(&w2.to_le_bytes());
+        dst[12..16].copy_from_slice(&w3.to_le_bytes());
     }
 }
 
@@ -291,6 +428,41 @@ pub fn build_safe_filter(phys_if_index: Option<u32>, enable_discord_voice: bool)
     }
 }
 
+/// Builds a WinDivert network-layer filter with optional wide Discord UDP capture (`1024..=65535`).
+///
+/// Always keeps `RIOT_GAME_UDP_PORTS` (`5000..=5500` and `7000..=8500`) strictly excluded at the
+/// kernel filter level even when `discord_wide_udp` is enabled.
+pub fn build_safe_filter_with_process_mode(
+    phys_if_index: Option<u32>,
+    discord_wide_udp: bool,
+) -> String {
+    if !discord_wide_udp {
+        return build_safe_filter(phys_if_index, true);
+    }
+
+    let tcp_ports = "(tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 2053 or tcp.DstPort == 2083 or tcp.DstPort == 2087 or tcp.DstPort == 2096 or tcp.DstPort == 8443)";
+    // Expand UDP outbound capture to 1024..=65535 while explicitly carving out Riot game UDP ranges
+    // 5000..=5500 and 7000..=8500 (which also excludes mDNS 5353).
+    let udp_ports = "(udp.DstPort == 443 or (udp.DstPort >= 1024 and udp.DstPort <= 4999) or (udp.DstPort >= 5501 and udp.DstPort <= 6999) or (udp.DstPort >= 8501 and udp.DstPort <= 65535))";
+    let inbound_tcp_ctrl = "((tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and ((tcp.Syn and tcp.Ack) or tcp.Rst))";
+
+    let traffic =
+        format!("(outbound and ({tcp_ports} or {udp_ports})) or (inbound and {inbound_tcp_ctrl})");
+
+    match phys_if_index {
+        Some(idx) => format!("!loopback and ifIdx == {idx} and ({traffic})"),
+        None => format!("!loopback and ({traffic})"),
+    }
+}
+
+/// Builds a `WINDIVERT_LAYER_SOCKET` filter for tracking TCP/UDP socket ownership events.
+///
+/// `WINDIVERT_LAYER_SOCKET` operates above interface routing, so `ifIdx` is not valid at this layer
+/// and `_if_idx` is accepted for call-site symmetry.
+pub fn build_socket_tracker_filter(_if_idx: Option<u32>) -> String {
+    "!loopback and (socket.Protocol == 6 or socket.Protocol == 17)".to_string()
+}
+
 type FnWinDivertOpen = unsafe extern "system" fn(*const c_char, u32, i16, u64) -> isize;
 type FnWinDivertRecvEx = unsafe extern "system" fn(
     isize,
@@ -323,6 +495,8 @@ type FnWinDivertHelperCompileFilter = unsafe extern "system" fn(
     *mut *const c_char,
     *mut u32,
 ) -> i32;
+type FnWinDivertHelperEvalFilter =
+    unsafe extern "system" fn(*const c_char, *const c_void, u32, *const WinDivertAddress) -> i32;
 
 #[cfg(windows)]
 pub struct WinDivertApi {
@@ -334,6 +508,7 @@ pub struct WinDivertApi {
     shutdown: FnWinDivertShutdown,
     set_param: FnWinDivertSetParam,
     compile_filter: FnWinDivertHelperCompileFilter,
+    eval_filter: FnWinDivertHelperEvalFilter,
 }
 
 #[cfg(windows)]
@@ -387,12 +562,18 @@ impl WinDivertApi {
                 shutdown: load_sym(module, b"WinDivertShutdown\0")?,
                 set_param: load_sym(module, b"WinDivertSetParam\0")?,
                 compile_filter: load_sym(module, b"WinDivertHelperCompileFilter\0")?,
+                eval_filter: load_sym(module, b"WinDivertHelperEvalFilter\0")?,
             })
         }
     }
 
     /// Validates a WinDivert filter string through the real DLL compiler without opening a kernel driver handle.
     pub fn compile_filter_dry_run(&self, filter: &str) -> Result<()> {
+        self.compile_filter_dry_run_layer(filter, WINDIVERT_LAYER_NETWORK)
+    }
+
+    /// Validates a WinDivert filter string for a specific WinDivert layer without opening a handle.
+    pub fn compile_filter_dry_run_layer(&self, filter: &str, layer: u32) -> Result<()> {
         let c_filter = CString::new(filter).context("filter contains NUL byte")?;
         let mut err_ptr: *const c_char = null();
         let mut err_pos: u32 = 0;
@@ -400,7 +581,7 @@ impl WinDivertApi {
         let ok = unsafe {
             (self.compile_filter)(
                 c_filter.as_ptr(),
-                WINDIVERT_LAYER_NETWORK,
+                layer,
                 null_mut(),
                 0,
                 &mut err_ptr,
@@ -415,9 +596,41 @@ impl WinDivertApi {
                     .to_string_lossy()
                     .into_owned()
             };
-            bail!("WinDivertHelperCompileFilter failed at pos {err_pos}: {msg}");
+            bail!("WinDivertHelperCompileFilter(layer={layer}) failed at pos {err_pos}: {msg}");
         }
         Ok(())
+    }
+
+    /// Evaluates a WinDivert filter expression against a packet (may be empty on socket layer)
+    /// and a `WinDivertAddress` using `WinDivertHelperEvalFilter`.
+    pub fn eval_filter(
+        &self,
+        filter: &str,
+        packet: &[u8],
+        addr: &WinDivertAddress,
+    ) -> Result<bool> {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+        let c_filter = CString::new(filter).context("filter contains NUL byte")?;
+        let pkt_ptr = if packet.is_empty() {
+            null()
+        } else {
+            packet.as_ptr() as *const c_void
+        };
+        unsafe { SetLastError(0) };
+        let ok =
+            unsafe { (self.eval_filter)(c_filter.as_ptr(), pkt_ptr, packet.len() as u32, addr) };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = unsafe { GetLastError() };
+        if err != 0 {
+            bail!(
+                "WinDivertHelperEvalFilter failed with Win32 error {err}: {}",
+                std::io::Error::from_raw_os_error(err as i32)
+            );
+        }
+        Ok(false)
     }
 
     pub fn open_network(&self, filter: &str, priority: i16) -> Result<isize> {
@@ -436,6 +649,28 @@ impl WinDivertApi {
         Ok(handle)
     }
 
+    /// Opens a sniff-only, recv-only `WINDIVERT_LAYER_SOCKET` handle for process socket tracking.
+    pub fn open_socket_tracker(&self, filter: &str, priority: i16) -> Result<isize> {
+        let c_filter = CString::new(filter).context("filter contains NUL byte")?;
+        let handle = unsafe {
+            (self.open)(
+                c_filter.as_ptr(),
+                WINDIVERT_LAYER_SOCKET,
+                priority,
+                WINDIVERT_FLAG_SNIFF | WINDIVERT_FLAG_RECV_ONLY,
+            )
+        };
+        if handle == -1 {
+            let err = std::io::Error::last_os_error();
+            bail!("WinDivertOpen(SOCKET) failed: {err}");
+        }
+        unsafe {
+            let _ = (self.set_param)(handle, WINDIVERT_PARAM_QUEUE_LENGTH, 4096);
+            let _ = (self.set_param)(handle, WINDIVERT_PARAM_QUEUE_TIME, 2000);
+        }
+        Ok(handle)
+    }
+
     /// Runs a batched WinDivertRecvEx / WinDivertSendEx loop until `stop` becomes true
     /// or `WinDivertShutdown` signals clean stop. Returns `Err` on fatal driver failures.
     pub fn run_loop(
@@ -443,6 +678,18 @@ impl WinDivertApi {
         handle: isize,
         stop: &AtomicBool,
         hot_swap: &PolicyHotSwap,
+    ) -> Result<DesyncStats> {
+        self.run_loop_with_processes(handle, stop, hot_swap, None)
+    }
+
+    /// Runs the batched WinDivert packet loop with optional per-process classification via
+    /// `ProcessSocketMap`.
+    pub fn run_loop_with_processes(
+        &self,
+        handle: isize,
+        stop: &AtomicBool,
+        hot_swap: &PolicyHotSwap,
+        process_map: Option<&Arc<ProcessSocketMap>>,
     ) -> Result<DesyncStats> {
         const ERROR_NO_DATA: i32 = 232;
         const ERROR_OPERATION_ABORTED: i32 = 995;
@@ -538,13 +785,25 @@ impl WinDivertApi {
                 offset += pkt_len;
 
                 let mut addr = raw_addr;
-                match process_packet(
+                let is_outbound = addr.is_outbound();
+                let process_role: Option<ProcessRole> = if is_outbound
+                    && let Some(pmap) = process_map
+                    && let Some((proto, is_ipv6, src_addr, src_port)) =
+                        extract_outbound_endpoint(pkt)
+                {
+                    pmap.classify_outbound(proto, is_ipv6, src_addr, src_port)
+                } else {
+                    None
+                };
+
+                match process_packet_with_process(
                     pkt,
-                    addr.is_outbound(),
+                    is_outbound,
                     now_ms,
                     &mut conntrack,
                     policy,
                     &mut stats,
+                    process_role,
                 ) {
                     PacketAction::Pass => {
                         pass_buf.extend_from_slice(pkt);
@@ -657,6 +916,158 @@ impl Drop for EngineSession {
     }
 }
 
+/// RAII handle guard for a `WINDIVERT_LAYER_SOCKET` (`SNIFF | RECV_ONLY`) tracker session.
+#[cfg(windows)]
+pub struct SocketTrackerSession {
+    api: Arc<WinDivertApi>,
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl SocketTrackerSession {
+    pub fn open(api: Arc<WinDivertApi>, filter: &str, priority: i16) -> Result<Self> {
+        let handle = api.open_socket_tracker(filter, priority)?;
+        Ok(Self { api, handle })
+    }
+
+    pub fn handle(&self) -> isize {
+        self.handle
+    }
+
+    pub fn shutdown(&self) {
+        unsafe {
+            let _ = (self.api.shutdown)(self.handle, WINDIVERT_SHUTDOWN_BOTH);
+        }
+    }
+
+    /// Pumps `WINDIVERT_LAYER_SOCKET` events into `process_map` until `stop` becomes true
+    /// or `WinDivertShutdown` aborts the handle. Returns total socket events processed.
+    pub fn pump_until_stopped(
+        &self,
+        stop: &AtomicBool,
+        process_map: &ProcessSocketMap,
+    ) -> Result<u64> {
+        const ERROR_NO_DATA: i32 = 232;
+        const ERROR_OPERATION_ABORTED: i32 = 995;
+        const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+        const ERROR_IO_PENDING: i32 = 997;
+
+        let mut addrs = [WinDivertAddress::default(); BATCH_CAP];
+        let mut total_events = 0u64;
+        let mut consecutive_transient = 0u32;
+
+        while !stop.load(Ordering::Acquire) {
+            let mut addr_len: u32 = (BATCH_CAP * size_of::<WinDivertAddress>()) as u32;
+            let ok = unsafe {
+                (self.api.recv_ex)(
+                    self.handle,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    0,
+                    addrs.as_mut_ptr(),
+                    &mut addr_len,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let os_err = std::io::Error::last_os_error();
+                let raw = os_err.raw_os_error();
+                if stop.load(Ordering::Acquire)
+                    || matches!(raw, Some(ERROR_NO_DATA) | Some(ERROR_OPERATION_ABORTED))
+                {
+                    break;
+                }
+                if matches!(
+                    raw,
+                    Some(ERROR_INSUFFICIENT_BUFFER) | Some(ERROR_IO_PENDING)
+                ) {
+                    consecutive_transient += 1;
+                    if consecutive_transient > 8 {
+                        bail!("SocketTrackerSession WinDivertRecvEx exceeded retries: {os_err}");
+                    }
+                    let delay_ms = (5u64 << (consecutive_transient - 1)).min(100);
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    continue;
+                }
+                bail!("SocketTrackerSession WinDivertRecvEx failed fatally: {os_err}");
+            }
+            consecutive_transient = 0;
+
+            let ev_count = (addr_len as usize) / size_of::<WinDivertAddress>();
+            for addr in addrs.iter().take(ev_count) {
+                if let Some(ev) = addr.parse_socket_event() {
+                    process_map.upsert_socket(&ev);
+                    total_events += 1;
+                }
+            }
+        }
+
+        Ok(total_events)
+    }
+
+    /// Spawns a background thread pumping socket events into `process_map`.
+    pub fn spawn_background(
+        self: Arc<Self>,
+        stop: Arc<AtomicBool>,
+        process_map: Arc<ProcessSocketMap>,
+    ) -> std::thread::JoinHandle<Result<u64>> {
+        std::thread::spawn(move || self.pump_until_stopped(&stop, &process_map))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SocketTrackerSession {
+    fn drop(&mut self) {
+        self.api.shutdown_and_close(self.handle);
+    }
+}
+
+/// Zero-allocation extraction of `(proto, is_ipv6, src_ip_bytes, src_port)` for outbound
+/// IPv4/IPv6 TCP/UDP packets.
+fn extract_outbound_endpoint(buf: &[u8]) -> Option<(u8, bool, &[u8], u16)> {
+    let first = *buf.first()?;
+    match first >> 4 {
+        4 if buf.len() >= 20 => {
+            let ihl = ((first & 0x0f) as usize) * 4;
+            if ihl < 20 || buf.len() < ihl + 4 {
+                return None;
+            }
+            let proto = buf[9];
+            if proto != IPPROTO_TCP && proto != IPPROTO_UDP {
+                return None;
+            }
+            let src_ip = &buf[12..16];
+            let src_port = u16::from_be_bytes([buf[ihl], buf[ihl + 1]]);
+            Some((proto, false, src_ip, src_port))
+        }
+        6 if buf.len() >= 44 => {
+            let mut proto = buf[6];
+            let src_ip = &buf[8..24];
+            let mut off = 40usize;
+            for _ in 0..4 {
+                if matches!(proto, 0 | 43 | 60) && off + 2 <= buf.len() {
+                    let next = buf[off];
+                    let ext_len = ((buf[off + 1] as usize) + 1) * 8;
+                    if off + ext_len > buf.len() {
+                        return None;
+                    }
+                    proto = next;
+                    off += ext_len;
+                } else {
+                    break;
+                }
+            }
+            if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) || buf.len() < off + 4 {
+                return None;
+            }
+            let src_port = u16::from_be_bytes([buf[off], buf[off + 1]]);
+            Some((proto, true, src_ip, src_port))
+        }
+        _ => None,
+    }
+}
+
 fn packet_wire_len(buf: &[u8]) -> Option<usize> {
     let first = *buf.first()?;
     match first >> 4 {
@@ -683,6 +1094,41 @@ fn packet_wire_len(buf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_filter_excludes_riot_ports(f: &str) {
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        for part in f.split("udp.DstPort == ").skip(1) {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let p: u16 = digits.parse().unwrap();
+            ranges.push((p, p));
+        }
+        for part in f.split("udp.DstPort >= ").skip(1) {
+            let lo_s: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let lo: u16 = lo_s.parse().unwrap();
+            let hi = part
+                .split("udp.DstPort <= ")
+                .nth(1)
+                .map(|s| {
+                    s.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                })
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            ranges.push((lo, hi));
+        }
+        assert!(!ranges.is_empty());
+        for &(r_lo, r_hi) in RIOT_GAME_UDP_PORTS {
+            for &(u_lo, u_hi) in &ranges {
+                let overlaps = u_lo <= r_hi && r_lo <= u_hi;
+                assert!(
+                    !overlaps,
+                    "UDP filter range {u_lo}..={u_hi} overlaps Riot range {r_lo}..={r_hi} in {f}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_packet_wire_len_rejects_lso_zero_and_truncated() {
@@ -747,41 +1193,78 @@ mod tests {
                 assert!(f.contains("!loopback"));
                 assert_eq!(f.contains("19294"), enable_voice);
                 assert_eq!(f.contains("50000"), enable_voice);
+                assert_filter_excludes_riot_ports(f);
+            }
+        }
+    }
 
-                // Extract UDP ranges/singles from filter and verify zero overlap with RIOT_GAME_UDP_PORTS
-                let mut ranges: Vec<(u16, u16)> = Vec::new();
-                for part in f.split("udp.DstPort == ").skip(1) {
-                    let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    let p: u16 = digits.parse().unwrap();
-                    ranges.push((p, p));
-                }
-                for part in f.split("udp.DstPort >= ").skip(1) {
-                    let lo_s: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
-                    let lo: u16 = lo_s.parse().unwrap();
-                    let hi = part
-                        .split("udp.DstPort <= ")
-                        .nth(1)
-                        .map(|s| {
-                            s.chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .collect::<String>()
-                        })
-                        .unwrap()
-                        .parse::<u16>()
-                        .unwrap();
-                    ranges.push((lo, hi));
-                }
-                assert!(!ranges.is_empty());
-                for &(r_lo, r_hi) in RIOT_GAME_UDP_PORTS {
-                    for &(u_lo, u_hi) in &ranges {
-                        let overlaps = u_lo <= r_hi && r_lo <= u_hi;
-                        assert!(
-                            !overlaps,
-                            "UDP filter range {u_lo}..={u_hi} overlaps Riot range {r_lo}..={r_hi} in {f}"
-                        );
-                    }
+    #[test]
+    fn test_process_mode_filter_wide_udp_excludes_riot_and_socket_filter() {
+        for wide_udp in [false, true] {
+            let f_none = build_safe_filter_with_process_mode(None, wide_udp);
+            let f_idx = build_safe_filter_with_process_mode(Some(12), wide_udp);
+            for f in [&f_none, &f_idx] {
+                assert!(f.contains("!loopback"));
+                assert_filter_excludes_riot_ports(f);
+                if wide_udp {
+                    assert!(f.contains("udp.DstPort >= 1024 and udp.DstPort <= 4999"));
+                    assert!(f.contains("udp.DstPort >= 5501 and udp.DstPort <= 6999"));
+                    assert!(f.contains("udp.DstPort >= 8501 and udp.DstPort <= 65535"));
+                    assert!(!f.contains("udp.DstPort == 53 "));
                 }
             }
         }
+
+        let sock_f = build_socket_tracker_filter(Some(12));
+        assert!(sock_f.contains("!loopback"));
+        assert!(sock_f.contains("socket.Protocol == 6"));
+        assert!(sock_f.contains("socket.Protocol == 17"));
+        assert!(!sock_f.contains("ifIdx"));
+    }
+
+    #[test]
+    fn test_windivert_data_socket_abi_roundtrip_v4_and_v6() {
+        let mut local_v4 = [0u8; 16];
+        local_v4[..4].copy_from_slice(&[192, 168, 1, 25]);
+        let mut remote_v4 = [0u8; 16];
+        remote_v4[..4].copy_from_slice(&[162, 159, 130, 234]);
+
+        let ev4 = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CONNECT,
+            endpoint_id: 0x1122_3344_5566_7788,
+            parent_endpoint_id: 0x99AA_BBCC_DDEE_FF00,
+            pid: 4242,
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: local_v4,
+            remote_addr: remote_v4,
+            local_port: 54321,
+            remote_port: 50001,
+        };
+        let addr4 = WinDivertAddress::from_socket_event(&ev4);
+        assert_eq!(addr4.layer(), WINDIVERT_LAYER_SOCKET as u8);
+        assert_eq!(addr4.event(), WINDIVERT_EVENT_SOCKET_CONNECT);
+        assert!(!addr4.is_ipv6());
+        assert_eq!(addr4.parse_socket_event(), Some(ev4));
+
+        let ev6 = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_BIND,
+            endpoint_id: 77,
+            parent_endpoint_id: 0,
+            pid: 9999,
+            is_ipv6: true,
+            proto: IPPROTO_TCP,
+            local_addr: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+            remote_addr: [0u8; 16],
+            local_port: 60123,
+            remote_port: 443,
+        };
+        let addr6 = WinDivertAddress::from_socket_event(&ev6);
+        assert!(addr6.is_ipv6());
+        assert_eq!(addr6.parse_socket_event(), Some(ev6));
+
+        // Non-socket layer returns None
+        let net_addr = WinDivertAddress::default();
+        assert_eq!(net_addr.parse_socket_event(), None);
     }
 }

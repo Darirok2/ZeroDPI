@@ -13,6 +13,7 @@ use crate::genome::{
     BranchKind, BranchPolicy, DesyncAction, MAX_PAYLOAD_BYTES, StrategyGenome, validate_payload_ref,
 };
 use crate::matcher::{HostMatcher, IpMatcher, RuleMatcher};
+use crate::process_map::ProcessPolicyConfig;
 
 #[derive(Debug, Clone)]
 pub struct CompiledBranch {
@@ -75,6 +76,7 @@ pub struct CompiledPolicy {
     pub rst_ttl_threshold: u8,
     pub any_wssize: Option<u16>,
     pub any_rst_shield: bool,
+    pub process_policy: ProcessPolicyConfig,
 }
 
 impl CompiledPolicy {
@@ -249,7 +251,13 @@ impl CompiledPolicy {
             rst_ttl_threshold: rst_ttl_threshold.unwrap_or(6),
             any_wssize,
             any_rst_shield,
+            process_policy: ProcessPolicyConfig::default(),
         }
+    }
+
+    pub fn with_process_policy(mut self, process_policy: ProcessPolicyConfig) -> Self {
+        self.process_policy = process_policy;
+        self
     }
 }
 

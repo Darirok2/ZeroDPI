@@ -1246,6 +1246,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerodpi-router"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "zerodpi-core",
+ "zerodpi-engine",
+]
+
+[[package]]
 name = "zerodpi-tgproxy"
 version = "0.4.2"
 dependencies = [

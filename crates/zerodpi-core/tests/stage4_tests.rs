@@ -1091,3 +1091,189 @@ fn test_cooperative_coevolution_assembles_superior_super_genome() {
         rep_b.fitness
     );
 }
+
+#[test]
+fn test_nsga2_pareto_front_and_profile_selection() {
+    use zerodpi_core::store::{EvalSource, RankedStrategy};
+    use zerodpi_core::{
+        EvolutionSummary, OptimizationProfile, ParetoRankedCandidate, TargetSpec,
+        pick_winner_for_profile, pick_winner_from_pareto, run_evolution_with_seeds,
+        select_nsga2_pareto_front,
+    };
+
+    let make_cand = |id: &str, repeats: u8, success: f64, latency_ms: u64| -> RankedStrategy {
+        let mut g = make_dummy_genome(id, repeats);
+        if repeats >= 4 {
+            g.branches[0].actions.push(DesyncAction::TlsRecordSplit);
+        }
+        zerodpi_core::repair_branch(&mut g.branches[0]);
+        let rep = compute_scan_report(
+            vec![DomainReport {
+                name: "YT".into(),
+                host: "www.youtube.com".into(),
+                weight: 1.0,
+                status: DomainStatus::Ok,
+                probes: Vec::new(),
+                domain_score: success,
+                median_latency_ms: latency_ms,
+                throughput_mbps: None,
+            }],
+            InterfaceMode::System,
+            None,
+            g.complexity_score(),
+            0.05,
+            0.002,
+        );
+        RankedStrategy {
+            genome_hash: g.canonical_hash(),
+            complexity: g.complexity_score(),
+            genome: g,
+            isp_key: "nsga2-test".into(),
+            fitness: rep.fitness,
+            success_ratio: rep.raw_success_ratio,
+            evaluated_at_unix: 1000,
+            report: rep,
+        }
+    };
+
+    let hi_stab = make_cand("hi-stability", 4, 0.98, 340);
+    let lo_lat = make_cand("lo-latency", 1, 0.84, 45);
+    let dominated = make_cand("dominated-mid", 5, 0.72, 390);
+    assert!(
+        hi_stab.complexity <= dominated.complexity,
+        "hi_stab must not exceed dominated complexity"
+    );
+
+    let front: Vec<ParetoRankedCandidate> = select_nsga2_pareto_front(
+        &[hi_stab.clone(), lo_lat.clone(), dominated.clone()],
+        8,
+        OptimizationProfile::Balanced,
+    );
+
+    let stab_entry = front
+        .iter()
+        .find(|c| c.strategy.genome_hash == hi_stab.genome_hash)
+        .expect("hi-stability in pareto front");
+    let lat_entry = front
+        .iter()
+        .find(|c| c.strategy.genome_hash == lo_lat.genome_hash)
+        .expect("lo-latency in pareto front");
+    let dom_entry = front
+        .iter()
+        .find(|c| c.strategy.genome_hash == dominated.genome_hash)
+        .expect("dominated candidate in pareto list");
+
+    assert_eq!(stab_entry.rank, 0, "high-stability must be rank 0");
+    assert_eq!(lat_entry.rank, 0, "low-latency must be rank 0");
+    assert!(
+        dom_entry.rank >= 1,
+        "dominated candidate must have rank >= 1, got {}",
+        dom_entry.rank
+    );
+
+    let w_stab = pick_winner_from_pareto(&front, OptimizationProfile::MaxStability)
+        .expect("MaxStability winner");
+    let w_lat = pick_winner_from_pareto(&front, OptimizationProfile::MinLatency)
+        .expect("MinLatency winner");
+    assert_eq!(w_stab.genome_hash, hi_stab.genome_hash);
+    assert_eq!(w_lat.genome_hash, lo_lat.genome_hash);
+
+    // Also verify EvolutionSummary wiring via run_evolution_with_seeds + pick_winner_for_profile
+    struct ParetoEvoEvaluator {
+        hi_hash: String,
+        lo_hash: String,
+        dom_hash: String,
+    }
+
+    impl StrategyEvaluator for ParetoEvoEvaluator {
+        fn eval_source(&self) -> EvalSource {
+            EvalSource::Sim
+        }
+
+        fn evaluate(
+            &mut self,
+            genome: &StrategyGenome,
+            _targets: &[TargetSpec],
+        ) -> zerodpi_core::ScanReport {
+            let h = genome.canonical_hash();
+            let (score, lat) = if h == self.hi_hash {
+                (0.98, 340)
+            } else if h == self.lo_hash {
+                (0.84, 45)
+            } else if h == self.dom_hash {
+                (0.72, 390)
+            } else {
+                (0.40, 500)
+            };
+            compute_scan_report(
+                vec![DomainReport {
+                    name: "YT".into(),
+                    host: "www.youtube.com".into(),
+                    weight: 1.0,
+                    status: DomainStatus::Ok,
+                    probes: Vec::new(),
+                    domain_score: score,
+                    median_latency_ms: lat,
+                    throughput_mbps: None,
+                }],
+                InterfaceMode::System,
+                None,
+                genome.complexity_score(),
+                0.05,
+                0.002,
+            )
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = CacheStore::open(&dir.path().join("nsga2_evo.db")).expect("open db");
+    let app_cfg = AppConfig {
+        zapret_dir: dir.path().join("no_zapret_dir"),
+        ..Default::default()
+    };
+    let targets = vec![TargetSpec {
+        name: "YT".into(),
+        host: "www.youtube.com".into(),
+        port: 443,
+        path: "/".into(),
+        weight: 1.0,
+        tls12: true,
+        tls13: true,
+        http2: false,
+        bulk_64kb: false,
+        quic: false,
+        discord_udp: false,
+    }];
+    let mut eval = ParetoEvoEvaluator {
+        hi_hash: hi_stab.genome_hash.clone(),
+        lo_hash: lo_lat.genome_hash.clone(),
+        dom_hash: dominated.genome_hash.clone(),
+    };
+    let summary: EvolutionSummary = run_evolution_with_seeds(
+        &app_cfg,
+        &targets,
+        &store,
+        &mut eval,
+        "nsga2-evo-isp",
+        Some(6),
+        Some(1),
+        Some(7),
+        &[
+            hi_stab.genome.clone(),
+            lo_lat.genome.clone(),
+            dominated.genome.clone(),
+        ],
+        None,
+        None,
+        None,
+    )
+    .expect("run_evolution_with_seeds");
+
+    assert!(!summary.pareto_front.is_empty());
+    let evo_stab = pick_winner_for_profile(&summary, OptimizationProfile::MaxStability)
+        .expect("MaxStability summary winner");
+    let evo_lat = pick_winner_for_profile(&summary, OptimizationProfile::MinLatency)
+        .expect("MinLatency summary winner");
+    assert_eq!(evo_stab.genome_hash, hi_stab.genome_hash);
+    assert_eq!(evo_lat.genome_hash, lo_lat.genome_hash);
+}

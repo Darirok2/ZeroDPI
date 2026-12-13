@@ -9,6 +9,8 @@ members = [
     "crates/zerodpi-edge",
     "crates/zerodpi-router",
     "crates/zerodpi-tray",
+    "crates/zerodpi-linux",
+    "crates/zerodpi-mobile",
 ]
 
 [workspace.package]

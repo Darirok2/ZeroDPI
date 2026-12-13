@@ -158,6 +158,47 @@ impl Drop for WinSqliteApi {
     }
 }
 
+#[cfg(not(windows))]
+#[allow(dead_code)]
+struct WinSqliteApi {
+    module: *mut c_void,
+    libversion: FnSqliteLibversion,
+    open_v2: FnSqliteOpenV2,
+    close_v2: FnSqliteCloseV2,
+    exec: FnSqliteExec,
+    free: FnSqliteFree,
+    errmsg: FnSqliteErrmsg,
+    prepare_v2: FnSqlitePrepareV2,
+    bind_text: FnSqliteBindText,
+    bind_int64: FnSqliteBindInt64,
+    bind_double: FnSqliteBindDouble,
+    step: FnSqliteStep,
+    column_text: FnSqliteColumnText,
+    column_bytes: FnSqliteColumnBytes,
+    column_int64: FnSqliteColumnInt64,
+    column_double: FnSqliteColumnDouble,
+    finalize: FnSqliteFinalize,
+}
+
+#[cfg(not(windows))]
+unsafe impl Send for WinSqliteApi {}
+#[cfg(not(windows))]
+unsafe impl Sync for WinSqliteApi {}
+
+#[cfg(not(windows))]
+impl WinSqliteApi {
+    fn load() -> Result<Self> {
+        bail!(
+            "SQLite dynamic loader requires Windows winsqlite3.dll or Linux/Android runtime storage"
+        )
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for WinSqliteApi {
+    fn drop(&mut self) {}
+}
+
 struct StmtGuard<'a> {
     api: &'a WinSqliteApi,
     stmt: *mut c_void,

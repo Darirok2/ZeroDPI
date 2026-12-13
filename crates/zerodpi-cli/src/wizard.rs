@@ -15,6 +15,9 @@ use zerodpi_core::{
     atomic_write, detect_isp_key_for_config, generate_html_report, run_evolution_with_progress,
     run_scan_with_progress, set_hub_auto_report,
 };
+use zerodpi_dns::{
+    DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
+};
 use zerodpi_engine::{StrategyGenome, import_zapret_seeds};
 use zerodpi_tgproxy::{
     TgProxyConfig, TgProxyStats, build_tg_socks_links, check_all_telegram_dcs, run_tg_proxy,
@@ -1329,8 +1332,9 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
         println!("  [4] Добавить сайт в исключения (lists\\list-exclude-user.txt)");
         println!("  [5] Экспорт заблокированных по IP (needs_tunnel) для Happ / sing-box");
         println!("  [6] Зарегистрировать ссылки zerodpi://import/... в Windows");
+        println!("  [7] Локальный DoH/DoT DNS-резолвер (очистка Type 65 / ECH)");
         println!("  [0] Назад в главное меню");
-        let sub = prompt_line("Выбор [0-6]: ")?;
+        let sub = prompt_line("Выбор [0-7]: ")?;
         match sub.trim() {
             "0" | "" => break,
             "1" => run_doctor_command(app_cfg, audit).await?,
@@ -1385,9 +1389,78 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                     "[OK] Ссылки zerodpi://import/... зарегистрированы для текущего пользователя (HKCU)."
                 );
             }
+            "7" => {
+                start_interactive_dns_proxy(audit).await?;
+            }
             other => println!("Неизвестный пункт '{other}'."),
         }
     }
+    Ok(())
+}
+
+async fn start_interactive_dns_proxy(audit: &AuditLogger) -> Result<()> {
+    let bind_in = prompt_line("Локальный UDP адрес [Enter=127.0.0.1:5353]: ")?;
+    let bind_str = if bind_in.trim().is_empty() {
+        "127.0.0.1:5353"
+    } else {
+        bind_in.trim()
+    };
+    let bind_addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Некорректный адрес '{bind_str}': {e}"))?;
+
+    let flush_in = prompt_line("Сбросить системный кэш DNS (ipconfig /flushdns)? [Y/n]: ")?;
+    if parse_yes_no(&flush_in, true)
+        && let Ok(msg) = flush_system_dns_cache()
+    {
+        println!("[DNS] {msg}");
+    }
+
+    let cfg = DnsProxyConfig {
+        bind_addr,
+        upstreams: vec![
+            DnsUpstreamKind::cloudflare_doh(),
+            DnsUpstreamKind::google_doh(),
+        ],
+        block_type65_ech: true,
+        ..DnsProxyConfig::default()
+    };
+    let stats = Arc::new(DnsProxyStats::default());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    println!("\n========================================================================");
+    println!("  Локальный DoH DNS-резолвер запущен: {bind_addr} (Cloudflare + Google DoH)");
+    println!("  Type 65 (HTTPS/ECH): блокируются (NODATA) для защиты десинхронизации SNI.");
+    println!("  Важно: DoH/DoT лечит подмену DNS, но не обходит блокировки по IP.");
+    println!("  Нажмите Enter (или Ctrl+C) для остановки...");
+    println!("========================================================================");
+    audit.info("dns-proxy", &format!("wizard_started listen={bind_addr}"));
+
+    let handle = tokio::spawn({
+        let stats = stats.clone();
+        async move { run_dns_proxy(cfg, stats, rx).await }
+    });
+
+    tokio::select! {
+        _ = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }) => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+
+    let _ = tx.send(true);
+    match handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(join_err) => bail!("Задача dns-proxy завершилась с ошибкой: {join_err}"),
+    }
+
+    let snap = stats.snapshot();
+    println!(
+        "[OK] DoH DNS-резолвер остановлен (запросов={}, cache={}, type65={}, upstream_ok={}).",
+        snap.queries_total, snap.cache_hits, snap.type65_blocked, snap.upstream_ok
+    );
     Ok(())
 }
 
@@ -1426,6 +1499,7 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi scan [--iface system|direct] [--repeats 3] [--json] [--no-hub-report]\n\
      zerodpi fingerprint [--timeout-ms 5000] [--json]\n\
      zerodpi tg-proxy [--listen 127.0.0.1:1080] [--relay wss://...] [--check-dcs] [--no-split] [--json]\n\
+     zerodpi dns-proxy [--listen 127.0.0.1:5353] [--upstream cloudflare-doh,google-doh] [--allow-type65] [--flush-cache]\n\
      zerodpi test <domain> [--repeats 2]\n\
      zerodpi doctor\n\
      zerodpi export-tunnel [--format happ|singbox|txt] [-o file]\n\
@@ -1522,6 +1596,7 @@ mod tests {
             "scan",
             "fingerprint",
             "tg-proxy",
+            "dns-proxy",
             "test",
             "doctor",
             "export-tunnel",

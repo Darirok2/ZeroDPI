@@ -1172,6 +1172,7 @@ dependencies = [
  "webpki-roots 0.26.11",
  "windows-sys 0.59.0",
  "zerodpi-core",
+ "zerodpi-dns",
  "zerodpi-engine",
  "zerodpi-tgproxy",
 ]
@@ -1198,6 +1199,21 @@ dependencies = [
  "webpki-roots 0.26.11",
  "windows-sys 0.59.0",
  "zerodpi-engine",
+]
+
+[[package]]
+name = "zerodpi-dns"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

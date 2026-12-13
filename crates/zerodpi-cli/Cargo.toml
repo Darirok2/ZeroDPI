@@ -13,6 +13,7 @@ path = "src/main.rs"
 zerodpi-core = { path = "../zerodpi-core" }
 zerodpi-engine = { path = "../zerodpi-engine" }
 zerodpi-tgproxy = { path = "../zerodpi-tgproxy" }
+zerodpi-dns = { path = "../zerodpi-dns" }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

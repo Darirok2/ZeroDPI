@@ -132,6 +132,10 @@ impl StrategyEvaluator for DryRunEvaluator {
             .copied()
             .or_else(|| branch_map.get(&BranchKind::TcpGeneral443).copied());
         let general_bp = branch_map.get(&BranchKind::TcpGeneral443).copied();
+        let cloudflare_bp = branch_map
+            .get(&BranchKind::TcpCloudflare)
+            .copied()
+            .or(general_bp);
         let discord_media_bp = branch_map
             .get(&BranchKind::TcpDiscordMedia)
             .copied()
@@ -149,6 +153,11 @@ impl StrategyEvaluator for DryRunEvaluator {
                 || host_l.contains("google.")
             {
                 google_bp
+            } else if host_l.contains("cloudflare")
+                || host_l.contains("workers.dev")
+                || host_l.contains("pages.dev")
+            {
+                cloudflare_bp
             } else if host_l.contains("discord.media")
                 && matches!(target.port, 2053 | 2083 | 2087 | 2096 | 8443)
             {
@@ -682,6 +691,7 @@ pub fn crossover_genomes(
         BranchKind::UdpDiscordVoice,
         BranchKind::TcpDiscordMedia,
         BranchKind::TcpGoogle,
+        BranchKind::TcpCloudflare,
         BranchKind::TcpGeneral443,
         BranchKind::TcpGeneral80,
     ];

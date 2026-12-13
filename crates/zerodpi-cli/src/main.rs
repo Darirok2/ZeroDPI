@@ -27,6 +27,9 @@ use zerodpi_core::{
     generate_html_report, probe_dpi_fingerprint, probe_evaluator_fooling,
     run_evolution_with_progress, run_evolution_with_seeds, run_scan_with_progress,
 };
+use zerodpi_dns::{
+    DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
+};
 use zerodpi_engine::conntrack::ConntrackTable;
 use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
 use zerodpi_engine::packet::{
@@ -355,6 +358,19 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Local DoH/DoT DNS resolver with Type 65 (HTTPS/ECH) filtering (fixes DNS spoofing only)
+    DnsProxy {
+        #[arg(long, default_value = "127.0.0.1:5353")]
+        listen: String,
+        #[arg(long, default_value = "cloudflare-doh,google-doh")]
+        upstream: String,
+        #[arg(long)]
+        allow_type65: bool,
+        #[arg(long)]
+        flush_cache: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
         #[arg(long)]
@@ -538,6 +554,7 @@ async fn main() -> Result<()> {
         Commands::Wizard { .. } => "wizard",
         Commands::TgProxy { .. } => "tg-proxy",
         Commands::Fingerprint { .. } => "fingerprint",
+        Commands::DnsProxy { .. } => "dns-proxy",
         Commands::Watchdog { .. } => "watchdog",
     };
 
@@ -1115,6 +1132,15 @@ async fn main() -> Result<()> {
             let app_cfg = AppConfig::load_or_default(&config)?;
             let targets_cfg = TargetsConfig::load_or_default(&targets)?;
             run_fingerprint_cli(&app_cfg, &targets_cfg, timeout_ms, json, &audit).await?;
+        }
+        Commands::DnsProxy {
+            listen,
+            upstream,
+            allow_type65,
+            flush_cache,
+            json,
+        } => {
+            run_dns_proxy_cli(&listen, &upstream, !allow_type65, flush_cache, json, &audit).await?;
         }
         Commands::CheckUpdate { json } => {
             let st = updater::check_for_updates(Duration::from_secs(6)).await;
@@ -2978,6 +3004,136 @@ fn import_share_code_into_cache(
     Ok(())
 }
 
+fn parse_dns_upstreams(spec: &str) -> Result<Vec<DnsUpstreamKind>> {
+    let mut out = Vec::new();
+    for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let u = match raw.to_ascii_lowercase().as_str() {
+            "cloudflare-doh" | "cf-doh" | "1.1.1.1" => DnsUpstreamKind::cloudflare_doh(),
+            "google-doh" | "8.8.8.8" => DnsUpstreamKind::google_doh(),
+            "cloudflare-dot" | "cf-dot" => DnsUpstreamKind::cloudflare_dot(),
+            "google-dot" => DnsUpstreamKind::google_dot(),
+            "quad9-doh" | "9.9.9.9" => DnsUpstreamKind::quad9_doh(),
+            other => bail!(
+                "неизвестный DNS upstream '{other}'. Доступны: cloudflare-doh, google-doh, cloudflare-dot, google-dot, quad9-doh"
+            ),
+        };
+        out.push(u);
+    }
+    if out.is_empty() {
+        out.push(DnsUpstreamKind::cloudflare_doh());
+        out.push(DnsUpstreamKind::google_doh());
+    }
+    Ok(out)
+}
+
+async fn run_dns_proxy_cli(
+    listen: &str,
+    upstream: &str,
+    block_type65_ech: bool,
+    flush_cache: bool,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let bind_addr: std::net::SocketAddr = listen
+        .parse()
+        .with_context(|| format!("некорректный адрес --listen '{listen}'"))?;
+    let upstreams = parse_dns_upstreams(upstream)?;
+    let config = DnsProxyConfig {
+        bind_addr,
+        upstreams,
+        block_type65_ech,
+        ..DnsProxyConfig::default()
+    };
+    let stats = Arc::new(DnsProxyStats::default());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    if flush_cache {
+        match flush_system_dns_cache() {
+            Ok(msg) => {
+                audit.info("dns-proxy", &format!("flush_cache_ok: {msg}"));
+                if !json {
+                    println!("[DNS] Сброс системного кэша: {msg}");
+                }
+            }
+            Err(err) => {
+                audit.warn("dns-proxy", &format!("flush_cache_warn: {err}"));
+                if !json {
+                    println!("[WARN] Не удалось сбросить системный кэш DNS: {err}");
+                }
+            }
+        }
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "listen": bind_addr.to_string(),
+                "upstream": upstream,
+                "block_type65_ech": block_type65_ech,
+            }))?
+        );
+    } else {
+        println!("========================================================================");
+        println!("  ZeroDPI Local DoH/DoT DNS Resolver (защита от подмены DNS)");
+        println!("  UDP адрес     : {bind_addr}");
+        println!("  Upstream      : {upstream}");
+        println!(
+            "  Блок Type 65  : {}",
+            if block_type65_ech {
+                "ВКЛ (HTTPS/ECH вырезаются)"
+            } else {
+                "ВЫКЛ"
+            }
+        );
+        println!("  Примечание    : DoH/DoT чинит подмену DNS, но не пробивает L3 IP-блок.");
+        println!("  Нажмите Ctrl+C для остановки...");
+        println!("========================================================================");
+    }
+
+    audit.info(
+        "dns-proxy",
+        &format!("started listen={bind_addr} upstream={upstream} block_type65={block_type65_ech}"),
+    );
+
+    let handle = tokio::spawn({
+        let stats = stats.clone();
+        async move { run_dns_proxy(config, stats, rx).await }
+    });
+
+    tokio::signal::ctrl_c().await?;
+    let _ = tx.send(true);
+    match handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(join_err) => bail!("dns-proxy task failed: {join_err}"),
+    }
+
+    let snap = stats.snapshot();
+    audit.info(
+        "dns-proxy",
+        &format!(
+            "stopped total={} cache_hits={} type65={} ok={} err={}",
+            snap.queries_total,
+            snap.cache_hits,
+            snap.type65_blocked,
+            snap.upstream_ok,
+            snap.upstream_errors
+        ),
+    );
+    if !json {
+        println!(
+            "\nЛокальный DNS-резолвер остановлен (запросов={}, cache={}, type65={}, upstream_ok={}, err={}).",
+            snap.queries_total,
+            snap.cache_hits,
+            snap.type65_blocked,
+            snap.upstream_ok,
+            snap.upstream_errors
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3049,6 +3205,23 @@ mod tests {
                 probation_checks: 5,
                 ..
             }) if profile_ttl == "48h"
+        ));
+
+        let dns = Cli::try_parse_from([
+            "zerodpi",
+            "dns-proxy",
+            "--listen",
+            "127.0.0.1:5353",
+            "--flush-cache",
+        ])
+        .unwrap();
+        assert!(matches!(
+            dns.command,
+            Some(Commands::DnsProxy {
+                flush_cache: true,
+                allow_type65: false,
+                ..
+            })
         ));
     }
 }

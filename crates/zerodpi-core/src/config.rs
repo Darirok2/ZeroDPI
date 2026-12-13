@@ -202,6 +202,8 @@ pub struct SafetyConfig {
     pub process_bypass: bool,
     #[serde(default = "default_true")]
     pub discord_any_udp_port: bool,
+    #[serde(default = "default_true")]
+    pub live_reflex: bool,
 }
 
 impl Default for SafetyConfig {
@@ -222,6 +224,7 @@ impl Default for SafetyConfig {
             ],
             process_bypass: true,
             discord_any_udp_port: true,
+            live_reflex: true,
         }
     }
 }

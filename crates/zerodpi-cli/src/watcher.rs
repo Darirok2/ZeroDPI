@@ -713,7 +713,12 @@ async fn trial_hub_candidates_live(
         .find_map(|g| {
             CompiledPolicy::compile(g, &app_cfg.zapret_dir)
                 .ok()
-                .map(|c| Arc::new(c.with_process_policy(proc_cfg.clone())))
+                .map(|c| {
+                    Arc::new(
+                        c.with_process_policy(proc_cfg.clone())
+                            .with_reflex_enabled(app_cfg.safety.live_reflex),
+                    )
+                })
         })
         .context("no compilable policy available for Hub local line trial")?;
     let hot_swap = Arc::new(PolicyHotSwap::new(initial_compiled));
@@ -767,7 +772,11 @@ async fn trial_hub_candidates_live(
             async move {
                 match CompiledPolicy::compile(&genome, &app_cfg.zapret_dir) {
                     Ok(compiled) => {
-                        hot_swap.swap(Arc::new(compiled.with_process_policy(proc_cfg)));
+                        hot_swap.swap(Arc::new(
+                            compiled
+                                .with_process_policy(proc_cfg)
+                                .with_reflex_enabled(app_cfg.safety.live_reflex),
+                        ));
                     }
                     Err(err) => {
                         audit.warn(

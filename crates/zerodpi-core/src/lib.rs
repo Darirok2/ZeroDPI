@@ -17,11 +17,12 @@ pub use config::{
 };
 pub use evolve::{
     DryRunEvaluator, EvolutionProgressEvent, EvolutionSummary, GenerationStat, Rng64,
-    StrategyEvaluator, build_initial_population, build_initial_population_with_fingerprint,
+    StrategyEvaluator, assemble_cooperative_super_genome, branch_for_domain_report,
+    build_initial_population, build_initial_population_with_fingerprint,
     build_initial_population_with_seeds, classify_strategy_niche, crossover_genomes, mutate_genome,
     mutate_genome_with_fingerprint, repair_branch, run_evolution, run_evolution_with_fingerprint,
-    run_evolution_with_progress, run_evolution_with_seeds, select_canary_targets,
-    tournament_select,
+    run_evolution_with_progress, run_evolution_with_seeds, score_branch_on_report,
+    select_canary_targets, tournament_select,
 };
 pub use isp::{
     NetProfileKind, classify_adapter_profile, compose_isp_profile_key, detect_isp_key,

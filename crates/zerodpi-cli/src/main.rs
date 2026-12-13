@@ -1291,7 +1291,9 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
     fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport {
         match CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
             Ok(compiled) => {
-                self.hot_swap.swap(Arc::new(compiled));
+                self.hot_swap.swap(Arc::new(
+                    compiled.with_reflex_enabled(self.app_cfg.safety.live_reflex),
+                ));
             }
             Err(err) => {
                 eprintln!(
@@ -1369,7 +1371,9 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
     ) -> Option<ScanReport> {
         match CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
             Ok(compiled) => {
-                self.hot_swap.swap(Arc::new(compiled));
+                self.hot_swap.swap(Arc::new(
+                    compiled.with_reflex_enabled(self.app_cfg.safety.live_reflex),
+                ));
             }
             Err(err) => {
                 eprintln!(
@@ -1476,7 +1480,8 @@ pub(crate) async fn run_live_evolution(
         .clone();
     let initial_compiled = Arc::new(
         CompiledPolicy::compile(&initial_genome, &app_cfg.zapret_dir)?
-            .with_process_policy(proc_cfg.clone()),
+            .with_process_policy(proc_cfg.clone())
+            .with_reflex_enabled(app_cfg.safety.live_reflex),
     );
     let hot_swap = Arc::new(PolicyHotSwap::new(initial_compiled));
 

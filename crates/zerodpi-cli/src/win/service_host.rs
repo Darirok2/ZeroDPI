@@ -376,7 +376,8 @@ fn run_engine_for_service(
     let proc_cfg = build_process_policy_config(&app_cfg);
     let compiled = Arc::new(
         CompiledPolicy::compile(&genome, &app_cfg.zapret_dir)?
-            .with_process_policy(proc_cfg.clone()),
+            .with_process_policy(proc_cfg.clone())
+            .with_reflex_enabled(app_cfg.safety.live_reflex),
     );
     let hot_swap = PolicyHotSwap::new(compiled);
 
@@ -474,7 +475,7 @@ fn run_engine_for_service(
         log.info(
             "run_policy",
             &format!(
-                "engine_stopped seen={} desynced={} rsts_dropped={} quic={} discord_voice={} discord_proc_udp={} proc_excluded={} recv_err={} send_err={}",
+                "engine_stopped seen={} desynced={} rsts_dropped={} quic={} discord_voice={} discord_proc_udp={} proc_excluded={} reflex_promoted={} reflex_hits={} reflex_protected_skips={} recv_err={} send_err={}",
                 stats.packets_seen,
                 stats.packets_desynced,
                 stats.fake_rsts_dropped,
@@ -482,6 +483,9 @@ fn run_engine_for_service(
                 stats.discord_voice_desynced,
                 stats.discord_process_udp_desynced,
                 stats.process_excluded,
+                stats.reflex_promoted_hosts,
+                stats.reflex_hits,
+                stats.reflex_protected_skips,
                 stats.recv_errors,
                 stats.send_errors
             ),

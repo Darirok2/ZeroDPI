@@ -30,6 +30,7 @@ safety:
   auto_apply: false
   process_bypass: true
   discord_any_udp_port: true
+  live_reflex: true
   blocked_game_processes:
     - "VALORANT-Win64-Shipping.exe"
     - "RiotClientServices.exe"

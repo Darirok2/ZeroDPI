@@ -43,27 +43,43 @@ fn test_html_report_generation_contains_svg_top5_and_needs_tunnel() {
                 host: "www.youtube.com".into(),
                 weight: 1.5,
                 status: DomainStatus::Ok,
-                probes: vec![AggregatedProbeResult {
-                    protocol: ProbeProtocol::Tls13,
-                    verdict: ProbeVerdict::Ok,
-                    median_latency_ms: 110,
-                    median_bytes_read: 0,
-                    attempts: 3,
-                    successes: 3,
-                    alpn: Some("h2".into()),
-                    http_status: None,
-                }],
+                probes: vec![
+                    AggregatedProbeResult {
+                        protocol: ProbeProtocol::Tls13,
+                        verdict: ProbeVerdict::Ok,
+                        median_latency_ms: 110,
+                        median_bytes_read: 0,
+                        attempts: 3,
+                        successes: 3,
+                        alpn: Some("h2".into()),
+                        http_status: None,
+                        median_throughput_kbps: None,
+                    },
+                    AggregatedProbeResult {
+                        protocol: ProbeProtocol::Http2Bulk,
+                        verdict: ProbeVerdict::Ok,
+                        median_latency_ms: 130,
+                        median_bytes_read: 65536,
+                        attempts: 3,
+                        successes: 3,
+                        alpn: Some("h2".into()),
+                        http_status: Some(200),
+                        median_throughput_kbps: Some(4250),
+                    },
+                ],
                 domain_score: 1.0,
                 median_latency_ms: 110,
+                throughput_mbps: Some(4.25),
             },
             DomainReport {
                 name: "BlockedSite".into(),
                 host: "ipblocked.example".into(),
                 weight: 1.0,
-                status: DomainStatus::NeedsTunnel,
+                status: DomainStatus::IpBlocked,
                 probes: vec![],
                 domain_score: 0.0,
                 median_latency_ms: 3000,
+                throughput_mbps: None,
             },
         ],
         InterfaceMode::System,
@@ -100,6 +116,9 @@ fn test_html_report_generation_contains_svg_top5_and_needs_tunnel() {
     assert!(html.contains("evo-test-1"));
     assert!(html.contains("zerodpi apply "));
     assert!(html.contains("ipblocked.example"));
+    assert!(html.contains("4.25 Mbps"));
+    assert!(html.contains(DomainStatus::IpBlocked.diagnosis_ru()));
+    assert!(html.contains("Diagnosis Summary"));
     assert!(!html.contains("https://cdn"));
     assert!(!html.contains("http://cdn"));
 }

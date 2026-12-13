@@ -44,6 +44,7 @@ fn test_sqlite_winsqlite3_cache_roundtrip_and_top5() {
                 probes: vec![],
                 domain_score: 0.5 + (i as f64) * 0.08,
                 median_latency_ms: 100,
+                throughput_mbps: None,
             }],
             InterfaceMode::System,
             None,
@@ -349,6 +350,7 @@ fn test_cached_report_covers_targets_invalidates_stale_target_set() {
             probes: vec![],
             domain_score: 1.0,
             median_latency_ms: 80,
+            throughput_mbps: None,
         }],
         InterfaceMode::System,
         None,
@@ -370,6 +372,7 @@ fn test_cached_report_covers_targets_invalidates_stale_target_set() {
                 probes: vec![],
                 domain_score: 1.0,
                 median_latency_ms: 90,
+                throughput_mbps: None,
             },
         ],
         InterfaceMode::System,
@@ -485,6 +488,7 @@ fn test_canary_early_rejection_skips_full_eval_and_cache() {
                     probes: vec![],
                     domain_score: if pass { 1.0 } else { 0.0 },
                     median_latency_ms: 80,
+                    throughput_mbps: None,
                 })
                 .collect();
             Some(compute_scan_report(
@@ -513,6 +517,7 @@ fn test_canary_early_rejection_skips_full_eval_and_cache() {
                     probes: vec![],
                     domain_score: 1.0,
                     median_latency_ms: 80,
+                    throughput_mbps: None,
                 })
                 .collect();
             compute_scan_report(

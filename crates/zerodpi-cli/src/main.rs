@@ -68,6 +68,10 @@ struct Cli {
     #[arg(long, default_value = "logs")]
     logs_dir: PathBuf,
 
+    /// Disable automatic UAC elevation prompt in interactive wizard mode
+    #[arg(long, global = true)]
+    no_elevate: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -193,10 +197,36 @@ enum Commands {
         #[command(subcommand)]
         action: HubAction,
     },
-    /// Check GitHub Releases for a newer version of ZeroDPI (read-only)
+    /// Check Hub & GitHub Releases for a newer version of ZeroDPI (read-only)
     CheckUpdate {
         #[arg(long)]
         json: bool,
+    },
+    /// Download and apply a verified ZeroDPI update (zerodpi.space first, GitHub fallback)
+    SelfUpdate {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        github_fallback: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register or unregister `zerodpi://import/...` Windows protocol handler (HKCU)
+    RegisterUri {
+        #[arg(long)]
+        unregister: bool,
+    },
+    /// Handle a `zerodpi://import/<code>` custom protocol launch (no admin needed to import)
+    HandleUri {
+        uri: String,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        isp: Option<String>,
     },
     /// Probe a single domain (TLS 1.2/1.3, H2/64KB, QUIC) to diagnose OK vs DPI vs IP-block
     Test {
@@ -490,6 +520,9 @@ async fn main() -> Result<()> {
         Commands::Import { .. } => "import",
         Commands::Hub { .. } => "hub",
         Commands::CheckUpdate { .. } => "check-update",
+        Commands::SelfUpdate { .. } => "self-update",
+        Commands::RegisterUri { .. } => "register-uri",
+        Commands::HandleUri { .. } => "handle-uri",
         Commands::Test { .. } => "test",
         Commands::Doctor { .. } => "doctor",
         Commands::ExportTunnel { .. } => "export-tunnel",
@@ -814,25 +847,7 @@ async fn main() -> Result<()> {
             db,
             isp: _isp,
         } => {
-            let app_cfg = AppConfig::load_or_default(&config)?;
-            let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
-            let store = CacheStore::open(&db_path)?;
-            let genome = StrategyGenome::from_share_code(&code)
-                .map_err(|e| anyhow::anyhow!("invalid share code: {e}"))?;
-            store.upsert_strategy(&genome)?;
-            let hash12: String = genome.canonical_hash().chars().take(12).collect();
-            audit.info("import", &format!("id={} hash={hash12}", genome.id));
-            println!(
-                "Imported strategy '{}' (id={}, hash={}, branches={}, complexity={}) into {}",
-                genome.name,
-                genome.id,
-                hash12,
-                genome.branches.len(),
-                genome.complexity_score(),
-                db_path.display()
-            );
-            println!("Preview: zerodpi apply {hash12} --dry-run");
-            println!("Apply  : zerodpi apply {hash12} --apply");
+            import_share_code_into_cache(&code, &config, db, "import", &audit)?;
         }
         Commands::Hub { action } => match action {
             HubAction::Top {
@@ -1050,8 +1065,15 @@ async fn main() -> Result<()> {
             status_only,
             no_update_check,
         } => {
-            if let Err(err) =
-                wizard::run_wizard(&config, &targets, status_only, no_update_check, &audit).await
+            if let Err(err) = wizard::run_wizard(
+                &config,
+                &targets,
+                status_only,
+                no_update_check,
+                cli.no_elevate,
+                &audit,
+            )
+            .await
             {
                 audit.error("wizard", &format!("fatal_error: {err:#}"));
                 audit.flush();
@@ -1132,6 +1154,41 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::SelfUpdate {
+            config,
+            apply,
+            github_fallback,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            updater::run_self_update(&app_cfg, apply, github_fallback, json, &audit).await?;
+        }
+        Commands::RegisterUri { unregister } => {
+            if unregister {
+                win::uri::unregister_zerodpi_uri_scheme_hkcu()?;
+                audit.info("register_uri", "unregistered");
+                println!("Протокол zerodpi:// удалён из HKCU\\Software\\Classes\\zerodpi.");
+            } else {
+                let exe =
+                    std::env::current_exe().context("resolve current_exe for URI registration")?;
+                win::uri::register_zerodpi_uri_scheme_hkcu(&exe)?;
+                audit.info("register_uri", &format!("registered exe={}", exe.display()));
+                println!(
+                    "Протокол zerodpi:// зарегистрирован -> {}",
+                    win::uri::build_uri_open_command(&exe)
+                );
+            }
+        }
+        Commands::HandleUri {
+            uri,
+            config,
+            db,
+            isp: _isp,
+        } => match win::uri::parse_zerodpi_uri(&uri)? {
+            win::uri::UriAction::ImportShareCode(code) => {
+                import_share_code_into_cache(&code, &config, db, "handle_uri", &audit)?;
+            }
+        },
         Commands::Test {
             host,
             config,
@@ -2821,4 +2878,80 @@ async fn run_fingerprint_cli(
         }
     }
     Ok(())
+}
+
+fn import_share_code_into_cache(
+    code: &str,
+    config: &Path,
+    db: Option<PathBuf>,
+    audit_action: &str,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let app_cfg = AppConfig::load_or_default(config)?;
+    let db_path = db.unwrap_or_else(|| app_cfg.storage.cache_db_path.clone());
+    let store = CacheStore::open(&db_path)?;
+    let genome = StrategyGenome::from_share_code(code)
+        .map_err(|e| anyhow::anyhow!("invalid share code: {e}"))?;
+    store.upsert_strategy(&genome)?;
+    let hash12: String = genome.canonical_hash().chars().take(12).collect();
+    audit.info(audit_action, &format!("id={} hash={hash12}", genome.id));
+    println!(
+        "Imported strategy '{}' (id={}, hash={}, branches={}, complexity={}) into {}",
+        genome.name,
+        genome.id,
+        hash12,
+        genome.branches.len(),
+        genome.complexity_score(),
+        db_path.display()
+    );
+    println!("Preview: zerodpi apply {hash12} --dry-run");
+    println!("Apply  : zerodpi apply {hash12} --apply");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_no_elevate_and_new_subcommands() {
+        let bare = Cli::try_parse_from(["zerodpi"]).unwrap();
+        assert!(!bare.no_elevate);
+        assert!(bare.command.is_none());
+
+        let top = Cli::try_parse_from(["zerodpi", "--no-elevate"]).unwrap();
+        assert!(top.no_elevate);
+
+        let wiz = Cli::try_parse_from(["zerodpi", "wizard", "--no-elevate"]).unwrap();
+        assert!(wiz.no_elevate);
+        assert!(matches!(wiz.command, Some(Commands::Wizard { .. })));
+
+        let su = Cli::try_parse_from([
+            "zerodpi",
+            "self-update",
+            "--apply",
+            "--github-fallback",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            su.command,
+            Some(Commands::SelfUpdate {
+                apply: true,
+                github_fallback: true,
+                json: true,
+                ..
+            })
+        ));
+
+        let reg = Cli::try_parse_from(["zerodpi", "register-uri", "--unregister"]).unwrap();
+        assert!(matches!(
+            reg.command,
+            Some(Commands::RegisterUri { unregister: true })
+        ));
+
+        let hu =
+            Cli::try_parse_from(["zerodpi", "handle-uri", "zerodpi://import/zdpi1:abc"]).unwrap();
+        assert!(matches!(hu.command, Some(Commands::HandleUri { .. })));
+    }
 }

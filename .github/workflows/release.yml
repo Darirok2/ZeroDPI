@@ -68,8 +68,22 @@ jobs:
           $zip = "dist/ZeroDPI-$tag-win64-portable.zip"
           Compress-Archive -Path dist/ZeroDPI -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  ZeroDPI-$tag-win64-portable.zip" | Set-Content dist/SHA256SUMS.txt
+          Copy-Item target/release/zerodpi.exe dist/zerodpi.exe -Force
+          $exeHash = (Get-FileHash dist/zerodpi.exe -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$hash  ZeroDPI-$tag-win64-portable.zip",
+            "$exeHash  zerodpi.exe"
+          ) | Set-Content dist/SHA256SUMS.txt -Encoding UTF8
           $ver = $tag.TrimStart('v', 'V')
+          $repoUrl = if ($env:GITHUB_REPOSITORY) { "https://github.com/$($env:GITHUB_REPOSITORY)" } else { "https://github.com/Darirok2/ZeroDPI" }
+          [ordered]@{
+            version = $ver
+            tag = $tag
+            download_url = "$repoUrl/releases/download/$tag/zerodpi.exe"
+            sha256 = $exeHash
+            sha256sums_url = "$repoUrl/releases/download/$tag/SHA256SUMS.txt"
+            source = "github"
+          } | ConvertTo-Json | Set-Content dist/release-manifest.json -Encoding UTF8
           $notes = "ZeroDPI $tag"
           if (Test-Path CHANGELOG.md) {
             $cl = Get-Content CHANGELOG.md -Raw
@@ -85,7 +99,9 @@ jobs:
           name: ZeroDPI-win64
           path: |
             dist/ZeroDPI-*-win64-portable.zip
+            dist/zerodpi.exe
             dist/SHA256SUMS.txt
+            dist/release-manifest.json
             dist/RELEASE_NOTES.md
 
   publish-release:
@@ -112,7 +128,9 @@ jobs:
           }
           gh release create $tag `
             "dist/ZeroDPI-$tag-win64-portable.zip" `
+            "dist/zerodpi.exe" `
             "dist/SHA256SUMS.txt" `
+            "dist/release-manifest.json" `
             --title "ZeroDPI $tag" `
             --notes-file dist/RELEASE_NOTES.md `
             --latest

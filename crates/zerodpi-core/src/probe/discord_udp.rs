@@ -6,7 +6,10 @@ use tokio::time::timeout;
 use crate::config::ProbeConfig;
 
 use super::model::{ProbeVerdict, SingleProbeSample};
-use super::net::{ProbePhase, bind_udp, classify_io_error, resolve_first_addr};
+use super::net::{
+    ProbePhase, bind_udp, classify_io_error, classify_io_error_with_os, is_likely_spoofed_dns_ip,
+    resolve_first_addr,
+};
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 
@@ -39,9 +42,22 @@ pub async fn probe_stun_udp(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("dns:{:?}", e.kind())),
+                throughput_kbps: None,
             };
         }
     };
+
+    if is_likely_spoofed_dns_ip(host, addr.ip()) {
+        return SingleProbeSample {
+            verdict: ProbeVerdict::DnsSpoofed,
+            latency_ms: start.elapsed().as_millis() as u64,
+            bytes_read: 0,
+            http_status: None,
+            alpn: None,
+            error_code: Some(format!("dns_spoofed:{}", addr.ip())),
+            throughput_kbps: None,
+        };
+    }
 
     let std_udp = match bind_udp(addr.is_ipv6(), direct_if_index) {
         Ok(s) => s,
@@ -53,6 +69,7 @@ pub async fn probe_stun_udp(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("udp_bind:{:?}", e.kind())),
+                throughput_kbps: None,
             };
         }
     };
@@ -67,18 +84,28 @@ pub async fn probe_stun_udp(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("udp_tokio:{:?}", e.kind())),
+                throughput_kbps: None,
             };
         }
     };
 
     if let Err(e) = udp.connect(addr).await {
         return SingleProbeSample {
-            verdict: ProbeVerdict::NeedsTunnel,
+            verdict: classify_io_error_with_os(
+                ProbePhase::TcpConnect,
+                e.kind(),
+                e.raw_os_error(),
+                0,
+                cfg.min_bulk_bytes,
+                cfg.freeze_min_bytes,
+                cfg.freeze_max_bytes,
+            ),
             latency_ms: start.elapsed().as_millis() as u64,
             bytes_read: 0,
             http_status: None,
             alpn: None,
             error_code: Some(format!("udp_connect:{:?}", e.kind())),
+            throughput_kbps: None,
         };
     }
 
@@ -97,6 +124,7 @@ pub async fn probe_stun_udp(
             http_status: None,
             alpn: None,
             error_code: Some(format!("stun_send:{:?}", e.kind())),
+            throughput_kbps: None,
         };
     }
 
@@ -113,6 +141,7 @@ pub async fn probe_stun_udp(
                     http_status: None,
                     alpn: Some("stun".to_string()),
                     error_code: None,
+                    throughput_kbps: None,
                 }
             } else {
                 SingleProbeSample {
@@ -122,6 +151,7 @@ pub async fn probe_stun_udp(
                     http_status: None,
                     alpn: None,
                     error_code: Some("stun_invalid_resp".to_string()),
+                    throughput_kbps: None,
                 }
             }
         }
@@ -132,6 +162,7 @@ pub async fn probe_stun_udp(
             http_status: None,
             alpn: None,
             error_code: Some("stun_short".to_string()),
+            throughput_kbps: None,
         },
         Ok(Err(e)) => SingleProbeSample {
             verdict: ProbeVerdict::DpiTlsTimeout,
@@ -140,6 +171,7 @@ pub async fn probe_stun_udp(
             http_status: None,
             alpn: None,
             error_code: Some(format!("stun_recv:{:?}", e.kind())),
+            throughput_kbps: None,
         },
         Err(_) => SingleProbeSample {
             verdict: ProbeVerdict::DpiTlsTimeout,
@@ -148,6 +180,7 @@ pub async fn probe_stun_udp(
             http_status: None,
             alpn: None,
             error_code: Some("stun_timeout".to_string()),
+            throughput_kbps: None,
         },
     }
 }

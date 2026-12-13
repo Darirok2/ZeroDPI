@@ -30,12 +30,13 @@ use crate::progress::{
 };
 use crate::updater::{self, RELEASES_LATEST_URL, UpdateStatus};
 use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
-use crate::win::process::{find_running_processes, is_elevated_admin};
+use crate::win::process::{elevate_self_runas, find_running_processes, is_elevated_admin};
 use crate::win::scm::{
     START_TYPE_AUTO, START_TYPE_MANUAL, ZAPRET_SERVICE_NAME, ZERODPI_SERVICE_NAME, delete_service,
     is_zapret_hijacked_by_zerodpi, query_service_running, read_service_registry_snapshot,
     service_exists, set_service_start_type, start_type_label_ru, stop_service,
 };
+use crate::win::uri::register_zerodpi_uri_scheme_hkcu;
 use crate::{
     clean_domain_and_port, current_active_strategy_pair, print_dc_probe_table,
     print_evolution_summary, print_scan_report, run_apply_command, run_doctor_command,
@@ -47,6 +48,7 @@ pub async fn run_wizard(
     targets_path: &Path,
     status_only: bool,
     no_update_check: bool,
+    no_elevate: bool,
     audit: &AuditLogger,
 ) -> Result<()> {
     let mut app_cfg = AppConfig::load_or_default(config_path)?;
@@ -55,7 +57,9 @@ pub async fn run_wizard(
 
     audit.info(
         "wizard",
-        &format!("opened status_only={status_only} no_update_check={no_update_check}"),
+        &format!(
+            "opened status_only={status_only} no_update_check={no_update_check} no_elevate={no_elevate}"
+        ),
     );
 
     if status_only {
@@ -64,8 +68,38 @@ pub async fn run_wizard(
         return Ok(());
     }
 
+    if !no_elevate
+        && !is_elevated_admin()
+        && std::env::var("ZERODPI_NO_ELEVATE").as_deref() != Ok("1")
+    {
+        let args = build_elevated_wizard_args(config_path, targets_path, no_update_check);
+        match elevate_self_runas(&args) {
+            Ok(true) => {
+                audit.info("wizard", "uac_auto_elevated");
+                println!(
+                    "Запрос прав Администратора (UAC) принят — открывается повышенное окно..."
+                );
+                return Ok(());
+            }
+            Ok(false) => {
+                audit.warn("wizard", "uac_declined_fallback");
+                println!(
+                    "[Предупреждение] Права Администратора не получены — запуск в ограниченном режиме (диагностика / Telegram WS-Proxy доступны)."
+                );
+            }
+            Err(err) => {
+                audit.warn("wizard", &format!("uac_auto_elevate_err: {err:#}"));
+                println!(
+                    "[Предупреждение] Не удалось запросить права Администратора ({err:#}) — запуск в ограниченном режиме."
+                );
+            }
+        }
+    }
+
     let mut update_status = if !no_update_check && app_cfg.hub.check_updates {
-        let st = updater::check_for_updates(Duration::from_secs(3)).await;
+        let st =
+            updater::check_for_updates_with_hub(app_cfg.hub.url.as_deref(), Duration::from_secs(3))
+                .await;
         match &st {
             UpdateStatus::UpdateAvailable {
                 current, latest, ..
@@ -122,9 +156,13 @@ pub async fn run_wizard(
         }
         if is_update_shortcut(&input) {
             audit.info("wizard", "menu_choice=update");
-            status_inline_step("\n[U] Проверка обновлений ZeroDPI на GitHub Releases...");
-            let st = updater::check_for_updates(Duration::from_secs(6)).await;
-            let open_default_yes = match &st {
+            status_inline_step("\n[U] Проверка обновлений ZeroDPI (zerodpi.space / GitHub)...");
+            let st = updater::check_for_updates_with_hub(
+                app_cfg.hub.url.as_deref(),
+                Duration::from_secs(6),
+            )
+            .await;
+            let (is_available, open_url) = match &st {
                 UpdateStatus::UpdateAvailable {
                     current,
                     latest,
@@ -136,9 +174,9 @@ pub async fn run_wizard(
                         &format!("manual=available current={current} latest={latest}"),
                     );
                     println!(
-                        "     Доступна новая версия ZeroDPI v{latest} (установлена v{current})!\n     Скачать: {release_url}"
+                        "     Доступна новая версия ZeroDPI v{latest} (установлена v{current})!\n     URL: {release_url}"
                     );
-                    true
+                    (true, release_url.clone())
                 }
                 UpdateStatus::UpToDate { current, latest } => {
                     status_step_done("АКТУАЛЬНА");
@@ -149,7 +187,7 @@ pub async fn run_wizard(
                     println!(
                         "     Установлена актуальная версия ZeroDPI v{current} (последний релиз: v{latest}).\n     Страница релизов: {RELEASES_LATEST_URL}"
                     );
-                    false
+                    (false, RELEASES_LATEST_URL.to_string())
                 }
                 UpdateStatus::Failed { current, error } => {
                     status_step_done("ОШИБКА");
@@ -160,19 +198,31 @@ pub async fn run_wizard(
                     println!(
                         "     Не удалось проверить обновления для v{current}: {error}\n     Страница релизов: {RELEASES_LATEST_URL}"
                     );
-                    false
+                    (false, RELEASES_LATEST_URL.to_string())
                 }
             };
             update_status = Some(st);
-            let prompt = if open_default_yes {
-                "Открыть страницу скачивания в браузере? [Y/n]: "
-            } else {
-                "Открыть страницу релизов в браузере? [y/N]: "
-            };
-            let open = prompt_line(prompt)?;
-            if parse_yes_no(&open, open_default_yes) {
+            if is_available {
+                let apply_now = prompt_line(
+                    "Скачать и безопасно установить обновление (SHA-256 + откат .bak)? [Y/n]: ",
+                )?;
+                if parse_yes_no(&apply_now, true) {
+                    match updater::run_self_update(&app_cfg, true, true, false, audit).await {
+                        Ok(()) => {
+                            println!("Перезапустите ZeroDPI, чтобы запустить обновлённую версию.");
+                            continue;
+                        }
+                        Err(err) => {
+                            audit.error("update", &format!("wizard_self_update_err: {err:#}"));
+                            eprintln!("[Ошибка обновления] {err:#}");
+                        }
+                    }
+                }
+            }
+            let open = prompt_line("Открыть страницу релизов в браузере? [y/N]: ")?;
+            if parse_yes_no(&open, false) {
                 let _ = Command::new("cmd")
-                    .args(["/C", "start", "", RELEASES_LATEST_URL])
+                    .args(["/C", "start", "", &open_url])
                     .spawn();
             }
             continue;
@@ -542,10 +592,7 @@ async fn handle_guided_evolve(
 
         let sub = prompt_line("Выбор [0-2]: ")?;
         match sub.trim() {
-            "1" => {
-                relaunch_as_admin(audit)?;
-                return Ok(true);
-            }
+            "1" => return relaunch_as_admin(audit),
             "2" => {
                 let store = CacheStore::open(&app_cfg.storage.cache_db_path)?;
                 let mut eval = DryRunEvaluator::new(app_cfg.clone());
@@ -993,20 +1040,47 @@ async fn handle_report_and_open(app_cfg: &AppConfig, audit: &AuditLogger) -> Res
     Ok(())
 }
 
-fn relaunch_as_admin(audit: &AuditLogger) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let cwd = std::env::current_dir()?;
-    let cmd = format!(
-        "Start-Process -FilePath '{}' -ArgumentList 'wizard' -WorkingDirectory '{}' -Verb RunAs",
-        exe.display().to_string().replace('\'', "''"),
-        cwd.display().to_string().replace('\'', "''")
-    );
-    audit.info("wizard", "relaunch_as_admin");
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &cmd])
-        .spawn()?;
-    println!("Запрос UAC отправлен — работа продолжится в новом окне Администратора.");
-    Ok(())
+fn quote_win_arg(arg: &str) -> String {
+    if arg.is_empty() || arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+pub(crate) fn build_elevated_wizard_args(
+    config_path: &Path,
+    targets_path: &Path,
+    no_update_check: bool,
+) -> String {
+    let mut args = String::from("wizard --no-elevate");
+    if no_update_check {
+        args.push_str(" --no-update-check");
+    }
+    if config_path != Path::new("config.yaml") {
+        args.push_str(" --config ");
+        args.push_str(&quote_win_arg(&config_path.to_string_lossy()));
+    }
+    if targets_path != Path::new("targets.yaml") {
+        args.push_str(" --targets ");
+        args.push_str(&quote_win_arg(&targets_path.to_string_lossy()));
+    }
+    args
+}
+
+fn relaunch_as_admin(audit: &AuditLogger) -> Result<bool> {
+    match elevate_self_runas("wizard --no-elevate")? {
+        true => {
+            audit.info("wizard", "relaunch_as_admin");
+            println!("Запрос UAC отправлен — работа продолжится в новом окне Администратора.");
+            Ok(true)
+        }
+        false => {
+            audit.warn("wizard", "relaunch_as_admin_declined");
+            println!("Запрос UAC отклонён пользователем.");
+            Ok(false)
+        }
+    }
 }
 
 fn prompt_line(label: &str) -> Result<String> {
@@ -1215,8 +1289,9 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
         println!("  [3] Добавить сайт в свой список обхода (lists\\list-general-user.txt)");
         println!("  [4] Добавить сайт в исключения (lists\\list-exclude-user.txt)");
         println!("  [5] Экспорт заблокированных по IP (needs_tunnel) для Happ / sing-box");
+        println!("  [6] Зарегистрировать ссылки zerodpi://import/... в Windows");
         println!("  [0] Назад в главное меню");
-        let sub = prompt_line("Выбор [0-5]: ")?;
+        let sub = prompt_line("Выбор [0-6]: ")?;
         match sub.trim() {
             "0" | "" => break,
             "1" => run_doctor_command(app_cfg, audit).await?,
@@ -1262,6 +1337,14 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                     fmt.trim()
                 };
                 run_export_tunnel_command(app_cfg, None, None, fmt_use, None)?;
+            }
+            "6" => {
+                let exe = std::env::current_exe()?;
+                register_zerodpi_uri_scheme_hkcu(&exe)?;
+                audit.info("wizard", "registered_zerodpi_uri_scheme");
+                println!(
+                    "[OK] Ссылки zerodpi://import/... зарегистрированы для текущего пользователя (HKCU)."
+                );
             }
             other => println!("Неизвестный пункт '{other}'."),
         }
@@ -1314,14 +1397,17 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi apply <id_or_hash> [--apply | --dry-run] [--stop-zapret | --keep-zapret] [--no-autostart]\n\
      zerodpi share [id_or_hash]\n\
      zerodpi import <zdpi1:...>\n\
+     zerodpi register-uri [--unregister]\n\
+     zerodpi handle-uri <zerodpi://import/...>\n\
      zerodpi hub top [--asn AS...] [--import-rank 1]\n\
      zerodpi hub submit [id_or_hash] --asn AS... --isp \"...\"\n\
      zerodpi check-update [--json]\n\
+     zerodpi self-update [--apply] [--github-fallback] [--json]\n\
      zerodpi rollback [timestamp] [--remove-zerodpi] [--dry-run]\n\
      zerodpi uninstall-service [--restore-zapret]\n\
      zerodpi watch [--interval 20m] [--threshold 0.75] [--once] [--dry-run]\n\
      zerodpi report [-o data/report.html] [--no-hub-report]\n\
-     zerodpi wizard [--status-only] [--no-update-check]"
+     zerodpi wizard [--status-only] [--no-update-check] [--no-elevate]"
 }
 
 #[cfg(test)]
@@ -1405,7 +1491,10 @@ mod tests {
             "evolve",
             "backup",
             "apply",
+            "register-uri",
+            "handle-uri",
             "check-update",
+            "self-update",
             "rollback",
             "watch",
             "report",
@@ -1413,5 +1502,21 @@ mod tests {
         ] {
             assert!(cs.contains(cmd), "missing command {cmd} in cheatsheet");
         }
+    }
+
+    #[test]
+    fn test_build_elevated_wizard_args() {
+        assert_eq!(
+            build_elevated_wizard_args(Path::new("config.yaml"), Path::new("targets.yaml"), false),
+            "wizard --no-elevate"
+        );
+        assert_eq!(
+            build_elevated_wizard_args(
+                Path::new("my dir/cfg.yaml"),
+                Path::new("custom-targets.yaml"),
+                true
+            ),
+            "wizard --no-elevate --no-update-check --config \"my dir/cfg.yaml\" --targets custom-targets.yaml"
+        );
     }
 }

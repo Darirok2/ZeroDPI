@@ -13,7 +13,10 @@ use tokio_rustls::TlsConnector;
 use crate::config::ProbeConfig;
 
 use super::model::{ProbeVerdict, SingleProbeSample};
-use super::net::{ProbePhase, classify_io_error, connect_tcp, resolve_first_addr};
+use super::net::{
+    ProbePhase, classify_io_error_with_os, connect_tcp, connect_tcp_with_ipv6_check,
+    is_likely_spoofed_dns_ip, resolve_addrs_classified, resolve_first_addr,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsVersionChoice {
@@ -82,6 +85,66 @@ fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
+fn compute_throughput_kbps(
+    bytes_read: usize,
+    body_elapsed_ms: u64,
+    require_64kb: bool,
+    freeze_max_bytes: usize,
+) -> Option<u32> {
+    if bytes_read == 0 {
+        return None;
+    }
+    if !require_64kb && bytes_read < freeze_max_bytes {
+        return None;
+    }
+    let kbps = ((bytes_read as u64) * 8 / body_elapsed_ms.max(1)).min(u32::MAX as u64) as u32;
+    Some(kbps)
+}
+
+fn classify_tcp_connect_failure(
+    addrs: &[std::net::SocketAddr],
+    err: &io::Error,
+    target_bytes: usize,
+    cfg: &ProbeConfig,
+) -> (ProbeVerdict, String) {
+    let v6_only = !addrs.is_empty() && addrs.iter().all(|a| a.is_ipv6());
+    if v6_only {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+        ) {
+            return (
+                ProbeVerdict::BrokenIpv6,
+                format!("tcp_v6_only:{:?}", err.kind()),
+            );
+        }
+        if err.kind() == io::ErrorKind::TimedOut {
+            return (
+                classify_io_error_with_os(
+                    ProbePhase::TcpConnect,
+                    err.kind(),
+                    err.raw_os_error(),
+                    0,
+                    target_bytes,
+                    cfg.freeze_min_bytes,
+                    cfg.freeze_max_bytes,
+                ),
+                "tcp_v6_only:TimedOut".to_string(),
+            );
+        }
+    }
+    let verdict = classify_io_error_with_os(
+        ProbePhase::TcpConnect,
+        err.kind(),
+        err.raw_os_error(),
+        0,
+        target_bytes,
+        cfg.freeze_min_bytes,
+        cfg.freeze_max_bytes,
+    );
+    (verdict, format!("tcp:{:?}", err.kind()))
+}
+
 pub async fn probe_tls_handshake(
     host: &str,
     port: u16,
@@ -104,51 +167,68 @@ pub async fn probe_tls_handshake(
                 http_status: None,
                 alpn: None,
                 error_code: Some(code),
+                throughput_kbps: None,
             };
         }
     };
 
-    let addr = match resolve_first_addr(host, port, connect_tmo, direct_if_index.is_some()).await {
-        Ok(a) => a,
-        Err(e) => {
-            return SingleProbeSample {
-                verdict: classify_io_error(
-                    ProbePhase::Dns,
-                    e.kind(),
-                    0,
-                    cfg.min_bulk_bytes,
-                    cfg.freeze_min_bytes,
-                    cfg.freeze_max_bytes,
-                ),
-                latency_ms: elapsed_ms(start),
-                bytes_read: 0,
-                http_status: None,
-                alpn: None,
-                error_code: Some(format!("dns:{:?}", e.kind())),
-            };
-        }
-    };
+    let addrs =
+        match resolve_addrs_classified(host, port, connect_tmo, direct_if_index.is_some()).await {
+            Ok(a) => a,
+            Err(e) => {
+                return SingleProbeSample {
+                    verdict: classify_io_error_with_os(
+                        ProbePhase::Dns,
+                        e.kind(),
+                        e.raw_os_error(),
+                        0,
+                        cfg.min_bulk_bytes,
+                        cfg.freeze_min_bytes,
+                        cfg.freeze_max_bytes,
+                    ),
+                    latency_ms: elapsed_ms(start),
+                    bytes_read: 0,
+                    http_status: None,
+                    alpn: None,
+                    error_code: Some(format!("dns:{:?}", e.kind())),
+                    throughput_kbps: None,
+                };
+            }
+        };
 
-    let tcp = match connect_tcp(addr, connect_tmo, direct_if_index).await {
-        Ok(s) => s,
+    if let Some(spoofed) = addrs
+        .iter()
+        .find(|a| is_likely_spoofed_dns_ip(host, a.ip()))
+    {
+        return SingleProbeSample {
+            verdict: ProbeVerdict::DnsSpoofed,
+            latency_ms: elapsed_ms(start),
+            bytes_read: 0,
+            http_status: None,
+            alpn: None,
+            error_code: Some(format!("dns_spoofed:{}", spoofed.ip())),
+            throughput_kbps: None,
+        };
+    }
+
+    let outcome = match connect_tcp_with_ipv6_check(&addrs, connect_tmo, direct_if_index).await {
+        Ok(o) => o,
         Err(e) => {
+            let (verdict, error_code) =
+                classify_tcp_connect_failure(&addrs, &e, cfg.min_bulk_bytes, cfg);
             return SingleProbeSample {
-                verdict: classify_io_error(
-                    ProbePhase::TcpConnect,
-                    e.kind(),
-                    0,
-                    cfg.min_bulk_bytes,
-                    cfg.freeze_min_bytes,
-                    cfg.freeze_max_bytes,
-                ),
+                verdict,
                 latency_ms: elapsed_ms(start),
                 bytes_read: 0,
                 http_status: None,
                 alpn: None,
-                error_code: Some(format!("tcp:{:?}", e.kind())),
+                error_code: Some(error_code),
+                throughput_kbps: None,
             };
         }
     };
+    let broken_ipv6_fallback = outcome.broken_ipv6;
+    let tcp = outcome.stream;
 
     let tls_cfg = match version {
         TlsVersionChoice::Tls12 => clients.tls12.clone(),
@@ -169,16 +249,22 @@ pub async fn probe_tls_handshake(
                 bytes_read: 0,
                 http_status: None,
                 alpn,
-                error_code: None,
+                error_code: if broken_ipv6_fallback {
+                    Some("broken_ipv6_fallback".to_string())
+                } else {
+                    None
+                },
+                throughput_kbps: None,
             }
         }
         Ok(Err(e)) => {
             let verdict = if is_tls_version_unsupported(&e) {
                 ProbeVerdict::ProtocolUnsupported
             } else {
-                classify_io_error(
+                classify_io_error_with_os(
                     ProbePhase::TlsHandshake,
                     e.kind(),
+                    e.raw_os_error(),
                     0,
                     cfg.min_bulk_bytes,
                     cfg.freeze_min_bytes,
@@ -192,6 +278,7 @@ pub async fn probe_tls_handshake(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("tls:{:?}", e.kind())),
+                throughput_kbps: None,
             }
         }
         Err(_) => SingleProbeSample {
@@ -201,6 +288,7 @@ pub async fn probe_tls_handshake(
             http_status: None,
             alpn: None,
             error_code: Some("tls:timeout".to_string()),
+            throughput_kbps: None,
         },
     }
 }
@@ -235,60 +323,77 @@ pub async fn probe_http2_bulk(
                 http_status: None,
                 alpn: None,
                 error_code: Some(code),
+                throughput_kbps: None,
             };
         }
     };
 
-    let addr = match resolve_first_addr(host, port, connect_tmo, direct_if_index.is_some()).await {
-        Ok(a) => a,
-        Err(e) => {
-            return SingleProbeSample {
-                verdict: classify_io_error(
-                    ProbePhase::Dns,
-                    e.kind(),
-                    0,
-                    target_bytes,
-                    cfg.freeze_min_bytes,
-                    cfg.freeze_max_bytes,
-                ),
-                latency_ms: elapsed_ms(start),
-                bytes_read: 0,
-                http_status: None,
-                alpn: None,
-                error_code: Some(format!("dns:{:?}", e.kind())),
-            };
-        }
-    };
+    let addrs =
+        match resolve_addrs_classified(host, port, connect_tmo, direct_if_index.is_some()).await {
+            Ok(a) => a,
+            Err(e) => {
+                return SingleProbeSample {
+                    verdict: classify_io_error_with_os(
+                        ProbePhase::Dns,
+                        e.kind(),
+                        e.raw_os_error(),
+                        0,
+                        target_bytes,
+                        cfg.freeze_min_bytes,
+                        cfg.freeze_max_bytes,
+                    ),
+                    latency_ms: elapsed_ms(start),
+                    bytes_read: 0,
+                    http_status: None,
+                    alpn: None,
+                    error_code: Some(format!("dns:{:?}", e.kind())),
+                    throughput_kbps: None,
+                };
+            }
+        };
 
-    let tcp = match connect_tcp(addr, connect_tmo, direct_if_index).await {
-        Ok(s) => s,
+    if let Some(spoofed) = addrs
+        .iter()
+        .find(|a| is_likely_spoofed_dns_ip(host, a.ip()))
+    {
+        return SingleProbeSample {
+            verdict: ProbeVerdict::DnsSpoofed,
+            latency_ms: elapsed_ms(start),
+            bytes_read: 0,
+            http_status: None,
+            alpn: None,
+            error_code: Some(format!("dns_spoofed:{}", spoofed.ip())),
+            throughput_kbps: None,
+        };
+    }
+
+    let outcome = match connect_tcp_with_ipv6_check(&addrs, connect_tmo, direct_if_index).await {
+        Ok(o) => o,
         Err(e) => {
+            let (verdict, error_code) = classify_tcp_connect_failure(&addrs, &e, target_bytes, cfg);
             return SingleProbeSample {
-                verdict: classify_io_error(
-                    ProbePhase::TcpConnect,
-                    e.kind(),
-                    0,
-                    target_bytes,
-                    cfg.freeze_min_bytes,
-                    cfg.freeze_max_bytes,
-                ),
+                verdict,
                 latency_ms: elapsed_ms(start),
                 bytes_read: 0,
                 http_status: None,
                 alpn: None,
-                error_code: Some(format!("tcp:{:?}", e.kind())),
+                error_code: Some(error_code),
+                throughput_kbps: None,
             };
         }
     };
+    let broken_ipv6_fallback = outcome.broken_ipv6;
+    let tcp = outcome.stream;
 
     let connector = TlsConnector::from(clients.h2_or_11.clone());
     let tls_stream = match timeout(tls_tmo, connector.connect(sni, tcp)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return SingleProbeSample {
-                verdict: classify_io_error(
+                verdict: classify_io_error_with_os(
                     ProbePhase::TlsHandshake,
                     e.kind(),
+                    e.raw_os_error(),
                     0,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -299,6 +404,7 @@ pub async fn probe_http2_bulk(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("tls:{:?}", e.kind())),
+                throughput_kbps: None,
             };
         }
         Err(_) => {
@@ -309,6 +415,7 @@ pub async fn probe_http2_bulk(
                 http_status: None,
                 alpn: None,
                 error_code: Some("tls:timeout".to_string()),
+                throughput_kbps: None,
             };
         }
     };
@@ -330,6 +437,7 @@ pub async fn probe_http2_bulk(
             cfg,
             start,
             alpn,
+            broken_ipv6_fallback,
         )
         .await
     } else {
@@ -343,6 +451,7 @@ pub async fn probe_http2_bulk(
             cfg,
             start,
             alpn,
+            broken_ipv6_fallback,
         )
         .await
     }
@@ -359,20 +468,25 @@ async fn read_via_h2(
     cfg: &ProbeConfig,
     start: Instant,
     alpn: Option<String>,
+    broken_ipv6_fallback: bool,
 ) -> SingleProbeSample {
+    let ok_err_code = if broken_ipv6_fallback {
+        Some("broken_ipv6_fallback".to_string())
+    } else {
+        None
+    };
+
     let hs = match timeout(read_tmo, h2::client::handshake(tls_stream)).await {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
-            let kind = if e.is_io() {
-                e.get_io()
-                    .map_or(io::ErrorKind::ConnectionReset, io::Error::kind)
-            } else {
-                io::ErrorKind::ConnectionReset
-            };
+            let io_err = e.get_io();
+            let kind = io_err.map_or(io::ErrorKind::ConnectionReset, io::Error::kind);
+            let raw_os = io_err.and_then(io::Error::raw_os_error);
             return SingleProbeSample {
-                verdict: classify_io_error(
+                verdict: classify_io_error_with_os(
                     ProbePhase::HttpBodyRead,
                     kind,
+                    raw_os,
                     0,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -383,6 +497,7 @@ async fn read_via_h2(
                 http_status: None,
                 alpn,
                 error_code: Some("h2_handshake".to_string()),
+                throughput_kbps: None,
             };
         }
         Err(_) => {
@@ -393,6 +508,7 @@ async fn read_via_h2(
                 http_status: None,
                 alpn,
                 error_code: Some("h2_handshake_timeout".to_string()),
+                throughput_kbps: None,
             };
         }
     };
@@ -421,6 +537,7 @@ async fn read_via_h2(
                 http_status: None,
                 alpn,
                 error_code: Some("invalid_uri".to_string()),
+                throughput_kbps: None,
             };
         }
     };
@@ -436,6 +553,7 @@ async fn read_via_h2(
                 http_status: None,
                 alpn,
                 error_code: Some("h2_send_failed".to_string()),
+                throughput_kbps: None,
             };
         }
     };
@@ -444,13 +562,14 @@ async fn read_via_h2(
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             driver.abort();
-            let kind = e
-                .get_io()
-                .map_or(io::ErrorKind::ConnectionReset, io::Error::kind);
+            let io_err = e.get_io();
+            let kind = io_err.map_or(io::ErrorKind::ConnectionReset, io::Error::kind);
+            let raw_os = io_err.and_then(io::Error::raw_os_error);
             return SingleProbeSample {
-                verdict: classify_io_error(
+                verdict: classify_io_error_with_os(
                     ProbePhase::HttpBodyRead,
                     kind,
+                    raw_os,
                     0,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -461,6 +580,7 @@ async fn read_via_h2(
                 http_status: None,
                 alpn,
                 error_code: Some("h2_headers_err".to_string()),
+                throughput_kbps: None,
             };
         }
         Err(_) => {
@@ -472,6 +592,7 @@ async fn read_via_h2(
                 http_status: None,
                 alpn,
                 error_code: Some("h2_headers_timeout".to_string()),
+                throughput_kbps: None,
             };
         }
     };
@@ -485,32 +606,42 @@ async fn read_via_h2(
             bytes_read: 0,
             http_status: Some(status_code.as_u16()),
             alpn,
-            error_code: None,
+            error_code: ok_err_code,
+            throughput_kbps: None,
         };
     }
     let mut body = resp.into_body();
     let mut total_bytes = 0usize;
-    let deadline = Instant::now() + read_tmo;
+    let body_start = Instant::now();
+    let deadline = body_start + read_tmo;
 
     loop {
         if require_64kb && total_bytes >= cfg.min_bulk_bytes {
             driver.abort();
+            let throughput_kbps = compute_throughput_kbps(
+                total_bytes,
+                elapsed_ms(body_start),
+                require_64kb,
+                cfg.freeze_max_bytes,
+            );
             return SingleProbeSample {
                 verdict: ProbeVerdict::Ok,
                 latency_ms: elapsed_ms(start),
                 bytes_read: total_bytes,
                 http_status: Some(status_code.as_u16()),
                 alpn,
-                error_code: None,
+                error_code: ok_err_code,
+                throughput_kbps,
             };
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             driver.abort();
-            let verdict = classify_io_error(
+            let verdict = classify_io_error_with_os(
                 ProbePhase::HttpBodyRead,
                 io::ErrorKind::TimedOut,
+                None,
                 total_bytes,
                 target_bytes,
                 cfg.freeze_min_bytes,
@@ -523,6 +654,7 @@ async fn read_via_h2(
                 http_status: Some(status_code.as_u16()),
                 alpn,
                 error_code: Some("h2_body_timeout".to_string()),
+                throughput_kbps: None,
             };
         }
 
@@ -534,12 +666,13 @@ async fn read_via_h2(
             }
             Ok(Some(Err(e))) => {
                 driver.abort();
-                let kind = e
-                    .get_io()
-                    .map_or(io::ErrorKind::ConnectionReset, io::Error::kind);
-                let verdict = classify_io_error(
+                let io_err = e.get_io();
+                let kind = io_err.map_or(io::ErrorKind::ConnectionReset, io::Error::kind);
+                let raw_os = io_err.and_then(io::Error::raw_os_error);
+                let verdict = classify_io_error_with_os(
                     ProbePhase::HttpBodyRead,
                     kind,
+                    raw_os,
                     total_bytes,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -552,6 +685,7 @@ async fn read_via_h2(
                     http_status: Some(status_code.as_u16()),
                     alpn,
                     error_code: Some("h2_body_err".to_string()),
+                    throughput_kbps: None,
                 };
             }
             Ok(None) => {
@@ -565,20 +699,32 @@ async fn read_via_h2(
                 } else {
                     ProbeVerdict::OtherError
                 };
+                let throughput_kbps = if ok_clean {
+                    compute_throughput_kbps(
+                        total_bytes,
+                        elapsed_ms(body_start),
+                        require_64kb,
+                        cfg.freeze_max_bytes,
+                    )
+                } else {
+                    None
+                };
                 return SingleProbeSample {
                     verdict,
                     latency_ms: elapsed_ms(start),
                     bytes_read: total_bytes,
                     http_status: Some(status_code.as_u16()),
                     alpn,
-                    error_code: None,
+                    error_code: if ok_clean { ok_err_code } else { None },
+                    throughput_kbps,
                 };
             }
             Err(_) => {
                 driver.abort();
-                let verdict = classify_io_error(
+                let verdict = classify_io_error_with_os(
                     ProbePhase::HttpBodyRead,
                     io::ErrorKind::TimedOut,
+                    None,
                     total_bytes,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -591,6 +737,7 @@ async fn read_via_h2(
                     http_status: Some(status_code.as_u16()),
                     alpn,
                     error_code: Some("h2_body_timeout".to_string()),
+                    throughput_kbps: None,
                 };
             }
         }
@@ -608,21 +755,52 @@ async fn read_via_http11(
     cfg: &ProbeConfig,
     start: Instant,
     alpn: Option<String>,
+    broken_ipv6_fallback: bool,
 ) -> SingleProbeSample {
+    let ok_err_code = if broken_ipv6_fallback {
+        Some("broken_ipv6_fallback".to_string())
+    } else {
+        None
+    };
+
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI-Probe/0.1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
 
-    if let Err(e) = timeout(read_tmo, tls_stream.write_all(req.as_bytes())).await {
-        let _ = e;
-        return SingleProbeSample {
-            verdict: ProbeVerdict::DpiTlsTimeout,
-            latency_ms: elapsed_ms(start),
-            bytes_read: 0,
-            http_status: None,
-            alpn,
-            error_code: Some("h1_write_timeout".to_string()),
-        };
+    let req_start = Instant::now();
+    match timeout(read_tmo, tls_stream.write_all(req.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let verdict = classify_io_error_with_os(
+                ProbePhase::HttpBodyRead,
+                e.kind(),
+                e.raw_os_error(),
+                0,
+                target_bytes,
+                cfg.freeze_min_bytes,
+                cfg.freeze_max_bytes,
+            );
+            return SingleProbeSample {
+                verdict,
+                latency_ms: elapsed_ms(start),
+                bytes_read: 0,
+                http_status: None,
+                alpn,
+                error_code: Some(format!("h1_write:{:?}", e.kind())),
+                throughput_kbps: None,
+            };
+        }
+        Err(_) => {
+            return SingleProbeSample {
+                verdict: ProbeVerdict::DpiTlsTimeout,
+                latency_ms: elapsed_ms(start),
+                bytes_read: 0,
+                http_status: None,
+                alpn,
+                error_code: Some("h1_write_timeout".to_string()),
+                throughput_kbps: None,
+            };
+        }
     }
 
     let mut total_bytes = 0usize;
@@ -630,25 +808,31 @@ async fn read_via_http11(
     let mut headers_done = false;
     let mut http_status: Option<u16> = None;
     let mut buf = [0u8; 16384];
+    let mut body_start: Option<Instant> = None;
     let deadline = Instant::now() + read_tmo;
 
     loop {
         if require_64kb && headers_done && total_bytes >= cfg.min_bulk_bytes {
+            let body_ms = elapsed_ms(body_start.unwrap_or(req_start));
+            let throughput_kbps =
+                compute_throughput_kbps(total_bytes, body_ms, require_64kb, cfg.freeze_max_bytes);
             return SingleProbeSample {
                 verdict: ProbeVerdict::Ok,
                 latency_ms: elapsed_ms(start),
                 bytes_read: total_bytes,
                 http_status,
                 alpn,
-                error_code: None,
+                error_code: ok_err_code,
+                throughput_kbps,
             };
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let verdict = classify_io_error(
+            let verdict = classify_io_error_with_os(
                 ProbePhase::HttpBodyRead,
                 io::ErrorKind::TimedOut,
+                None,
                 total_bytes,
                 target_bytes,
                 cfg.freeze_min_bytes,
@@ -661,6 +845,7 @@ async fn read_via_http11(
                 http_status,
                 alpn,
                 error_code: Some("h1_read_timeout".to_string()),
+                throughput_kbps: None,
             };
         }
 
@@ -669,14 +854,26 @@ async fn read_via_http11(
                 let verdict = if http_status.is_some() {
                     ProbeVerdict::Ok
                 } else {
-                    classify_io_error(
+                    classify_io_error_with_os(
                         ProbePhase::HttpBodyRead,
                         io::ErrorKind::UnexpectedEof,
+                        None,
                         total_bytes,
                         target_bytes,
                         cfg.freeze_min_bytes,
                         cfg.freeze_max_bytes,
                     )
+                };
+                let throughput_kbps = if verdict.is_ok() {
+                    let body_ms = elapsed_ms(body_start.unwrap_or(req_start));
+                    compute_throughput_kbps(
+                        total_bytes,
+                        body_ms,
+                        require_64kb,
+                        cfg.freeze_max_bytes,
+                    )
+                } else {
+                    None
                 };
                 return SingleProbeSample {
                     verdict,
@@ -684,7 +881,8 @@ async fn read_via_http11(
                     bytes_read: total_bytes,
                     http_status,
                     alpn,
-                    error_code: None,
+                    error_code: if verdict.is_ok() { ok_err_code } else { None },
+                    throughput_kbps,
                 };
             }
             Ok(Ok(n)) => {
@@ -696,6 +894,11 @@ async fn read_via_http11(
                         http_status = parse_http11_status(&header_buf[..pos]);
                         total_bytes += header_buf.len().saturating_sub(pos + 4);
                         header_buf.clear();
+                        body_start = Some(if total_bytes > 0 {
+                            req_start
+                        } else {
+                            Instant::now()
+                        });
                         if !require_64kb && http_status.is_some_and(is_no_body_http_status) {
                             return SingleProbeSample {
                                 verdict: ProbeVerdict::Ok,
@@ -703,7 +906,8 @@ async fn read_via_http11(
                                 bytes_read: total_bytes,
                                 http_status,
                                 alpn,
-                                error_code: None,
+                                error_code: ok_err_code,
+                                throughput_kbps: None,
                             };
                         }
                     } else if header_buf.len() > 32768 {
@@ -714,6 +918,7 @@ async fn read_via_http11(
                             http_status: None,
                             alpn,
                             error_code: Some("h1_headers_too_large".to_string()),
+                            throughput_kbps: None,
                         };
                     }
                 } else {
@@ -729,18 +934,27 @@ async fn read_via_http11(
                         io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
                     )
                 {
+                    let body_ms = elapsed_ms(body_start.unwrap_or(req_start));
+                    let throughput_kbps = compute_throughput_kbps(
+                        total_bytes,
+                        body_ms,
+                        require_64kb,
+                        cfg.freeze_max_bytes,
+                    );
                     return SingleProbeSample {
                         verdict: ProbeVerdict::Ok,
                         latency_ms: elapsed_ms(start),
                         bytes_read: total_bytes,
                         http_status,
                         alpn,
-                        error_code: None,
+                        error_code: ok_err_code,
+                        throughput_kbps,
                     };
                 }
-                let verdict = classify_io_error(
+                let verdict = classify_io_error_with_os(
                     ProbePhase::HttpBodyRead,
                     e.kind(),
+                    e.raw_os_error(),
                     total_bytes,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -753,12 +967,14 @@ async fn read_via_http11(
                     http_status,
                     alpn,
                     error_code: Some(format!("h1:{:?}", e.kind())),
+                    throughput_kbps: None,
                 };
             }
             Err(_) => {
-                let verdict = classify_io_error(
+                let verdict = classify_io_error_with_os(
                     ProbePhase::HttpBodyRead,
                     io::ErrorKind::TimedOut,
+                    None,
                     total_bytes,
                     target_bytes,
                     cfg.freeze_min_bytes,
@@ -771,6 +987,7 @@ async fn read_via_http11(
                     http_status,
                     alpn,
                     error_code: Some("h1_read_timeout".to_string()),
+                    throughput_kbps: None,
                 };
             }
         }

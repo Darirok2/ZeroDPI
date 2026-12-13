@@ -1,24 +1,39 @@
-//! Read-only GitHub Releases update checker for ZeroDPI.
+//! Hub-first & GitHub-fallback update checker and safe self-updater for ZeroDPI.
 //!
-//! Uses a lightweight HTTPS `HEAD` request to `/Darirok2/ZeroDPI/releases/latest`
-//! and reads the `Location:` redirect header without calling rate-limited GitHub APIs
-//! and without downloading or executing any files automatically.
+//! Update check order:
+//! 1. Official ZeroDPI Hub (`GET {hub_base_url}/api/release/latest`) returning `ReleaseManifest`
+//! 2. Fallback to lightweight HTTPS `HEAD /Darirok2/ZeroDPI/releases/latest` on `github.com`
+//!
+//! `self-update --apply` enforces Ed25519 manifest signature (unless `--github-fallback`),
+//! verifies SHA-256 of the downloaded payload, pauses the `ZeroDPI` service via `ServicePauseGuard`,
+//! swaps the binary atomically with `.bak` rollback if the `--version` smoke check fails,
+//! and restarts the service on guard drop.
 
-use std::sync::Arc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, RootCertStore};
-use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-use tokio_rustls::TlsConnector;
+use serde::{Deserialize, Serialize};
+use zerodpi_core::{AppConfig, AuditLogger};
+use zerodpi_engine::hub_auth::{
+    OFFICIAL_HUB_PUBKEY_HEX, is_trusted_hub_pubkey, verify_hub_signature,
+};
+use zerodpi_engine::windivert::sha256_file_hex;
 
+use crate::hub_client::{find_header, http_request_bytes, parse_http_url};
+use crate::win::process::is_elevated_admin;
+use crate::win::scm::{ZERODPI_SERVICE_NAME, query_service_running};
+use crate::win::watchdog::ServicePauseGuard;
+
+pub const DEFAULT_HUB_BASE_URL: &str = "https://zerodpi.space";
 pub const RELEASES_LATEST_URL: &str = "https://github.com/Darirok2/ZeroDPI/releases/latest";
 const GITHUB_HOST: &str = "github.com";
 const RELEASES_LATEST_PATH: &str = "/Darirok2/ZeroDPI/releases/latest";
+const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+const MAX_UPDATE_BINARY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -38,9 +53,60 @@ pub enum UpdateStatus {
     },
 }
 
-/// Checks GitHub Releases for a newer version of ZeroDPI within `op_timeout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    pub tag: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256sums_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig_ed25519_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey_hex: Option<String>,
+    #[serde(default = "default_manifest_source")]
+    pub source: String,
+}
+
+fn default_manifest_source() -> String {
+    "hub".to_string()
+}
+
+/// Checks ZeroDPI Hub first and falls back to GitHub Releases for a newer version.
 pub async fn check_for_updates(op_timeout: Duration) -> UpdateStatus {
+    check_for_updates_with_hub(None, op_timeout).await
+}
+
+/// Checks `{hub_base_url}/api/release/latest` first (defaulting to `https://zerodpi.space`),
+/// falling back cleanly to GitHub Releases `HEAD /Darirok2/ZeroDPI/releases/latest`.
+pub async fn check_for_updates_with_hub(
+    hub_base_url: Option<&str>,
+    op_timeout: Duration,
+) -> UpdateStatus {
     let current = env!("CARGO_PKG_VERSION").to_string();
+
+    if let Ok(manifest) = fetch_hub_release_manifest(hub_base_url, op_timeout).await {
+        let clean_latest = normalized_manifest_version(&manifest);
+        if is_newer_version(&current, &clean_latest) {
+            let release_url = if manifest.download_url.trim().is_empty() {
+                RELEASES_LATEST_URL.to_string()
+            } else {
+                manifest.download_url
+            };
+            return UpdateStatus::UpdateAvailable {
+                current,
+                latest: clean_latest,
+                release_url,
+            };
+        }
+        return UpdateStatus::UpToDate {
+            current,
+            latest: clean_latest,
+        };
+    }
+
     match fetch_latest_tag(op_timeout).await {
         Ok(latest_raw) => {
             let clean_latest = latest_raw.trim_start_matches(['v', 'V']).to_string();
@@ -64,56 +130,695 @@ pub async fn check_for_updates(op_timeout: Duration) -> UpdateStatus {
     }
 }
 
-async fn fetch_latest_tag(op_timeout: Duration) -> Result<String> {
-    let addr = format!("{GITHUB_HOST}:443");
-    let req = format!(
-        "HEAD {RELEASES_LATEST_PATH} HTTP/1.1\r\nHost: {GITHUB_HOST}\r\nUser-Agent: ZeroDPI/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-        env!("CARGO_PKG_VERSION")
+fn resolve_release_hub_base(hub_base_url: Option<&str>) -> &str {
+    hub_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_HUB_BASE_URL)
+        .trim_end_matches('/')
+}
+
+fn normalized_manifest_version(manifest: &ReleaseManifest) -> String {
+    let raw = if manifest.version.trim().is_empty() {
+        manifest.tag.trim()
+    } else {
+        manifest.version.trim()
+    };
+    raw.trim_start_matches(['v', 'V']).to_string()
+}
+
+pub async fn fetch_hub_release_manifest(
+    hub_base_url: Option<&str>,
+    op_timeout: Duration,
+) -> Result<ReleaseManifest> {
+    let base = resolve_release_hub_base(hub_base_url);
+    let url = format!("{base}/api/release/latest");
+    let (status, _headers, body) =
+        http_get_with_redirects(&url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await?;
+    if status != 200 {
+        bail!("Hub release endpoint returned HTTP {status}");
+    }
+    let mut manifest: ReleaseManifest =
+        serde_json::from_slice(&body).context("invalid JSON from /api/release/latest")?;
+    let ver = normalized_manifest_version(&manifest);
+    if parse_semver(&ver).is_none() {
+        bail!("invalid release version '{}' in Hub manifest", ver);
+    }
+    manifest.source = "hub".to_string();
+    Ok(manifest)
+}
+
+async fn fetch_github_release_manifest(op_timeout: Duration) -> Result<ReleaseManifest> {
+    let tag = fetch_latest_tag(op_timeout).await?;
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    if parse_semver(&version).is_none() {
+        bail!("invalid GitHub release tag '{tag}'");
+    }
+
+    let manifest_url = format!(
+        "https://github.com/Darirok2/ZeroDPI/releases/download/{tag}/release-manifest.json"
     );
+    if let Ok((200, _, body)) =
+        http_get_with_redirects(&manifest_url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await
+        && let Ok(mut m) = serde_json::from_slice::<ReleaseManifest>(&body)
+    {
+        m.source = "github".to_string();
+        if m.tag.trim().is_empty() {
+            m.tag = tag.clone();
+        }
+        if m.version.trim().is_empty() {
+            m.version = version.clone();
+        }
+        return Ok(m);
+    }
 
-    let tcp = timeout(op_timeout, TcpStream::connect(&addr))
+    let sums_url =
+        format!("https://github.com/Darirok2/ZeroDPI/releases/download/{tag}/SHA256SUMS.txt");
+    let (status, _, body) =
+        http_get_with_redirects(&sums_url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await?;
+    if status != 200 {
+        bail!("GitHub SHA256SUMS.txt returned HTTP {status}");
+    }
+    let sums_text = String::from_utf8_lossy(&body);
+    let (asset_name, sha256) = if let Some(h) = parse_sha256sums_entry(&sums_text, "zerodpi.exe") {
+        ("zerodpi.exe".to_string(), h)
+    } else {
+        let zip_name = format!("ZeroDPI-{tag}-win64-portable.zip");
+        let h = parse_sha256sums_entry(&sums_text, &zip_name)
+            .with_context(|| format!("missing zerodpi.exe or {zip_name} in SHA256SUMS.txt"))?;
+        (zip_name, h)
+    };
+
+    Ok(ReleaseManifest {
+        version,
+        tag: tag.clone(),
+        download_url: format!(
+            "https://github.com/Darirok2/ZeroDPI/releases/download/{tag}/{asset_name}"
+        ),
+        sha256,
+        sha256sums_url: Some(sums_url),
+        sig_ed25519_hex: None,
+        pubkey_hex: None,
+        source: "github".to_string(),
+    })
+}
+
+async fn fetch_latest_tag(op_timeout: Duration) -> Result<String> {
+    let url = format!("https://{GITHUB_HOST}{RELEASES_LATEST_PATH}");
+    let (_status, headers, _) =
+        http_request_bytes(&url, "HEAD", None, op_timeout, op_timeout, 64 * 1024, None).await?;
+    parse_latest_tag_from_headers(&headers)
+}
+
+async fn http_get_with_redirects(
+    initial_url: &str,
+    conn_timeout: Duration,
+    read_timeout: Duration,
+    max_bytes: usize,
+) -> Result<(u16, String, Vec<u8>)> {
+    let mut url = initial_url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let (status, headers, body) = http_request_bytes(
+            &url,
+            "GET",
+            None,
+            conn_timeout,
+            read_timeout,
+            max_bytes,
+            None,
+        )
+        .await?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = find_header(&headers, "location")
+                .context("redirect response missing Location header")?;
+            url = resolve_redirect_url(&url, loc)?;
+            continue;
+        }
+        return Ok((status, headers, body));
+    }
+    bail!("too many HTTP redirects while fetching {initial_url}");
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        let _ = parse_http_url(loc)?;
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with('/') {
+        let (is_https, host, port, _) = parse_http_url(current_url)?;
+        let scheme = if is_https { "https" } else { "http" };
+        let default_port = if is_https { 443 } else { 80 };
+        return if port == default_port {
+            Ok(format!("{scheme}://{host}{loc}"))
+        } else {
+            Ok(format!("{scheme}://{host}:{port}{loc}"))
+        };
+    }
+    bail!("unsupported redirect Location '{loc}'");
+}
+
+pub fn release_manifest_signing_payload(manifest: &ReleaseManifest) -> String {
+    format!(
+        "zerodpi-release-v1\n{}\n{}\n{}\n{}",
+        manifest.version,
+        manifest.tag,
+        manifest.sha256.to_ascii_lowercase(),
+        manifest.download_url
+    )
+}
+
+/// Verifies the Ed25519 signature of a `ReleaseManifest` over its canonical payload.
+pub fn verify_release_manifest_signature(
+    manifest: &ReleaseManifest,
+    pubkey_hex: &str,
+) -> Result<()> {
+    let sig_hex = manifest
+        .sig_ed25519_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("release manifest is missing Ed25519 signature (sig_ed25519_hex)")?;
+    let payload = release_manifest_signing_payload(manifest);
+    verify_hub_signature(payload.as_bytes(), sig_hex, pubkey_hex)
+        .map_err(|e| anyhow::anyhow!("release manifest signature rejected: {e}"))
+}
+
+/// Parses a `SHA256SUMS.txt` line (`<hex>  <filename>` or `<hex> *<filename>`) for `filename`.
+pub fn parse_sha256sums_entry(sha256sums_text: &str, filename: &str) -> Option<String> {
+    let target_name = Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(filename);
+
+    for raw_line in sha256sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let rest = parts.next()?.trim().trim_start_matches('*').trim();
+        if !is_valid_sha256_hex(hash) {
+            continue;
+        }
+        let entry_name = rest.rsplit(['/', '\\']).next().unwrap_or(rest);
+        if entry_name == target_name {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Verifies that the regular file at `path` matches `expected_hex` (64-hex SHA-256).
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    let expected = expected_hex.trim();
+    if !is_valid_sha256_hex(expected) {
+        bail!("invalid expected SHA-256 digest '{expected}'");
+    }
+    let actual = sha256_file_hex(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            path.display(),
+            expected.to_ascii_lowercase(),
+            actual
+        );
+    }
+    Ok(())
+}
+
+fn backup_exe_path(current_exe: &Path) -> PathBuf {
+    if current_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        current_exe.with_extension("exe.bak")
+    } else {
+        let mut os = current_exe.as_os_str().to_os_string();
+        os.push(".bak");
+        PathBuf::from(os)
+    }
+}
+
+/// Atomically swaps `staged_new` into `current_exe`, keeping a `.bak` copy and
+/// rolling back cleanly if `smoke_check(current_exe)` fails.
+pub fn apply_staged_binary_with_rollback<F>(
+    current_exe: &Path,
+    staged_new: &Path,
+    smoke_check: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    if !staged_new.is_file() {
+        bail!(
+            "staged update binary does not exist: {}",
+            staged_new.display()
+        );
+    }
+    if !current_exe.is_file() {
+        bail!(
+            "current executable does not exist: {}",
+            current_exe.display()
+        );
+    }
+
+    let bak_path = backup_exe_path(current_exe);
+    if bak_path.exists() {
+        fs::remove_file(&bak_path)
+            .with_context(|| format!("failed to remove stale backup {}", bak_path.display()))?;
+    }
+
+    fs::rename(current_exe, &bak_path).with_context(|| {
+        format!(
+            "failed to move current binary {} -> {}",
+            current_exe.display(),
+            bak_path.display()
+        )
+    })?;
+
+    if let Err(err) = fs::rename(staged_new, current_exe) {
+        let _ = fs::rename(&bak_path, current_exe);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to install staged binary {} -> {}; restored original",
+                staged_new.display(),
+                current_exe.display()
+            )
+        });
+    }
+
+    if let Err(err) = smoke_check(current_exe) {
+        let rollback_staged_err = fs::rename(current_exe, staged_new).err();
+        if rollback_staged_err.is_some() {
+            let mut failed_os = current_exe.as_os_str().to_os_string();
+            failed_os.push(".failed");
+            let failed_path = PathBuf::from(failed_os);
+            let _ = fs::remove_file(&failed_path);
+            let _ = fs::rename(current_exe, &failed_path);
+        }
+        fs::rename(&bak_path, current_exe).with_context(|| {
+            format!(
+                "smoke check failed ({err:#}) AND rollback {} -> {} failed",
+                bak_path.display(),
+                current_exe.display()
+            )
+        })?;
+        return Err(err.context("new binary failed smoke check; rolled back to .bak"));
+    }
+
+    Ok(bak_path)
+}
+
+#[derive(Serialize)]
+struct SelfUpdateJson<'a> {
+    status: &'a str,
+    current: &'a str,
+    latest: &'a str,
+    source: &'a str,
+    download_url: &'a str,
+    sha256: &'a str,
+    signature_verified: bool,
+    applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_path: Option<String>,
+}
+
+/// Checks for updates (`zerodpi.space` first, GitHub fallback when enabled) and
+/// optionally downloads, verifies, and applies the update with `.bak` rollback.
+pub async fn run_self_update(
+    app_cfg: &AppConfig,
+    apply: bool,
+    allow_github_fallback: bool,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let timeout_dur = Duration::from_secs(10);
+
+    let mut manifest = match fetch_hub_release_manifest(app_cfg.hub.url.as_deref(), timeout_dur)
         .await
-        .context("update check connect timed out")?
-        .context("failed to connect to github.com")?;
-
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("tls versions")?
-        .with_root_certificates(Arc::new(root_store))
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(cfg));
-    let sni = ServerName::try_from(GITHUB_HOST.to_string()).context("invalid github TLS host")?;
-
-    let mut tls = timeout(op_timeout, connector.connect(sni, tcp))
-        .await
-        .context("update check TLS handshake timed out")??;
-    tls.write_all(req.as_bytes()).await?;
-
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 2048];
-    loop {
-        match timeout(op_timeout, tls.read(&mut chunk))
-            .await
-            .context("update check read timed out")?
-        {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16 * 1024 {
-                    break;
-                }
+    {
+        Ok(m) => m,
+        Err(hub_err) => {
+            if !allow_github_fallback {
+                bail!(
+                    "ZeroDPI Hub release check failed ({hub_err:#}). Pass --github-fallback to fall back to GitHub Releases."
+                );
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => break,
-            Err(e) => return Err(e).context("update check TLS read failed"),
+            audit.warn(
+                "self_update",
+                &format!("hub_manifest_failed_using_github_fallback err={hub_err:#}"),
+            );
+            fetch_github_release_manifest(timeout_dur)
+                .await
+                .with_context(|| {
+                    format!("both ZeroDPI Hub ({hub_err:#}) and GitHub fallback failed")
+                })?
+        }
+    };
+
+    if manifest.sha256.trim().is_empty()
+        && let Some(ref sums_url) = manifest.sha256sums_url
+    {
+        let (st, _, body) =
+            http_get_with_redirects(sums_url, timeout_dur, timeout_dur, MAX_MANIFEST_BYTES).await?;
+        if st == 200 {
+            let asset = asset_filename_from_url(&manifest.download_url);
+            let txt = String::from_utf8_lossy(&body);
+            if let Some(h) = parse_sha256sums_entry(&txt, &asset) {
+                manifest.sha256 = h;
+            }
         }
     }
 
-    let raw_headers = String::from_utf8_lossy(&buf);
-    parse_latest_tag_from_headers(&raw_headers)
+    let sig_verified = if manifest.source == "hub" {
+        let pubkey = match manifest
+            .pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pk) => {
+                if !is_trusted_hub_pubkey(pk) {
+                    bail!("release manifest pubkey_hex '{pk}' is not a pinned official Hub key");
+                }
+                pk
+            }
+            None => OFFICIAL_HUB_PUBKEY_HEX,
+        };
+        verify_release_manifest_signature(&manifest, pubkey)?;
+        true
+    } else if manifest
+        .sig_ed25519_hex
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        let pubkey = match manifest
+            .pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pk) => {
+                if !is_trusted_hub_pubkey(pk) {
+                    bail!("release manifest pubkey_hex '{pk}' is not a pinned official Hub key");
+                }
+                pk
+            }
+            None => OFFICIAL_HUB_PUBKEY_HEX,
+        };
+        verify_release_manifest_signature(&manifest, pubkey)?;
+        true
+    } else if allow_github_fallback {
+        if !json {
+            println!(
+                "[WARN] Манифест GitHub fallback не содержит Ed25519 подписи Hub — проверка только по SHA-256."
+            );
+        }
+        false
+    } else {
+        bail!("refusing unsigned release manifest without --github-fallback");
+    };
+
+    let clean_latest = normalized_manifest_version(&manifest);
+    if !is_newer_version(&current, &clean_latest) {
+        audit.info(
+            "self_update",
+            &format!(
+                "up_to_date current={current} latest={clean_latest} source={}",
+                manifest.source
+            ),
+        );
+        if json {
+            let payload = SelfUpdateJson {
+                status: "up_to_date",
+                current: &current,
+                latest: &clean_latest,
+                source: &manifest.source,
+                download_url: &manifest.download_url,
+                sha256: &manifest.sha256,
+                signature_verified: sig_verified,
+                applied: false,
+                backup_path: None,
+            };
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "ZeroDPI v{current} актуален (последняя версия v{clean_latest}, источник: {}).",
+                manifest.source
+            );
+        }
+        return Ok(());
+    }
+
+    if !apply {
+        audit.info(
+            "self_update",
+            &format!(
+                "preview current={current} latest={clean_latest} source={} sig={sig_verified}",
+                manifest.source
+            ),
+        );
+        if json {
+            let payload = SelfUpdateJson {
+                status: "update_available",
+                current: &current,
+                latest: &clean_latest,
+                source: &manifest.source,
+                download_url: &manifest.download_url,
+                sha256: &manifest.sha256,
+                signature_verified: sig_verified,
+                applied: false,
+                backup_path: None,
+            };
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "Доступно обновление ZeroDPI: v{current} -> v{clean_latest} (источник: {})",
+                manifest.source
+            );
+            println!("  URL    : {}", manifest.download_url);
+            println!("  SHA256 : {}", manifest.sha256);
+            println!(
+                "  Ed25519: {}",
+                if sig_verified {
+                    "VERIFIED (Hub)"
+                } else {
+                    "UNSIGNED (GitHub fallback)"
+                }
+            );
+            println!("Для установки выполните: zerodpi self-update --apply");
+        }
+        return Ok(());
+    }
+
+    if !is_valid_sha256_hex(manifest.sha256.trim()) {
+        bail!("release manifest is missing a valid 64-hex SHA-256 digest");
+    }
+    let _ = parse_http_url(&manifest.download_url)?;
+
+    let current_exe = std::env::current_exe().context("resolve current_exe for self-update")?;
+    let exe_dir = current_exe
+        .parent()
+        .context("current_exe has no parent directory")?;
+
+    if query_service_running(ZERODPI_SERVICE_NAME).unwrap_or(false) && !is_elevated_admin() {
+        bail!(
+            "Служба `{ZERODPI_SERVICE_NAME}` запущена — для перезапуска во время self-update требуются права Администратора."
+        );
+    }
+
+    let download_tmp = exe_dir.join(format!(
+        "zerodpi-update-{}.download.tmp",
+        std::process::id()
+    ));
+    let staged_exe = exe_dir.join(format!("zerodpi-update-{}.staged.exe", std::process::id()));
+    let _ = fs::remove_file(&download_tmp);
+    let _ = fs::remove_file(&staged_exe);
+
+    if !json {
+        println!(
+            "Скачивание ZeroDPI v{clean_latest} ({})...",
+            manifest.download_url
+        );
+    }
+    let (status, _headers, bytes) = http_get_with_redirects(
+        &manifest.download_url,
+        Duration::from_secs(12),
+        Duration::from_secs(60),
+        MAX_UPDATE_BINARY_BYTES,
+    )
+    .await?;
+    if status != 200 {
+        bail!("failed to download update payload (HTTP {status})");
+    }
+
+    fs::write(&download_tmp, &bytes).with_context(|| {
+        format!(
+            "failed to write downloaded update to {}",
+            download_tmp.display()
+        )
+    })?;
+
+    if let Err(err) = verify_file_sha256(&download_tmp, &manifest.sha256) {
+        let _ = fs::remove_file(&download_tmp);
+        return Err(err);
+    }
+
+    let is_zip = asset_filename_from_url(&manifest.download_url)
+        .to_ascii_lowercase()
+        .ends_with(".zip");
+    if is_zip {
+        if let Err(err) = extract_exe_from_zip(&download_tmp, &staged_exe) {
+            let _ = fs::remove_file(&download_tmp);
+            let _ = fs::remove_file(&staged_exe);
+            return Err(err);
+        }
+        let _ = fs::remove_file(&download_tmp);
+    } else {
+        fs::rename(&download_tmp, &staged_exe).with_context(|| {
+            format!(
+                "failed to stage downloaded binary {} -> {}",
+                download_tmp.display(),
+                staged_exe.display()
+            )
+        })?;
+    }
+
+    let pause_guard =
+        ServicePauseGuard::pause_active_services(&[ZERODPI_SERVICE_NAME], Some(audit))?;
+
+    let bak_res = apply_staged_binary_with_rollback(&current_exe, &staged_exe, |exe| {
+        let out = Command::new(exe)
+            .arg("--version")
+            .output()
+            .with_context(|| format!("failed to execute smoke check {}", exe.display()))?;
+        if !out.status.success() {
+            bail!("smoke check `--version` exited with {}", out.status);
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.to_ascii_lowercase().contains("zerodpi") {
+            bail!("smoke check `--version` output unexpected: {stdout}");
+        }
+        Ok(())
+    });
+
+    drop(pause_guard);
+
+    let bak_path = match bak_res {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = fs::remove_file(&staged_exe);
+            audit.error(
+                "self_update",
+                &format!("apply_failed_rolled_back err={err:#}"),
+            );
+            return Err(err);
+        }
+    };
+
+    audit.info(
+        "self_update",
+        &format!(
+            "updated from={current} to={clean_latest} source={} bak={}",
+            manifest.source,
+            bak_path.display()
+        ),
+    );
+
+    if json {
+        let payload = SelfUpdateJson {
+            status: "updated",
+            current: &current,
+            latest: &clean_latest,
+            source: &manifest.source,
+            download_url: &manifest.download_url,
+            sha256: &manifest.sha256,
+            signature_verified: sig_verified,
+            applied: true,
+            backup_path: Some(bak_path.display().to_string()),
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "[OK] ZeroDPI обновлён: v{current} -> v{clean_latest} (резервная копия: {})",
+            bak_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn asset_filename_from_url(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query
+        .rsplit('/')
+        .next()
+        .unwrap_or("zerodpi.exe")
+        .to_string()
+}
+
+fn extract_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<()> {
+    let parent = dest_exe
+        .parent()
+        .context("staged destination has no parent directory")?;
+    let extract_dir = parent.join(format!("zerodpi-extract-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&extract_dir);
+    fs::create_dir_all(&extract_dir)?;
+
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+        ])
+        .arg(zip_path)
+        .arg(&extract_dir)
+        .status()
+        .context("failed to run PowerShell Expand-Archive")?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&extract_dir);
+        bail!("Expand-Archive failed with status {status}");
+    }
+
+    let found = find_file_recursive(&extract_dir, "zerodpi.exe");
+    let res = match found {
+        Some(src) => fs::copy(&src, dest_exe)
+            .map(|_| ())
+            .with_context(|| format!("failed to copy extracted {}", src.display())),
+        None => Err(anyhow::anyhow!(
+            "zerodpi.exe not found inside archive {}",
+            zip_path.display()
+        )),
+    };
+    let _ = fs::remove_dir_all(&extract_dir);
+    res
+}
+
+fn find_file_recursive(dir: &Path, filename_ci: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, filename_ci) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(filename_ci))
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 pub fn parse_latest_tag_from_headers(raw_headers: &str) -> Result<String> {
@@ -128,17 +833,7 @@ pub fn parse_latest_tag_from_headers(raw_headers: &str) -> Result<String> {
         bail!("unexpected HTTP {status} from GitHub releases/latest");
     }
 
-    let location = raw_headers
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            if k.trim().eq_ignore_ascii_case("location") {
-                Some(v.trim())
-            } else {
-                None
-            }
-        })
+    let location = find_header(raw_headers, "location")
         .context("missing Location header in GitHub redirect")?;
 
     extract_tag_from_location(location)
@@ -176,9 +871,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        extract_tag_from_location, is_newer_version, parse_latest_tag_from_headers, parse_semver,
-    };
+    use super::*;
 
     #[test]
     fn semver_parsing_and_comparison() {
@@ -225,5 +918,88 @@ mod tests {
 
         let no_loc = "HTTP/1.1 302 Found\r\nServer: GitHub.com\r\n\r\n";
         assert!(parse_latest_tag_from_headers(no_loc).is_err());
+    }
+
+    #[test]
+    fn parse_sha256sums_and_verify_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("zerodpi.exe");
+        fs::write(&file, b"hello-zerodpi-release").unwrap();
+        let actual_hex = sha256_file_hex(&file).unwrap();
+
+        let sums = format!(
+            "{}  ZeroDPI-v0.5.0-win64-portable.zip\n{} *zerodpi.exe\n",
+            "0".repeat(64),
+            actual_hex.to_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sums_entry(&sums, "zerodpi.exe"),
+            Some(actual_hex.clone())
+        );
+        assert_eq!(parse_sha256sums_entry(&sums, "missing.exe"), None);
+
+        verify_file_sha256(&file, &actual_hex).unwrap();
+        assert!(verify_file_sha256(&file, &"f".repeat(64)).is_err());
+        assert!(verify_file_sha256(&file, "short").is_err());
+    }
+
+    #[test]
+    fn verify_release_manifest_ed25519_signature() {
+        const TEST_PUB: &str = "0a052d50c1471ef9c23a8802dc769ada8e06d4246d6c2d3fb20c56884a1c666b";
+        const TEST_SIG: &str = "5569190d2a3da2371f5709308e2a7faf18eedd7a64cd540c5443ef52bd9df8e05f189ee9a056397566fb6b1c9d4e741a23bdfad70576c39ad1b61760fb89df0c";
+
+        let manifest = ReleaseManifest {
+            version: "0.5.0".to_string(),
+            tag: "v0.5.0".to_string(),
+            download_url: "https://zerodpi.space/downloads/zerodpi-0.5.0.exe".to_string(),
+            sha256: "A".repeat(64),
+            sha256sums_url: None,
+            sig_ed25519_hex: Some(TEST_SIG.to_string()),
+            pubkey_hex: Some(TEST_PUB.to_string()),
+            source: "hub".to_string(),
+        };
+
+        verify_release_manifest_signature(&manifest, TEST_PUB).unwrap();
+
+        let mut tampered = manifest.clone();
+        tampered.version = "0.5.1".to_string();
+        assert!(verify_release_manifest_signature(&tampered, TEST_PUB).is_err());
+
+        assert!(verify_release_manifest_signature(&manifest, OFFICIAL_HUB_PUBKEY_HEX).is_err());
+
+        let mut unsigned = manifest;
+        unsigned.sig_ed25519_hex = None;
+        assert!(verify_release_manifest_signature(&unsigned, TEST_PUB).is_err());
+    }
+
+    #[test]
+    fn apply_staged_binary_success_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("zerodpi.exe");
+        let staged = dir.path().join("zerodpi.staged.exe");
+
+        fs::write(&current, b"old-binary-v1").unwrap();
+        fs::write(&staged, b"new-binary-v2").unwrap();
+
+        // Failing smoke check must roll back current -> old-binary-v1
+        let err = apply_staged_binary_with_rollback(&current, &staged, |p| {
+            assert_eq!(fs::read(p).unwrap(), b"new-binary-v2");
+            bail!("simulated smoke failure");
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(fs::read(&current).unwrap(), b"old-binary-v1");
+        assert!(staged.is_file());
+
+        // Succeeding smoke check swaps cleanly and leaves .exe.bak
+        let bak = apply_staged_binary_with_rollback(&current, &staged, |p| {
+            assert_eq!(fs::read(p).unwrap(), b"new-binary-v2");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(bak, dir.path().join("zerodpi.exe.bak"));
+        assert_eq!(fs::read(&current).unwrap(), b"new-binary-v2");
+        assert_eq!(fs::read(&bak).unwrap(), b"old-binary-v1");
+        assert!(!staged.exists());
     }
 }

@@ -160,6 +160,10 @@ pub struct FitnessConfig {
     pub latency_penalty_per_sec: f64,
     #[serde(default = "default_complexity_penalty")]
     pub complexity_penalty_per_unit: f64,
+    #[serde(default = "default_slow_throughput_penalty")]
+    pub slow_throughput_penalty_max: f64,
+    #[serde(default = "default_min_good_mbps")]
+    pub min_good_throughput_mbps: f64,
 }
 
 impl Default for FitnessConfig {
@@ -167,6 +171,8 @@ impl Default for FitnessConfig {
         Self {
             latency_penalty_per_sec: default_latency_penalty(),
             complexity_penalty_per_unit: default_complexity_penalty(),
+            slow_throughput_penalty_max: default_slow_throughput_penalty(),
+            min_good_throughput_mbps: default_min_good_mbps(),
         }
     }
 }
@@ -176,6 +182,12 @@ fn default_latency_penalty() -> f64 {
 }
 fn default_complexity_penalty() -> f64 {
     0.002
+}
+fn default_slow_throughput_penalty() -> f64 {
+    0.15
+}
+fn default_min_good_mbps() -> f64 {
+    2.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

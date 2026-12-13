@@ -50,10 +50,33 @@ pub fn generate_html_report(ctx: &ReportContext<'_>, output_path: &Path) -> Resu
         .or_else(|| top5.first().map(|t| t.report.needs_tunnel.clone()))
         .unwrap_or_default();
 
+    let active_scan: Option<&ScanReport> =
+        ctx.latest_scan.or_else(|| top5.first().map(|t| &t.report));
+
+    let avg_speed_str = active_scan
+        .and_then(|s| s.avg_throughput_mbps)
+        .or_else(|| {
+            let vals: Vec<f64> = active_domains
+                .iter()
+                .filter_map(|d| d.throughput_mbps)
+                .collect();
+            if vals.is_empty() {
+                None
+            } else {
+                Some(vals.iter().sum::<f64>() / vals.len() as f64)
+            }
+        })
+        .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2} Mbps"));
+
+    let diagnosis_notes: Vec<String> = active_scan
+        .map(|s| s.diagnosis_summary.clone())
+        .unwrap_or_default();
+
     let svg_chart = render_fitness_svg(&history, 0.75);
     let top5_rows = render_top5_rows(&top5);
     let domain_rows = render_domain_rows(active_domains);
     let tunnel_block = render_needs_tunnel_block(&needs_tunnel);
+    let diag_block = render_diagnosis_summary_block(&diagnosis_notes);
 
     let svc_badge = if ctx.active_service_running {
         r#"<span class="pill ok">RUNNING</span>"#
@@ -189,9 +212,18 @@ pub fn generate_html_report(ctx: &ReportContext<'_>, output_path: &Path) -> Resu
       <div class="stat-value">{fit}</div>
     </div>
     <div class="card stat-card">
+      <div class="stat-label">Avg Download Speed</div>
+      <div class="stat-value">{avg_speed}</div>
+    </div>
+    <div class="card stat-card">
       <div class="stat-label">Safety Guardrails</div>
       <div class="stat-value"><code>GameFilter={gf}</code> &middot; <code>ifIdx={ifidx}</code></div>
     </div>
+  </div>
+
+  <div class="card">
+    <h2>Diagnosis Summary</h2>
+    {diag_block}
   </div>
 
   <div class="card">
@@ -230,6 +262,7 @@ pub fn generate_html_report(ctx: &ReportContext<'_>, output_path: &Path) -> Resu
           <th>H2 / 64KB</th>
           <th>QUIC</th>
           <th class="num">Med (ms)</th>
+          <th class="num">Speed</th>
           <th>Status</th>
         </tr>
       </thead>
@@ -255,12 +288,14 @@ pub fn generate_html_report(ctx: &ReportContext<'_>, output_path: &Path) -> Resu
         svc_badge = svc_badge,
         strat = escape_html(ctx.active_strategy_name),
         fit = escape_html(&latest_fitness_str),
+        avg_speed = escape_html(&avg_speed_str),
         gf = ctx.app_cfg.safety.game_filter_locked_port,
         ifidx = ctx
             .app_cfg
             .probe
             .direct_if_index
             .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+        diag_block = diag_block,
         hist_cnt = history.len(),
         svg_chart = svg_chart,
         top5_rows = top5_rows,
@@ -385,7 +420,7 @@ fn render_top5_rows(top5: &[RankedStrategy]) -> String {
 
 fn render_domain_rows(domains: &[DomainReport]) -> String {
     if domains.is_empty() {
-        return r#"<tr><td colspan="7" class="muted">No scan data available.</td></tr>"#
+        return r#"<tr><td colspan="8" class="muted">No scan data available.</td></tr>"#
             .to_string();
     }
     let mut out = String::new();
@@ -394,7 +429,11 @@ fn render_domain_rows(domains: &[DomainReport]) -> String {
         let tls13 = verdict_pill(d, ProbeProtocol::Tls13);
         let h2 = h2_pill(d);
         let quic = verdict_pill(d, ProbeProtocol::Quic);
+        let speed = d
+            .throughput_mbps
+            .map_or_else(|| "—".to_string(), |v| format!("{v:.2} Mbps"));
         let status = status_pill(d.status);
+        let diag_ru = escape_html(d.status.diagnosis_ru());
 
         let _ = write!(
             out,
@@ -405,14 +444,27 @@ fn render_domain_rows(domains: &[DomainReport]) -> String {
   <td>{h2}</td>
   <td>{quic}</td>
   <td class="num">{med}</td>
-  <td>{status}</td>
+  <td class="num">{speed}</td>
+  <td>{status}<br><span class="muted">{diag_ru}</span></td>
 </tr>"#,
             host = escape_html(&d.host),
             name = escape_html(&d.name),
-            med = d.median_latency_ms
+            med = d.median_latency_ms,
+            speed = escape_html(&speed),
         );
     }
     out
+}
+
+fn render_diagnosis_summary_block(notes: &[String]) -> String {
+    if notes.is_empty() {
+        return r#"<p class="muted">No DNS, IPv6, MTU, or whitelist anomalies detected in the latest scan.</p>"#.to_string();
+    }
+    let items: Vec<String> = notes
+        .iter()
+        .map(|n| format!("<li>{}</li>", escape_html(n)))
+        .collect();
+    format!("<ul>{}</ul>", items.join(""))
 }
 
 fn render_needs_tunnel_block(hosts: &[String]) -> String {
@@ -431,16 +483,29 @@ fn render_needs_tunnel_block(hosts: &[String]) -> String {
     format!("<ul>{}</ul>", items.join(""))
 }
 
+fn verdict_pill_class(verdict: ProbeVerdict) -> &'static str {
+    match verdict {
+        ProbeVerdict::Ok => "ok",
+        ProbeVerdict::NeedsTunnel | ProbeVerdict::IpBlocked => "tunnel",
+        ProbeVerdict::Dpi16KbFreeze
+        | ProbeVerdict::DpiRst
+        | ProbeVerdict::DpiTlsTimeout
+        | ProbeVerdict::DnsSpoofed
+        | ProbeVerdict::WhitelistSuspected => "bad",
+        ProbeVerdict::DnsError
+        | ProbeVerdict::ConnRefused
+        | ProbeVerdict::BrokenIpv6
+        | ProbeVerdict::MtuBlackhole
+        | ProbeVerdict::ProtocolUnsupported
+        | ProbeVerdict::OtherError => "warn",
+    }
+}
+
 fn verdict_pill(d: &DomainReport, proto: ProbeProtocol) -> String {
     let Some(p) = d.probes.iter().find(|p| p.protocol == proto) else {
         return r#"<span class="muted">-</span>"#.to_string();
     };
-    let cls = match p.verdict {
-        ProbeVerdict::Ok => "ok",
-        ProbeVerdict::NeedsTunnel => "tunnel",
-        ProbeVerdict::Dpi16KbFreeze | ProbeVerdict::DpiRst | ProbeVerdict::DpiTlsTimeout => "bad",
-        _ => "warn",
-    };
+    let cls = verdict_pill_class(p.verdict);
     format!(r#"<span class="pill {cls}">{}</span>"#, p.verdict.badge())
 }
 
@@ -452,17 +517,21 @@ fn h2_pill(d: &DomainReport) -> String {
     else {
         return r#"<span class="muted">-</span>"#.to_string();
     };
-    let cls = match p.verdict {
-        ProbeVerdict::Ok => "ok",
-        ProbeVerdict::NeedsTunnel => "tunnel",
-        ProbeVerdict::Dpi16KbFreeze | ProbeVerdict::DpiRst | ProbeVerdict::DpiTlsTimeout => "bad",
-        _ => "warn",
-    };
-    format!(
-        r#"<span class="pill {cls}">{} ({} B)</span>"#,
-        p.verdict.badge(),
-        p.median_bytes_read
-    )
+    let cls = verdict_pill_class(p.verdict);
+    if let Some(kbps) = p.median_throughput_kbps {
+        format!(
+            r#"<span class="pill {cls}">{} ({} B, {:.2} Mbps)</span>"#,
+            p.verdict.badge(),
+            p.median_bytes_read,
+            kbps as f64 / 1000.0
+        )
+    } else {
+        format!(
+            r#"<span class="pill {cls}">{} ({} B)</span>"#,
+            p.verdict.badge(),
+            p.median_bytes_read
+        )
+    }
 }
 
 fn status_pill(status: DomainStatus) -> &'static str {
@@ -472,6 +541,13 @@ fn status_pill(status: DomainStatus) -> &'static str {
         DomainStatus::DpiBlocked => r#"<span class="pill bad">DPI_BLOCKED</span>"#,
         DomainStatus::Freeze16Kb => r#"<span class="pill bad">16KB_FREEZE</span>"#,
         DomainStatus::NeedsTunnel => r#"<span class="pill tunnel">NEEDS_TUNNEL</span>"#,
+        DomainStatus::IpBlocked => r#"<span class="pill tunnel">IP_BLOCKED</span>"#,
+        DomainStatus::DnsError => r#"<span class="pill warn">DNS_ERROR</span>"#,
+        DomainStatus::DnsSpoofed => r#"<span class="pill bad">DNS_SPOOFED</span>"#,
+        DomainStatus::ConnRefused => r#"<span class="pill warn">CONN_REFUSED</span>"#,
+        DomainStatus::BrokenIpv6 => r#"<span class="pill warn">BROKEN_IPV6</span>"#,
+        DomainStatus::MtuBlackhole => r#"<span class="pill warn">MTU_BLACKHOLE</span>"#,
+        DomainStatus::WhitelistSuspected => r#"<span class="pill bad">WHITELIST</span>"#,
     }
 }
 

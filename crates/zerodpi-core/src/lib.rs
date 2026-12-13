@@ -29,7 +29,8 @@ pub use probe::{
     AggregatedProbeResult, ClientHelloOutcome, DomainReport, DomainStatus, DpiFingerprint, DpiType,
     FingerprintObservations, ProbeProtocol, ProbeVerdict, ScanProgressEvent, ScanReport,
     SingleProbeSample, TtlProbeSignal, TtlSearchResult, append_local_youtube_ggc_targets,
-    binary_search_ttl_hop, classify_fingerprint_observations, discover_local_youtube_ggc_targets,
+    apply_control_diagnostics, binary_search_ttl_hop, classify_fingerprint_observations,
+    compute_scan_report, compute_scan_report_with_speed, discover_local_youtube_ggc_targets,
     extract_googlevideo_hosts_from_html, probe_dpi_fingerprint, probe_evaluator_fooling,
     probe_evaluator_fooling_on_targets, run_scan, run_scan_with_progress,
 };

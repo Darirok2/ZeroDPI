@@ -1129,6 +1129,7 @@ mod tests {
                         probes: vec![],
                         domain_score: if has_md5 { 1.0 } else { 0.0 },
                         median_latency_ms: 40,
+                        throughput_mbps: None,
                     })
                     .collect();
                 Some(compute_scan_report(

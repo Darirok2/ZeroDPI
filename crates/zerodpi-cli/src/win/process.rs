@@ -210,6 +210,61 @@ pub async fn wait_for_games_to_exit(
 
 pub const CONFLICTING_DESYNC_PROCESSES: &[&str] = &["winws.exe", "winws2.exe", "goodbyedpi.exe"];
 
+pub const DEFAULT_TURBO_GAME_PROCESSES: &[&str] = &[
+    "VALORANT.exe",
+    "VALORANT-Win64-Shipping.exe",
+    "League of Legends.exe",
+    "LeagueClient.exe",
+    "LeagueClientUx.exe",
+    "RiotClientServices.exe",
+    "RiotClientUx.exe",
+    "vgc.exe",
+    "vgtray.exe",
+    "cs2.exe",
+    "dota2.exe",
+    "r5apex.exe",
+    "FortniteClient-Win64-Shipping.exe",
+    "TslGame.exe",
+    "Overwatch.exe",
+    "EscapeFromTarkov.exe",
+    "RustClient.exe",
+    "RainbowSix.exe",
+    "GTA5.exe",
+    "RobloxPlayerBeta.exe",
+    "EasyAntiCheat_EOS.exe",
+    "BEService.exe",
+    "faceitclient.exe",
+];
+
+fn merge_turbo_game_targets(extra_blocked: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::with_capacity(DEFAULT_TURBO_GAME_PROCESSES.len() + extra_blocked.len());
+
+    for candidate in DEFAULT_TURBO_GAME_PROCESSES
+        .iter()
+        .copied()
+        .chain(extra_blocked.iter().map(String::as_str))
+    {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            targets.push(trimmed.to_string());
+        }
+    }
+
+    targets
+}
+
+/// Detects active competitive games and anti-cheat processes by merging
+/// `DEFAULT_TURBO_GAME_PROCESSES` with `extra_blocked` (case-insensitive deduplication)
+/// and scanning running processes via `find_running_processes`.
+pub fn detect_active_games(extra_blocked: &[String]) -> Vec<String> {
+    let targets = merge_turbo_game_targets(extra_blocked);
+    find_running_processes(&targets)
+}
+
 pub fn detect_conflicting_desync_engines(service_running_fn: impl Fn(&str) -> bool) -> Vec<String> {
     let targets: Vec<String> = CONFLICTING_DESYNC_PROCESSES
         .iter()
@@ -291,5 +346,54 @@ mod tests {
         let matches = find_running_processes(&["__nonexistent_process_xyz_12345.exe".into()]);
         assert!(matches.is_empty());
         let _ = is_elevated_admin();
+    }
+
+    #[test]
+    fn test_default_turbo_game_processes_and_detect_active_games_dedup() {
+        assert!(!DEFAULT_TURBO_GAME_PROCESSES.is_empty());
+        for expected in [
+            "VALORANT.exe",
+            "cs2.exe",
+            "vgc.exe",
+            "EasyAntiCheat_EOS.exe",
+            "BEService.exe",
+            "faceitclient.exe",
+        ] {
+            assert!(
+                DEFAULT_TURBO_GAME_PROCESSES
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(expected)),
+                "missing {expected} from DEFAULT_TURBO_GAME_PROCESSES"
+            );
+        }
+
+        let extra = vec![
+            "valorant.exe".to_string(),
+            "CS2.EXE".to_string(),
+            "  ".to_string(),
+            "CustomCompetitiveGame.exe".to_string(),
+            "customcompetitivegame.exe".to_string(),
+        ];
+        let merged = merge_turbo_game_targets(&extra);
+        let valorant_count = merged
+            .iter()
+            .filter(|p| p.eq_ignore_ascii_case("VALORANT.exe"))
+            .count();
+        let custom_count = merged
+            .iter()
+            .filter(|p| p.eq_ignore_ascii_case("CustomCompetitiveGame.exe"))
+            .count();
+        assert_eq!(valorant_count, 1);
+        assert_eq!(custom_count, 1);
+
+        let self_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap();
+        let active = detect_active_games(std::slice::from_ref(&self_name));
+        assert!(
+            active.iter().any(|p| p.eq_ignore_ascii_case(&self_name)),
+            "expected current test executable {self_name} in {active:?}"
+        );
     }
 }

@@ -6,5 +6,6 @@ pub mod process;
 pub mod scm;
 pub mod service_host;
 pub mod toast;
+pub mod turbo_guard;
 pub mod uri;
 pub mod watchdog;

@@ -10,9 +10,10 @@ use zerodpi_engine::genome::{BranchKind, BranchPolicy, DesyncAction, FoolingMode
 use zerodpi_mobile::{
     AndroidCompatMode, DEFAULT_DISALLOWED_ANDROID_PACKAGES, MobileConfig, MobileStatsSnapshot,
     TtlHopGuard, apply_ttl_hop_limit, crate_version, generate_happ_chain_config, get_ttl_hop_limit,
-    write_split_tls_client_hello, zerodpi_mobile_default_disallowed_packages_json,
-    zerodpi_mobile_export_happ_chain_json, zerodpi_mobile_free_string,
-    zerodpi_mobile_import_sync_bundle_json, zerodpi_mobile_start_json, zerodpi_mobile_stats_json,
+    write_split_tls_client_hello, zerodpi_mobile_auto_probe_json,
+    zerodpi_mobile_default_disallowed_packages_json, zerodpi_mobile_export_happ_chain_json,
+    zerodpi_mobile_free_string, zerodpi_mobile_import_sync_bundle_json,
+    zerodpi_mobile_probe_candidates_json, zerodpi_mobile_start_json, zerodpi_mobile_stats_json,
     zerodpi_mobile_stop, zerodpi_mobile_validate_config_json, zerodpi_mobile_version,
 };
 
@@ -282,6 +283,45 @@ fn ffi_null_safety_validation_export_sync_and_lifecycle_roundtrip() {
     let post_stop_snap: MobileStatsSnapshot =
         serde_json::from_str(&take_c_string_and_free(zerodpi_mobile_stats_json())).unwrap();
     assert!(!post_stop_snap.running);
+
+    // Probe candidates FFI (null defaults to fast, explicit full returns 9)
+    let cand_fast: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
+        zerodpi_mobile_probe_candidates_json(std::ptr::null())
+    }))
+    .unwrap();
+    assert_eq!(cand_fast["ok"], true);
+    assert_eq!(cand_fast["candidates"].as_array().unwrap().len(), 5);
+
+    let full_cstr = CString::new("full").unwrap();
+    let cand_full: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
+        zerodpi_mobile_probe_candidates_json(full_cstr.as_ptr())
+    }))
+    .unwrap();
+    assert_eq!(cand_full["ok"], true);
+    assert_eq!(cand_full["candidates"].as_array().unwrap().len(), 9);
+
+    // Offline auto-probe FFI roundtrip
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let probe_req = CString::new(
+        serde_json::json!({
+            "mode": "fast",
+            "targets": [closed_port.clone()],
+            "telegram_dc_targets": [[1, closed_port]],
+            "timeout_ms": 250
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let probe_resp: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
+        zerodpi_mobile_auto_probe_json(probe_req.as_ptr())
+    }))
+    .unwrap();
+    assert_eq!(probe_resp["ok"], true);
+    assert_eq!(probe_resp["targets_tested"], 1);
+    assert_eq!(probe_resp["candidates"].as_array().unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -342,8 +382,13 @@ fn android_project_structure_and_required_files_exist() {
         "android/app/build.gradle.kts",
         "android/app/src/main/AndroidManifest.xml",
         "android/app/src/main/java/com/zerodpi/mobile/MainActivity.kt",
+        "android/app/src/main/java/com/zerodpi/mobile/ZeroDpiTheme.kt",
         "android/app/src/main/java/com/zerodpi/mobile/ZeroDpiVpnService.kt",
         "android/app/src/main/java/com/zerodpi/mobile/NativeBridge.kt",
+        "android/app/src/main/res/drawable/ic_launcher_background.xml",
+        "android/app/src/main/res/drawable/ic_launcher_foreground.xml",
+        "android/app/src/main/res/drawable/ic_launcher_monochrome.xml",
+        "android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml",
         ".github/workflows/android-build.yml",
     ];
 

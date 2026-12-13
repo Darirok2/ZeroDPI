@@ -6,6 +6,9 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 
+use crate::auto_probe::{
+    MobileProbeMode, MobileProbeRequest, default_mobile_candidates, run_mobile_auto_probe,
+};
 use crate::modes::{
     AndroidCompatMode, DEFAULT_DISALLOWED_ANDROID_PACKAGES, MobileConfig,
     generate_happ_chain_config, parse_sync_bundle,
@@ -226,6 +229,50 @@ pub(crate) fn default_disallowed_packages_json_str() -> String {
     .to_string()
 }
 
+pub(crate) fn probe_candidates_json_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mode = if trimmed.is_empty() {
+        MobileProbeMode::Fast
+    } else if let Ok(m) = serde_json::from_str::<MobileProbeMode>(trimmed) {
+        m
+    } else if trimmed.eq_ignore_ascii_case("full") {
+        MobileProbeMode::Full
+    } else if trimmed.eq_ignore_ascii_case("fast") {
+        MobileProbeMode::Fast
+    } else {
+        return json_error("invalid probe mode (expected 'fast' or 'full')");
+    };
+    serde_json::json!({
+        "ok": true,
+        "mode": mode,
+        "candidates": default_mobile_candidates(mode),
+    })
+    .to_string()
+}
+
+pub(crate) fn auto_probe_json_str(raw: &str) -> String {
+    let req: MobileProbeRequest = if raw.trim().is_empty() {
+        MobileProbeRequest::default()
+    } else {
+        match serde_json::from_str(raw) {
+            Ok(r) => r,
+            Err(e) => return json_error(&format!("invalid auto-probe JSON: {e}")),
+        }
+    };
+    match run_mobile_auto_probe(&req) {
+        Ok(report) => serde_json::json!({
+            "ok": true,
+            "mode": report.mode,
+            "targets_tested": report.targets_tested,
+            "best_candidate_id": report.best_candidate_id,
+            "candidates": report.candidates,
+            "telegram_dcs": report.telegram_dcs,
+        })
+        .to_string(),
+        Err(e) => json_error(&e.to_string()),
+    }
+}
+
 /// Returns the static NUL-terminated `zerodpi-mobile` version string.
 #[unsafe(no_mangle)]
 pub extern "C" fn zerodpi_mobile_version() -> *const c_char {
@@ -318,6 +365,44 @@ pub extern "C" fn zerodpi_mobile_default_disallowed_packages_json() -> *mut c_ch
     ffi_catch(default_disallowed_packages_json_str)
 }
 
+/// Returns built-in mobile auto-probe candidates for `"fast"` or `"full"`.
+///
+/// # Safety
+/// `mode_json` may be `NULL` (defaults to `"fast"`), or point to a valid NUL-terminated UTF-8 string.
+/// The returned pointer must be freed via [`zerodpi_mobile_free_string`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zerodpi_mobile_probe_candidates_json(
+    mode_json: *const c_char,
+) -> *mut c_char {
+    ffi_catch(|| {
+        if mode_json.is_null() {
+            return probe_candidates_json_str("fast");
+        }
+        match unsafe { read_c_str(mode_json, "mode_json") } {
+            Ok(raw) => probe_candidates_json_str(raw),
+            Err(err) => json_error(&err),
+        }
+    })
+}
+
+/// Runs the rootless mobile auto-probe from a JSON-serialized [`MobileProbeRequest`].
+///
+/// # Safety
+/// `req_json` may be `NULL` (defaults to `Fast` mode and built-in targets), or point to a valid
+/// NUL-terminated UTF-8 string. The returned pointer must be freed via [`zerodpi_mobile_free_string`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zerodpi_mobile_auto_probe_json(req_json: *const c_char) -> *mut c_char {
+    ffi_catch(|| {
+        if req_json.is_null() {
+            return auto_probe_json_str("");
+        }
+        match unsafe { read_c_str(req_json, "req_json") } {
+            Ok(raw) => auto_probe_json_str(raw),
+            Err(err) => json_error(&err),
+        }
+    })
+}
+
 /// Frees a C string previously allocated by `zerodpi_mobile_*`. Safely ignores `NULL`.
 ///
 /// # Safety
@@ -340,9 +425,9 @@ mod android_jni {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::{
-        default_disallowed_packages_json_str, export_happ_chain_json_str,
-        import_sync_bundle_json_str, json_error, start_json_str, stats_json_str, stop_json_str,
-        validate_config_json_str,
+        auto_probe_json_str, default_disallowed_packages_json_str, export_happ_chain_json_str,
+        import_sync_bundle_json_str, json_error, probe_candidates_json_str, start_json_str,
+        stats_json_str, stop_json_str, validate_config_json_str,
     };
 
     pub type JniEnv = *mut *const *const c_void;
@@ -492,5 +577,29 @@ mod android_jni {
         _obj: JObject,
     ) -> JString {
         jni_wrap(env, default_disallowed_packages_json_str)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_zerodpi_mobile_NativeBridge_nativeProbeCandidatesJson(
+        env: JniEnv,
+        _obj: JObject,
+        mode: JString,
+    ) -> JString {
+        jni_wrap(env, || match unsafe { jstring_to_string(env, mode) } {
+            Ok(raw) => probe_candidates_json_str(&raw),
+            Err(err) => json_error(&err),
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn Java_com_zerodpi_mobile_NativeBridge_nativeAutoProbeJson(
+        env: JniEnv,
+        _obj: JObject,
+        req_json: JString,
+    ) -> JString {
+        jni_wrap(env, || match unsafe { jstring_to_string(env, req_json) } {
+            Ok(raw) => auto_probe_json_str(&raw),
+            Err(err) => json_error(&err),
+        })
     }
 }

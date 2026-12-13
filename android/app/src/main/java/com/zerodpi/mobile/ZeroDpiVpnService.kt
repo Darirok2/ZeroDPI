@@ -125,7 +125,7 @@ class ZeroDpiVpnService : VpnService() {
         return builder
             .setContentTitle("ZeroDPI Active")
             .setContentText("Mode B unified VPN + local TLS/TG WS desync")
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentIntent(pendingOpen)
             .addAction(
                 Notification.Action.Builder(

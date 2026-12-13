@@ -1,3 +1,8 @@
 <resources>
-    <style name="Theme.ZeroDPI" parent="android:Theme.Material.NoActionBar" />
+    <style name="Theme.ZeroDPI" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF0B0F17</item>
+        <item name="android:colorBackground">#FF0B0F17</item>
+        <item name="android:statusBarColor">#FF0B0F17</item>
+        <item name="android:navigationBarColor">#FF131A26</item>
+    </style>
 </resources>

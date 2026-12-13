@@ -1,14 +1,21 @@
 //! ZeroDPI Stage 8 Mobile core (`aarch64-linux-android` + FFI + Happ compat + TG WS).
 
+pub mod auto_probe;
 pub mod ffi;
 pub mod modes;
 pub mod socket_desync;
 
+pub use auto_probe::{
+    DEFAULT_PROBE_TARGETS, DEFAULT_TELEGRAM_DCS, MobileCandidateResult, MobileCandidateSpec,
+    MobileProbeMode, MobileProbeReport, MobileProbeRequest, TelegramDcStatus,
+    build_probe_client_hello, default_mobile_candidates, run_mobile_auto_probe,
+};
 pub use ffi::{
-    zerodpi_mobile_default_disallowed_packages_json, zerodpi_mobile_export_happ_chain_json,
-    zerodpi_mobile_free_string, zerodpi_mobile_import_sync_bundle_json, zerodpi_mobile_start_json,
-    zerodpi_mobile_stats_json, zerodpi_mobile_stop, zerodpi_mobile_validate_config_json,
-    zerodpi_mobile_version,
+    zerodpi_mobile_auto_probe_json, zerodpi_mobile_default_disallowed_packages_json,
+    zerodpi_mobile_export_happ_chain_json, zerodpi_mobile_free_string,
+    zerodpi_mobile_import_sync_bundle_json, zerodpi_mobile_probe_candidates_json,
+    zerodpi_mobile_start_json, zerodpi_mobile_stats_json, zerodpi_mobile_stop,
+    zerodpi_mobile_validate_config_json, zerodpi_mobile_version,
 };
 pub use modes::{
     AndroidCompatMode, DEFAULT_DISALLOWED_ANDROID_PACKAGES, ImportedSyncBundle, MobileConfig,

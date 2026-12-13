@@ -25,7 +25,7 @@ pub mod windivert;
 
 pub use conntrack::ConntrackTable;
 pub use desync::{
-    DesyncStats, PacketAction, process_packet, process_packet_with_process,
+    DesyncStats, LiveDesyncCounters, PacketAction, process_packet, process_packet_with_process,
     process_packet_with_reflex,
 };
 pub use genome::{

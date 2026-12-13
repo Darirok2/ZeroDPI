@@ -10,8 +10,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::System::Services::{
@@ -22,15 +22,19 @@ use windows_sys::Win32::System::Services::{
     StartServiceCtrlDispatcherW,
 };
 use zerodpi_core::{AppConfig, AuditLogger};
-use zerodpi_engine::StrategyGenome;
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
 use zerodpi_engine::process_map::{ProcessPolicyConfig, ProcessSocketMap, normalize_exe_name};
 use zerodpi_engine::windivert::{
     EngineSession, SocketTrackerSession, WinDivertApi, build_safe_filter,
     build_safe_filter_with_process_mode, build_socket_tracker_filter, detect_physical_if_index,
 };
+use zerodpi_engine::{LiveDesyncCounters, LiveReflexTable, StrategyGenome};
 
 use super::acl::{PathAclGuard, Win32AclGuard};
+use super::ipc_pipe::{
+    CONTROL_PIPE_NAME, CpuPercentSampler, IpcPipeServer, IpcRequest, IpcResponse, LiveServiceStats,
+    PipeSecurityMode, current_process_memory_mb,
+};
 use super::watchdog::{install_ctrl_handler, is_ctrl_cancelled};
 
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
@@ -153,7 +157,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let err_marker_path = cfg.logs_dir.join("service_last_error.txt");
     let _ = fs::remove_file(&err_marker_path);
 
-    let audit = AuditLogger::new(&cfg.logs_dir, "run-policy").ok();
+    let audit = AuditLogger::new(&cfg.logs_dir, "run-policy")
+        .ok()
+        .map(Arc::new);
     if let Some(log) = audit.as_ref() {
         log.info(
             "service_host",
@@ -318,10 +324,50 @@ pub(crate) fn start_process_tracker_if_enabled(
     }
 }
 
+fn reload_policy_from_disk(
+    policy_path: &Path,
+    config_path: &Path,
+    bin_dir: &Path,
+    is_scm_service: bool,
+    hot_swap: &PolicyHotSwap,
+) -> Result<(String, String, u64)> {
+    if is_scm_service {
+        let acl = Win32AclGuard;
+        acl.verify_not_user_writable(config_path)?;
+        acl.verify_not_user_writable(policy_path)?;
+    }
+
+    let fresh_app_cfg = if is_scm_service {
+        AppConfig::load_for_service(config_path)
+            .with_context(|| format!("failed to load service config {}", config_path.display()))?
+    } else {
+        AppConfig::load_or_default(config_path)
+            .with_context(|| format!("failed to load config {}", config_path.display()))?
+    };
+
+    let raw = fs::read_to_string(policy_path)
+        .with_context(|| format!("failed to read policy file {}", policy_path.display()))?;
+    let genome: StrategyGenome = serde_json::from_str(&raw)?;
+    if let Err(errs) = genome.validate(Some(bin_dir)) {
+        bail!("policy validation failed: {}", errs.join("; "));
+    }
+
+    let fresh_proc_cfg = build_process_policy_config(&fresh_app_cfg);
+    let compiled = Arc::new(
+        CompiledPolicy::compile(&genome, &fresh_app_cfg.zapret_dir)?
+            .with_process_policy(fresh_proc_cfg)
+            .with_reflex_enabled(fresh_app_cfg.safety.live_reflex),
+    );
+    let strategy_name = compiled.genome_name.clone();
+    let genome_hash = compiled.genome_hash.clone();
+    let generation = hot_swap.swap(compiled);
+    Ok((strategy_name, genome_hash, generation))
+}
+
 fn run_engine_for_service(
     cfg: &ServiceLaunchConfig,
     status_handle: Option<SERVICE_STATUS_HANDLE>,
-    audit: Option<&AuditLogger>,
+    audit: Option<&Arc<AuditLogger>>,
 ) -> Result<()> {
     let is_scm_service = status_handle.is_some();
     let app_cfg = if is_scm_service {
@@ -379,7 +425,9 @@ fn run_engine_for_service(
             .with_process_policy(proc_cfg.clone())
             .with_reflex_enabled(app_cfg.safety.live_reflex),
     );
-    let hot_swap = PolicyHotSwap::new(compiled);
+    let hot_swap = Arc::new(PolicyHotSwap::new(compiled));
+    let live_counters = Arc::new(LiveDesyncCounters::new());
+    let shared_reflex = Arc::new(RwLock::new(LiveReflexTable::default()));
 
     let api = Arc::new(WinDivertApi::load(&dll_path)?);
     let phys_if = app_cfg
@@ -405,8 +453,14 @@ fn run_engine_for_service(
     let session = open_windivert_with_retry(&api, &filter, 6, Duration::from_millis(350))?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    let mut tracker_rt =
-        start_process_tracker_if_enabled(&api, proc_cfg, phys_if, &stop, audit, "run_policy");
+    let mut tracker_rt = start_process_tracker_if_enabled(
+        &api,
+        proc_cfg,
+        phys_if,
+        &stop,
+        audit.map(Arc::as_ref),
+        "run_policy",
+    );
     if let Some(handle) = status_handle {
         if let Ok(mut guard) = ACTIVE_CONTROL.lock() {
             *guard = Some(ActiveServiceControl {
@@ -452,15 +506,127 @@ fn run_engine_for_service(
         );
     }
 
-    let loop_res = api.run_loop_with_processes(
+    let started_at = Instant::now();
+    let cpu_sampler = Arc::new(CpuPercentSampler::new());
+    let ipc_stop = Arc::new(AtomicBool::new(false));
+    let ipc_handler = {
+        let hot_swap = Arc::clone(&hot_swap);
+        let live_counters = Arc::clone(&live_counters);
+        let policy_path = cfg.policy_path.clone();
+        let config_path = cfg.config_path.clone();
+        let bin_dir = bin_dir.clone();
+        let audit = audit.cloned();
+        let cpu_sampler = Arc::clone(&cpu_sampler);
+        let engine_stop = Arc::clone(&stop);
+
+        Arc::new(move |req: IpcRequest| match req {
+            IpcRequest::Ping => IpcResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+            },
+            IpcRequest::GetStats => {
+                let policy = hot_swap.snapshot();
+                let (memory_rss_mb, memory_private_mb) = current_process_memory_mb();
+                IpcResponse::Stats(LiveServiceStats {
+                    pid: std::process::id(),
+                    uptime_secs: started_at.elapsed().as_secs(),
+                    strategy_name: policy.genome_name.clone(),
+                    genome_hash: policy.genome_hash.clone(),
+                    policy_generation: hot_swap.generation(),
+                    memory_rss_mb,
+                    memory_private_mb,
+                    cpu_percent: cpu_sampler.sample(),
+                    stats: live_counters.snapshot(),
+                })
+            }
+            IpcRequest::GetStatus => {
+                let policy = hot_swap.snapshot();
+                IpcResponse::Status {
+                    running: !engine_stop.load(Ordering::Acquire),
+                    mode: if is_scm_service { "scm" } else { "console" }.to_string(),
+                    strategy_name: policy.genome_name.clone(),
+                    genome_hash: policy.genome_hash.clone(),
+                    uptime_secs: started_at.elapsed().as_secs(),
+                }
+            }
+            IpcRequest::ReloadLists => {
+                match reload_policy_from_disk(
+                    &policy_path,
+                    &config_path,
+                    &bin_dir,
+                    is_scm_service,
+                    &hot_swap,
+                ) {
+                    Ok((strategy_name, genome_hash, generation)) => {
+                        let reloaded_at_unix = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        if let Some(log) = audit.as_ref() {
+                            log.info(
+                                "ipc_pipe",
+                                &format!(
+                                    "policy_reloaded strategy={strategy_name} hash={genome_hash} generation={generation}"
+                                ),
+                            );
+                        }
+                        IpcResponse::Reloaded {
+                            strategy_name,
+                            genome_hash,
+                            generation,
+                            reloaded_at_unix,
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(log) = audit.as_ref() {
+                            log.warn("ipc_pipe", &format!("policy_reload_failed: {err:#}"));
+                        }
+                        IpcResponse::Error {
+                            message: format!("{err:#}"),
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let mut ipc_server = match IpcPipeServer::spawn(
+        CONTROL_PIPE_NAME,
+        PipeSecurityMode::AdminOnly,
+        ipc_stop,
+        ipc_handler,
+    ) {
+        Ok(srv) => {
+            if let Some(log) = audit {
+                log.info("ipc_pipe", &format!("listening pipe={CONTROL_PIPE_NAME}"));
+            }
+            Some(srv)
+        }
+        Err(err) => {
+            if let Some(log) = audit {
+                log.warn(
+                    "ipc_pipe",
+                    &format!("ipc_pipe_unavailable pipe={CONTROL_PIPE_NAME} err={err:#}"),
+                );
+            }
+            None
+        }
+    };
+
+    let loop_res = api.run_loop_with_telemetry(
         session.handle(),
         &stop,
         &hot_swap,
         tracker_rt.as_ref().map(|rt| &rt.map),
+        Some(&shared_reflex),
+        Some(&live_counters),
     );
     stop.store(true, Ordering::SeqCst);
+    if let Some(srv) = ipc_server.as_mut() {
+        srv.shutdown_and_join();
+    }
     if let Some(rt) = tracker_rt.as_mut() {
-        rt.shutdown_and_join(audit, "run_policy");
+        rt.shutdown_and_join(audit.map(Arc::as_ref), "run_policy");
     }
 
     if status_handle.is_some()
@@ -538,7 +704,7 @@ pub fn run_policy_service(
 
     let err = std::io::Error::last_os_error();
     if err.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) {
-        let audit = AuditLogger::new(&launch.logs_dir, "run-policy")?;
+        let audit = Arc::new(AuditLogger::new(&launch.logs_dir, "run-policy")?);
         println!(
             "ZeroDPI run-policy started in console mode (not under Windows SCM). Press Ctrl+C to stop."
         );
@@ -575,5 +741,48 @@ mod tests {
             Path::new(r"C:\ZeroDPI\config.yaml"),
         );
         assert_eq!(abs_logs, PathBuf::from(r"C:\Custom\Logs"));
+    }
+
+    #[test]
+    fn test_reload_policy_from_disk_recompiles_lists_and_bumps_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zapret_dir = dir.path().join("zapret");
+        let bin_dir = zapret_dir.join("bin");
+        let lists_dir = zapret_dir.join("lists");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lists_dir).unwrap();
+        fs::write(bin_dir.join("WinDivert.dll"), b"stub").unwrap();
+
+        let cfg_path = dir.path().join("config.yaml");
+        let app_cfg = AppConfig {
+            zapret_dir: zapret_dir.clone(),
+            ..AppConfig::default()
+        };
+        app_cfg.save_yaml_atomic(&cfg_path).unwrap();
+
+        let genome = zerodpi_engine::builtin_fallback_seeds(&[])
+            .into_iter()
+            .next()
+            .expect("fallback seed");
+        let policy_path = dir.path().join("active_policy.json");
+        fs::write(&policy_path, serde_json::to_vec_pretty(&genome).unwrap()).unwrap();
+
+        let list_general = lists_dir.join("list-general.txt");
+        fs::write(&list_general, "example-before.com\n").unwrap();
+
+        let initial = Arc::new(CompiledPolicy::compile(&genome, &zapret_dir).unwrap());
+        let hot_swap = PolicyHotSwap::new(initial);
+        assert!(!hot_swap.snapshot().is_host_included("example-after.com"));
+        assert_eq!(hot_swap.generation(), 1);
+
+        fs::write(&list_general, "example-before.com\nexample-after.com\n").unwrap();
+        let (name, hash, generation) =
+            reload_policy_from_disk(&policy_path, &cfg_path, &bin_dir, false, &hot_swap)
+                .expect("reload_policy_from_disk");
+
+        assert_eq!(name, genome.name);
+        assert!(!hash.is_empty());
+        assert_eq!(generation, 2);
+        assert!(hot_swap.snapshot().is_host_included("example-after.com"));
     }
 }

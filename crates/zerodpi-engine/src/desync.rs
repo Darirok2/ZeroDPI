@@ -2,6 +2,9 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 use crate::conntrack::{ConntrackState, ConntrackTable, compute_autottl, is_likely_spoofed_rst};
 use crate::genome::{BranchKind, DesyncAction, FoolingMode, IpIdMode, SplitPos};
@@ -24,7 +27,7 @@ use crate::reflex::{
 };
 use crate::windivert::RIOT_GAME_UDP_PORTS;
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesyncStats {
     pub packets_seen: u64,
     pub packets_passed: u64,
@@ -45,6 +48,99 @@ pub struct DesyncStats {
     pub reflex_protected_skips: u64,
     pub recv_errors: u64,
     pub send_errors: u64,
+}
+
+/// Lock-free atomic mirror of [`DesyncStats`] updated at the end of each packet batch
+/// for zero-contention live telemetry reads.
+#[derive(Debug, Default)]
+pub struct LiveDesyncCounters {
+    pub packets_seen: AtomicU64,
+    pub packets_passed: AtomicU64,
+    pub packets_desynced: AtomicU64,
+    pub ipv6_packets_desynced: AtomicU64,
+    pub subnet_autottl_hits: AtomicU64,
+    pub packets_emitted: AtomicU64,
+    pub fake_rsts_dropped: AtomicU64,
+    pub wssize_clamped: AtomicU64,
+    pub youtube_ws_clamped: AtomicU64,
+    pub stream_anti16kb_applied: AtomicU64,
+    pub quic_desynced: AtomicU64,
+    pub discord_voice_desynced: AtomicU64,
+    pub process_excluded: AtomicU64,
+    pub discord_process_udp_desynced: AtomicU64,
+    pub reflex_promoted_hosts: AtomicU64,
+    pub reflex_hits: AtomicU64,
+    pub reflex_protected_skips: AtomicU64,
+    pub recv_errors: AtomicU64,
+    pub send_errors: AtomicU64,
+}
+
+impl LiveDesyncCounters {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sync_from(&self, stats: &DesyncStats) {
+        self.packets_seen
+            .store(stats.packets_seen, Ordering::Relaxed);
+        self.packets_passed
+            .store(stats.packets_passed, Ordering::Relaxed);
+        self.packets_desynced
+            .store(stats.packets_desynced, Ordering::Relaxed);
+        self.ipv6_packets_desynced
+            .store(stats.ipv6_packets_desynced, Ordering::Relaxed);
+        self.subnet_autottl_hits
+            .store(stats.subnet_autottl_hits, Ordering::Relaxed);
+        self.packets_emitted
+            .store(stats.packets_emitted, Ordering::Relaxed);
+        self.fake_rsts_dropped
+            .store(stats.fake_rsts_dropped, Ordering::Relaxed);
+        self.wssize_clamped
+            .store(stats.wssize_clamped, Ordering::Relaxed);
+        self.youtube_ws_clamped
+            .store(stats.youtube_ws_clamped, Ordering::Relaxed);
+        self.stream_anti16kb_applied
+            .store(stats.stream_anti16kb_applied, Ordering::Relaxed);
+        self.quic_desynced
+            .store(stats.quic_desynced, Ordering::Relaxed);
+        self.discord_voice_desynced
+            .store(stats.discord_voice_desynced, Ordering::Relaxed);
+        self.process_excluded
+            .store(stats.process_excluded, Ordering::Relaxed);
+        self.discord_process_udp_desynced
+            .store(stats.discord_process_udp_desynced, Ordering::Relaxed);
+        self.reflex_promoted_hosts
+            .store(stats.reflex_promoted_hosts, Ordering::Relaxed);
+        self.reflex_hits.store(stats.reflex_hits, Ordering::Relaxed);
+        self.reflex_protected_skips
+            .store(stats.reflex_protected_skips, Ordering::Relaxed);
+        self.recv_errors.store(stats.recv_errors, Ordering::Relaxed);
+        self.send_errors.store(stats.send_errors, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> DesyncStats {
+        DesyncStats {
+            packets_seen: self.packets_seen.load(Ordering::Relaxed),
+            packets_passed: self.packets_passed.load(Ordering::Relaxed),
+            packets_desynced: self.packets_desynced.load(Ordering::Relaxed),
+            ipv6_packets_desynced: self.ipv6_packets_desynced.load(Ordering::Relaxed),
+            subnet_autottl_hits: self.subnet_autottl_hits.load(Ordering::Relaxed),
+            packets_emitted: self.packets_emitted.load(Ordering::Relaxed),
+            fake_rsts_dropped: self.fake_rsts_dropped.load(Ordering::Relaxed),
+            wssize_clamped: self.wssize_clamped.load(Ordering::Relaxed),
+            youtube_ws_clamped: self.youtube_ws_clamped.load(Ordering::Relaxed),
+            stream_anti16kb_applied: self.stream_anti16kb_applied.load(Ordering::Relaxed),
+            quic_desynced: self.quic_desynced.load(Ordering::Relaxed),
+            discord_voice_desynced: self.discord_voice_desynced.load(Ordering::Relaxed),
+            process_excluded: self.process_excluded.load(Ordering::Relaxed),
+            discord_process_udp_desynced: self.discord_process_udp_desynced.load(Ordering::Relaxed),
+            reflex_promoted_hosts: self.reflex_promoted_hosts.load(Ordering::Relaxed),
+            reflex_hits: self.reflex_hits.load(Ordering::Relaxed),
+            reflex_protected_skips: self.reflex_protected_skips.load(Ordering::Relaxed),
+            recv_errors: self.recv_errors.load(Ordering::Relaxed),
+            send_errors: self.send_errors.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1603,5 +1699,40 @@ mod tests {
             PacketAction::Pass
         );
         assert_eq!(stats.reflex_promoted_hosts, 0);
+    }
+
+    #[test]
+    fn test_live_desync_counters_sync_and_serde() {
+        let counters = LiveDesyncCounters::new();
+        assert_eq!(counters.snapshot(), DesyncStats::default());
+
+        let expected = DesyncStats {
+            packets_seen: 101,
+            packets_passed: 50,
+            packets_desynced: 42,
+            ipv6_packets_desynced: 7,
+            subnet_autottl_hits: 3,
+            packets_emitted: 84,
+            fake_rsts_dropped: 5,
+            wssize_clamped: 11,
+            youtube_ws_clamped: 2,
+            stream_anti16kb_applied: 6,
+            quic_desynced: 9,
+            discord_voice_desynced: 4,
+            process_excluded: 8,
+            discord_process_udp_desynced: 1,
+            reflex_promoted_hosts: 12,
+            reflex_hits: 15,
+            reflex_protected_skips: 3,
+            recv_errors: 1,
+            send_errors: 2,
+        };
+        counters.sync_from(&expected);
+        let snap = counters.snapshot();
+        assert_eq!(snap, expected);
+
+        let json = serde_json::to_string(&snap).expect("serialize DesyncStats");
+        let parsed: DesyncStats = serde_json::from_str(&json).expect("deserialize DesyncStats");
+        assert_eq!(parsed, expected);
     }
 }

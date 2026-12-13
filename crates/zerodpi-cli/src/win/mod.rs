@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod ipc_pipe;
 pub mod job;
 pub mod net_watch;
 pub mod process;

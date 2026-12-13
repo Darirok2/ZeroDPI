@@ -128,7 +128,8 @@ pub fn verify_windivert_integrity(dll_path: &Path) -> Result<PathBuf> {
 
 use crate::conntrack::ConntrackTable;
 use crate::desync::{
-    DesyncStats, PacketAction, process_packet_with_process, process_packet_with_reflex,
+    DesyncStats, LiveDesyncCounters, PacketAction, process_packet_with_process,
+    process_packet_with_reflex,
 };
 use crate::packet::{IPPROTO_TCP, IPPROTO_UDP};
 use crate::policy::{LocalPolicyCache, PolicyHotSwap};
@@ -707,6 +708,21 @@ impl WinDivertApi {
         process_map: Option<&Arc<ProcessSocketMap>>,
         reflex: Option<&Arc<RwLock<LiveReflexTable>>>,
     ) -> Result<DesyncStats> {
+        self.run_loop_with_telemetry(handle, stop, hot_swap, process_map, reflex, None)
+    }
+
+    /// Runs the batched WinDivert packet loop with optional per-process classification,
+    /// shared `LiveReflexTable` context, and lock-free `LiveDesyncCounters` telemetry sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_loop_with_telemetry(
+        &self,
+        handle: isize,
+        stop: &AtomicBool,
+        hot_swap: &PolicyHotSwap,
+        process_map: Option<&Arc<ProcessSocketMap>>,
+        reflex: Option<&Arc<RwLock<LiveReflexTable>>>,
+        live_stats: Option<&Arc<LiveDesyncCounters>>,
+    ) -> Result<DesyncStats> {
         const ERROR_NO_DATA: i32 = 232;
         const ERROR_OPERATION_ABORTED: i32 = 995;
         const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
@@ -876,6 +892,13 @@ impl WinDivertApi {
             if !pass_addrs.is_empty() && !self.send_batch(handle, &pass_buf, &pass_addrs) {
                 stats.send_errors += 1;
             }
+            if let Some(counters) = live_stats {
+                counters.sync_from(&stats);
+            }
+        }
+
+        if let Some(counters) = live_stats {
+            counters.sync_from(&stats);
         }
 
         Ok(stats)

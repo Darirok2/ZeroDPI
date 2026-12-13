@@ -26,6 +26,8 @@ fitness:
 safety:
   game_filter_locked_port: 12
   auto_apply: false
+  process_bypass: true
+  discord_any_udp_port: true
   blocked_game_processes:
     - "VALORANT-Win64-Shipping.exe"
     - "RiotClientServices.exe"

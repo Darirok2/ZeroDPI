@@ -1173,6 +1173,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "zerodpi-core",
  "zerodpi-engine",
+ "zerodpi-tgproxy",
 ]
 
 [[package]]
@@ -1208,6 +1209,21 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "zerodpi-tgproxy"
+version = "0.4.2"
+dependencies = [
+ "bytes",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

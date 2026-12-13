@@ -20,12 +20,12 @@ use progress::{
     status_step_done,
 };
 use zerodpi_core::{
-    AppConfig, AuditLogger, CacheStore, DomainReport, DryRunEvaluator, EvalSource,
+    AppConfig, AuditLogger, CacheStore, DomainReport, DpiFingerprint, DryRunEvaluator, EvalSource,
     EvolutionProgressEvent, EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict,
     ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig,
     append_local_youtube_ggc_targets, current_memory_stats, detect_isp_key_for_config,
-    generate_html_report, run_evolution_with_progress, run_evolution_with_seeds,
-    run_scan_with_progress,
+    generate_html_report, probe_dpi_fingerprint, probe_evaluator_fooling,
+    run_evolution_with_progress, run_evolution_with_seeds, run_scan_with_progress,
 };
 use zerodpi_engine::conntrack::ConntrackTable;
 use zerodpi_engine::desync::{DesyncStats, PacketAction, process_packet};
@@ -33,8 +33,14 @@ use zerodpi_engine::packet::{
     IPPROTO_TCP, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN, recalc_ipv4_checksum, recalc_tcp_checksum,
 };
 use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
-use zerodpi_engine::windivert::{WinDivertApi, build_safe_filter, detect_physical_if_index};
+use zerodpi_engine::windivert::{
+    WinDivertApi, build_socket_tracker_filter, detect_physical_if_index,
+};
 use zerodpi_engine::{BranchKind, DesyncAction, StrategyGenome, import_zapret_seeds};
+use zerodpi_tgproxy::{
+    DcStatus, TgProxyConfig, TgProxyStats, build_tg_socks_links, check_all_telegram_dcs,
+    run_tg_proxy,
+};
 
 use backup::{create_backup, execute_rollback, restore_original_zapret_config_only};
 use watcher::{WatchOptions, parse_duration_str, run_watch_loop};
@@ -46,7 +52,9 @@ use win::scm::{
     start_service, stop_service,
 };
 use win::service_host::{
-    open_windivert_with_retry, resolve_service_logs_dir, run_policy_service, strip_verbatim_prefix,
+    build_configured_network_filter, build_process_policy_config, open_windivert_with_retry,
+    resolve_service_logs_dir, run_policy_service, start_process_tracker_if_enabled,
+    strip_verbatim_prefix,
 };
 use win::watchdog::{ServicePauseGuard, is_ctrl_cancelled, run_watchdog_mode};
 
@@ -289,6 +297,30 @@ enum Commands {
         #[arg(long)]
         no_update_check: bool,
     },
+    /// Run built-in local SOCKS5 -> Telegram WebSocket proxy (zero WinDivert, unprivileged)
+    TgProxy {
+        #[arg(long, default_value = "127.0.0.1:1080")]
+        listen: String,
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        check_dcs: bool,
+        #[arg(long)]
+        no_split: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Active unprivileged DPI fingerprinting (~5s pre-evolution probe)
+    Fingerprint {
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long, default_value = "targets.yaml")]
+        targets: PathBuf,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
         #[arg(long)]
@@ -467,6 +499,8 @@ async fn main() -> Result<()> {
         Commands::Watch { .. } => "watch",
         Commands::Report { .. } => "report",
         Commands::Wizard { .. } => "wizard",
+        Commands::TgProxy { .. } => "tg-proxy",
+        Commands::Fingerprint { .. } => "fingerprint",
         Commands::Watchdog { .. } => "watchdog",
     };
 
@@ -1031,6 +1065,25 @@ async fn main() -> Result<()> {
                 return Err(err);
             }
         }
+        Commands::TgProxy {
+            listen,
+            relay,
+            check_dcs,
+            no_split,
+            json,
+        } => {
+            run_tg_proxy_cli(&listen, relay, check_dcs, !no_split, json, &audit).await?;
+        }
+        Commands::Fingerprint {
+            config,
+            targets,
+            timeout_ms,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            let targets_cfg = TargetsConfig::load_or_default(&targets)?;
+            run_fingerprint_cli(&app_cfg, &targets_cfg, timeout_ms, json, &audit).await?;
+        }
         Commands::CheckUpdate { json } => {
             let st = updater::check_for_updates(Duration::from_secs(6)).await;
             match &st {
@@ -1310,16 +1363,17 @@ pub(crate) async fn run_live_evolution(
         status_inline_step("[2/4] Загрузка WinDivert.dll и компиляция фильтра...");
     }
 
+    let proc_cfg = build_process_policy_config(app_cfg);
     let lib = import_zapret_seeds(&app_cfg.zapret_dir)?;
     let initial_genome = lib
         .genomes
         .first()
         .context("no seed genomes available")?
         .clone();
-    let initial_compiled = Arc::new(CompiledPolicy::compile(
-        &initial_genome,
-        &app_cfg.zapret_dir,
-    )?);
+    let initial_compiled = Arc::new(
+        CompiledPolicy::compile(&initial_genome, &app_cfg.zapret_dir)?
+            .with_process_policy(proc_cfg.clone()),
+    );
     let hot_swap = Arc::new(PolicyHotSwap::new(initial_compiled));
 
     let dll_path = find_windivert_dll(app_cfg)?;
@@ -1328,8 +1382,12 @@ pub(crate) async fn run_live_evolution(
         .probe
         .direct_if_index
         .or_else(detect_physical_if_index);
-    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+    let filter = build_configured_network_filter(app_cfg, phys_if);
     api.compile_filter_dry_run(&filter)?;
+    if app_cfg.safety.process_bypass {
+        let tracker_filter = build_socket_tracker_filter(phys_if);
+        let _ = api.compile_filter_dry_run(&tracker_filter);
+    }
     if !json {
         status_step_done("OK");
         status_inline_step("[3/4] Запуск сторожа (__watchdog) и пауза активной службы...");
@@ -1340,22 +1398,75 @@ pub(crate) async fn run_live_evolution(
         Some(audit),
     )?;
     std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let fp_targets = extract_fingerprint_targets(targets);
+    let mut fp: Option<DpiFingerprint> = if app_cfg.evolution.fingerprint.is_some() {
+        app_cfg.evolution.fingerprint.clone()
+    } else if !fp_targets.is_empty() {
+        if !json {
+            status_step_done("OK");
+            status_inline_step("[DPI] Активный фингерпринтинг линии (до 5 сек)...");
+        }
+        let measured = probe_dpi_fingerprint(&fp_targets, Duration::from_secs(5)).await;
+        audit.info(
+            "fingerprint",
+            &format!(
+                "type={:?} hop={:?} fake_ttl={:?} direct_blocked={} split_passes={} ms={}",
+                measured.dpi_type,
+                measured.estimated_hop_distance,
+                measured.recommended_fake_ttl,
+                measured.blocks_direct_client_hello,
+                measured.client_split_passes,
+                measured.probe_duration_ms
+            ),
+        );
+        if !json {
+            status_step_done(&format!(
+                "{:?} (hop={:?}, ttl={:?}, split_ok={})",
+                measured.dpi_type,
+                measured.estimated_hop_distance,
+                measured.recommended_fake_ttl,
+                measured.client_split_passes
+            ));
+        }
+        Some(measured)
+    } else {
+        None
+    };
+
     let session =
         open_windivert_with_retry(&api, &filter, 6, std::time::Duration::from_millis(350))?;
     if !json {
-        status_step_done("OK");
+        if fp.is_none() {
+            status_step_done("OK");
+        }
         status_line(
             "[4/4] Старт подбора стратегий (Ctrl+C — безопасно остановить и вернуть службы)...",
         );
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut tracker_rt = start_process_tracker_if_enabled(
+        &api,
+        proc_cfg,
+        phys_if,
+        &stop_flag,
+        Some(audit),
+        "evolve",
+    );
     let worker_stop = stop_flag.clone();
     let worker_api = api.clone();
     let worker_handle = session.handle();
     let worker_swap = hot_swap.clone();
-    let worker =
-        std::thread::spawn(move || worker_api.run_loop(worker_handle, &worker_stop, &worker_swap));
+    let worker_pmap = tracker_rt.as_ref().map(|rt| rt.map.clone());
+    let worker = std::thread::spawn(move || {
+        worker_api.run_loop_with_processes(
+            worker_handle,
+            &worker_stop,
+            &worker_swap,
+            worker_pmap.as_ref(),
+        )
+    });
 
     let isp_key = detect_isp_key_for_config(&app_cfg.storage, isp_override).await;
     let warm_seeds = if !no_hub_report {
@@ -1379,9 +1490,29 @@ pub(crate) async fn run_live_evolution(
         show_progress: !json,
     };
 
+    if let Some(fp_ref) = fp.as_mut()
+        && fp_ref.blocks_direct_client_hello
+        && fp_ref.preferred_fooling.is_none()
+    {
+        let confirmed =
+            probe_evaluator_fooling(&mut eval, &initial_genome, fp_ref.recommended_fake_ttl).await;
+        if !confirmed.is_empty() {
+            audit.info(
+                "fingerprint",
+                &format!("confirmed_fooling={}", confirmed.join(",")),
+            );
+            fp_ref.preferred_fooling = Some(confirmed);
+        }
+    }
+
+    let mut cfg_for_evo = app_cfg.clone();
+    if let Some(fp_final) = fp {
+        cfg_for_evo.evolution.fingerprint = Some(fp_final);
+    }
+
     let res = if json {
         run_evolution_with_seeds(
-            app_cfg,
+            &cfg_for_evo,
             targets,
             store,
             &mut eval,
@@ -1398,7 +1529,7 @@ pub(crate) async fn run_live_evolution(
         let mut printer = EvolutionProgressPrinter::new(Some(current_label));
         let mut cb = |ev: EvolutionProgressEvent<'_>| printer.on_event(ev);
         run_evolution_with_seeds(
-            app_cfg,
+            &cfg_for_evo,
             targets,
             store,
             &mut eval,
@@ -1418,6 +1549,9 @@ pub(crate) async fn run_live_evolution(
     }
     stop_flag.store(true, Ordering::SeqCst);
     session.shutdown();
+    if let Some(rt) = tracker_rt.as_mut() {
+        rt.shutdown_and_join(Some(audit), "evolve");
+    }
     if let Ok(Err(err)) = worker.join() {
         audit.error("evolve", &format!("windivert_worker_error={err:#}"));
     }
@@ -1545,7 +1679,7 @@ pub(crate) async fn run_apply_command(
         .probe
         .direct_if_index
         .or_else(detect_physical_if_index);
-    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+    let filter = build_configured_network_filter(app_cfg, phys_if);
     if let Ok(dll_path) = find_windivert_dll(app_cfg) {
         let api = WinDivertApi::load(&dll_path)?;
         api.compile_filter_dry_run(&filter)?;
@@ -1898,7 +2032,7 @@ fn run_engine_check(
         .probe
         .direct_if_index
         .or_else(detect_physical_if_index);
-    let filter_str = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+    let filter_str = build_configured_network_filter(app_cfg, phys_if);
 
     if let Ok(dll_path) = find_windivert_dll(app_cfg) {
         let api = WinDivertApi::load(&dll_path)?;
@@ -2375,7 +2509,7 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
                     .probe
                     .direct_if_index
                     .or_else(detect_physical_if_index);
-                let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+                let filter = build_configured_network_filter(app_cfg, phys_if);
                 match api.compile_filter_dry_run(&filter) {
                     Ok(_) => println!(
                         "[OK]   WinDivert.dll ({}) + фильтр скомпилирован",
@@ -2484,6 +2618,207 @@ pub(crate) fn run_export_tunnel_command(
         );
     } else {
         println!("{content}");
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_fingerprint_targets(targets: &[TargetSpec]) -> Vec<(&str, u16)> {
+    let mut out = Vec::new();
+    for t in targets {
+        if !t.host.is_empty()
+            && (t.tls12 || t.tls13)
+            && !out.iter().any(|(h, _)| *h == t.host.as_str())
+        {
+            out.push((t.host.as_str(), t.port));
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn print_dc_probe_table(results: &[zerodpi_tgproxy::DcProbeResult]) {
+    println!("Проверка доступности Telegram WebSocket DC1-DC5 (kws1..kws5.web.telegram.org):");
+    for r in results {
+        let label = match r.status {
+            DcStatus::DirectOk => "Direct OK",
+            DcStatus::SplitBypassOk => "Split OK (нужен tls-split)",
+            DcStatus::RelayRequired => "Relay OK (через --relay)",
+            DcStatus::Blocked => "Blocked (RST/reject)",
+            DcStatus::Timeout => "Timeout",
+            DcStatus::Error => "DNS/Network Error",
+        };
+        println!(
+            "  DC{} ({:<24}): tcp={:?}ms ws={:?}ms split={:?}ms relay={:?}ms => {}",
+            r.dc, r.ws_host, r.direct_tcp_ms, r.direct_ws_ms, r.split_ws_ms, r.relay_ws_ms, label
+        );
+    }
+}
+
+async fn run_tg_proxy_cli(
+    listen: &str,
+    relay: Option<String>,
+    check_dcs: bool,
+    split_client_hello: bool,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    if check_dcs {
+        let probe_res = check_all_telegram_dcs(4000, relay.as_deref()).await;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&probe_res)?);
+            return Ok(());
+        }
+        print_dc_probe_table(&probe_res);
+    }
+
+    let bind_addr: std::net::SocketAddr = listen
+        .parse()
+        .with_context(|| format!("некорректный адрес --listen '{listen}'"))?;
+    let (tg_link, https_link) = build_tg_socks_links(bind_addr);
+    let config = TgProxyConfig {
+        bind_addr,
+        split_client_hello,
+        relay_url: relay.clone(),
+        ..TgProxyConfig::default()
+    };
+    let stats = Arc::new(TgProxyStats::default());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "listen": bind_addr.to_string(),
+                "tg_link": tg_link,
+                "https_link": https_link,
+                "split_client_hello": split_client_hello,
+                "relay": relay,
+            }))?
+        );
+    } else {
+        println!("========================================================================");
+        println!("  ZeroDPI Telegram WebSocket Proxy (чистый Rust, без WinDivert)");
+        println!("  SOCKS5 адрес : {bind_addr}");
+        println!(
+            "  TLS Split    : {}",
+            if split_client_hello {
+                "ВКЛ"
+            } else {
+                "ВЫКЛ"
+            }
+        );
+        if let Some(ref r) = relay {
+            println!("  Relay URL    : {r}");
+        }
+        println!("  Ссылка в TG  : {tg_link}");
+        println!("  Браузер TG   : {https_link}");
+        println!("  Нажмите Ctrl+C для остановки...");
+        println!("========================================================================");
+    }
+
+    audit.info(
+        "tg-proxy",
+        &format!("started listen={bind_addr} split={split_client_hello}"),
+    );
+
+    let proxy_handle = tokio::spawn({
+        let stats = stats.clone();
+        async move { run_tg_proxy(config, stats, rx).await }
+    });
+
+    tokio::signal::ctrl_c().await?;
+    let _ = tx.send(true);
+    match proxy_handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(join_err) => bail!("tg-proxy task failed: {join_err}"),
+    }
+
+    let snap = stats.snapshot();
+    audit.info(
+        "tg-proxy",
+        &format!(
+            "stopped total_conn={} tg_ws={} direct={} tx={} rx={} ws_err={}",
+            snap.total_connections,
+            snap.tg_ws_tunneled,
+            snap.direct_passthrough,
+            snap.bytes_tx,
+            snap.bytes_rx,
+            snap.ws_errors
+        ),
+    );
+    if !json {
+        println!(
+            "\nTelegram WS Proxy остановлен (всего={}, ws={}, direct={}, tx={}B, rx={}B).",
+            snap.total_connections,
+            snap.tg_ws_tunneled,
+            snap.direct_passthrough,
+            snap.bytes_tx,
+            snap.bytes_rx
+        );
+    }
+    Ok(())
+}
+
+async fn run_fingerprint_cli(
+    app_cfg: &AppConfig,
+    targets_cfg: &TargetsConfig,
+    timeout_ms: u64,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let mut resolved = targets_cfg.resolved_targets(&app_cfg.zapret_dir);
+    append_local_youtube_ggc_targets(&mut resolved, app_cfg, Some(audit)).await;
+    let fp_targets = extract_fingerprint_targets(&resolved);
+    let probe_targets: Vec<(&str, u16)> = if fp_targets.is_empty() {
+        vec![("www.youtube.com", 443), ("discord.com", 443)]
+    } else {
+        fp_targets
+    };
+    let fp =
+        probe_dpi_fingerprint(&probe_targets, Duration::from_millis(timeout_ms.max(500))).await;
+
+    audit.info(
+        "fingerprint",
+        &format!(
+            "type={:?} hop={:?} fake_ttl={:?} direct_blocked={} split_ok={} ms={}",
+            fp.dpi_type,
+            fp.estimated_hop_distance,
+            fp.recommended_fake_ttl,
+            fp.blocks_direct_client_hello,
+            fp.client_split_passes,
+            fp.probe_duration_ms
+        ),
+    );
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&fp)?);
+    } else {
+        println!("Активный DPI-фингерпринт ({} мс):", fp.probe_duration_ms);
+        println!("  Тип DPI           : {:?}", fp.dpi_type);
+        println!(
+            "  Дистанция (хопов) : {}",
+            fp.estimated_hop_distance
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "не определена".to_string())
+        );
+        println!(
+            "  Реком. fake_ttl   : {}",
+            fp.recommended_fake_ttl
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "нет".to_string())
+        );
+        println!("  Блок прямого CH   : {}", fp.blocks_direct_client_hello);
+        println!("  Split CH проходит : {}", fp.client_split_passes);
+        println!(
+            "  Реком. split      : {}",
+            fp.recommended_split.as_deref().unwrap_or("-")
+        );
+        if !fp.notes.is_empty() {
+            println!("  Заметки           : {}", fp.notes.join("; "));
+        }
     }
     Ok(())
 }

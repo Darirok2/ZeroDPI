@@ -186,6 +186,10 @@ pub struct SafetyConfig {
     pub auto_apply: bool,
     #[serde(default)]
     pub blocked_game_processes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub process_bypass: bool,
+    #[serde(default = "default_true")]
+    pub discord_any_udp_port: bool,
 }
 
 impl Default for SafetyConfig {
@@ -204,6 +208,8 @@ impl Default for SafetyConfig {
                 "vgc.exe".to_string(),
                 "vgtray.exe".to_string(),
             ],
+            process_bypass: true,
+            discord_any_udp_port: true,
         }
     }
 }

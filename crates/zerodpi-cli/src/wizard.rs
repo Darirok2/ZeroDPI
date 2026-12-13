@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -15,6 +16,9 @@ use zerodpi_core::{
     run_scan_with_progress, set_hub_auto_report,
 };
 use zerodpi_engine::{StrategyGenome, import_zapret_seeds};
+use zerodpi_tgproxy::{
+    TgProxyConfig, TgProxyStats, build_tg_socks_links, check_all_telegram_dcs, run_tg_proxy,
+};
 
 use crate::backup::{
     create_backup, execute_rollback, find_latest_original_zapret_backup, list_backups,
@@ -33,9 +37,9 @@ use crate::win::scm::{
     service_exists, set_service_start_type, start_type_label_ru, stop_service,
 };
 use crate::{
-    clean_domain_and_port, current_active_strategy_pair, print_evolution_summary,
-    print_scan_report, run_apply_command, run_doctor_command, run_export_tunnel_command,
-    run_live_evolution, run_test_domain_command,
+    clean_domain_and_port, current_active_strategy_pair, print_dc_probe_table,
+    print_evolution_summary, print_scan_report, run_apply_command, run_doctor_command,
+    run_export_tunnel_command, run_live_evolution, run_test_domain_command,
 };
 
 pub async fn run_wizard(
@@ -91,7 +95,7 @@ pub async fn run_wizard(
         print_status_banner(&app_cfg, Path::new("backups"), update_status.as_ref());
         print_menu(app_cfg.hub.auto_report);
 
-        let input = prompt_line("Выберите действие [0-9, I, D, U]: ")?;
+        let input = prompt_line("Выберите действие [0-9, I, D, T, U]: ")?;
         if is_import_shortcut(&input) {
             audit.info("wizard", "menu_choice=import");
             if let Err(err) = handle_import_share_code(&app_cfg, audit).await {
@@ -105,6 +109,14 @@ pub async fn run_wizard(
             if let Err(err) = handle_tools_submenu(&app_cfg, audit).await {
                 audit.error("wizard", &format!("tools_err: {err:#}"));
                 eprintln!("\n[Ошибка] {err:#}");
+            }
+            continue;
+        }
+        if is_tgproxy_shortcut(&input) {
+            audit.info("wizard", "menu_choice=tg_proxy");
+            if let Err(err) = handle_tgproxy_submenu(audit).await {
+                audit.error("wizard", &format!("tgproxy_err: {err:#}"));
+                eprintln!("\n[Ошибка Telegram WS-Proxy] {err:#}");
             }
             continue;
         }
@@ -166,7 +178,7 @@ pub async fn run_wizard(
             continue;
         }
         let Some(choice) = parse_menu_choice(&input) else {
-            println!("Неизвестный пункт '{input}'. Введите 0-9, I, D или U.");
+            println!("Неизвестный пункт '{input}'. Введите 0-9, I, D, T или U.");
             continue;
         };
 
@@ -472,6 +484,7 @@ fn print_menu(auto_report: bool) {
     );
     println!("  [I] Импортировать стратегию от друга / с сайта (zdpi1:...)");
     println!("  [D] Инструменты: Doctor, тест сайта, свои списки, экспорт в Happ");
+    println!("  [T] Telegram WS-Proxy (встроенный SOCKS5 -> WebSocket без прав админа)");
     println!("  [U] Проверить обновления / открыть страницу скачивания");
     println!("  [0] Выход");
     println!("------------------------------------------------------------------------");
@@ -1032,6 +1045,118 @@ pub fn is_tools_shortcut(input: &str) -> bool {
     matches!(input.trim(), "d" | "D" | "в" | "В")
 }
 
+pub fn is_tgproxy_shortcut(input: &str) -> bool {
+    matches!(input.trim(), "t" | "T" | "е" | "Е")
+}
+
+async fn start_interactive_tg_proxy(
+    bind_str: &str,
+    relay_url: Option<String>,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let bind_addr: std::net::SocketAddr = bind_str
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Некорректный адрес '{bind_str}': {e}"))?;
+    let (tg_link, https_link) = build_tg_socks_links(bind_addr);
+    let config = TgProxyConfig {
+        bind_addr,
+        split_client_hello: true,
+        relay_url: relay_url.clone(),
+        ..TgProxyConfig::default()
+    };
+    let stats = Arc::new(TgProxyStats::default());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    println!("\n========================================================================");
+    println!("  Telegram WebSocket Proxy запущен (без прав Администратора)");
+    println!("  SOCKS5      : {bind_addr}");
+    if let Some(ref r) = relay_url {
+        println!("  Relay       : {r}");
+    }
+    println!("  Ссылка TG   : {tg_link}");
+    println!("  Браузер TG  : {https_link}");
+    println!("  Откройте ссылку в Telegram, затем нажмите Enter (или Ctrl+C) для остановки...");
+    println!("========================================================================");
+    audit.info("tg-proxy", &format!("wizard_started listen={bind_addr}"));
+
+    let proxy_handle = tokio::spawn({
+        let stats = stats.clone();
+        async move { run_tg_proxy(config, stats, rx).await }
+    });
+
+    tokio::select! {
+        _ = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }) => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+
+    let _ = tx.send(true);
+    match proxy_handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(join_err) => bail!("Задача tg-proxy завершилась с ошибкой: {join_err}"),
+    }
+
+    let snap = stats.snapshot();
+    audit.info(
+        "tg-proxy",
+        &format!(
+            "wizard_stopped total={} ws={} direct={} tx={} rx={}",
+            snap.total_connections,
+            snap.tg_ws_tunneled,
+            snap.direct_passthrough,
+            snap.bytes_tx,
+            snap.bytes_rx
+        ),
+    );
+    println!(
+        "[OK] Telegram WS-Proxy остановлен (всего={}, ws={}, tx={}B, rx={}B).",
+        snap.total_connections, snap.tg_ws_tunneled, snap.bytes_tx, snap.bytes_rx
+    );
+    Ok(())
+}
+
+async fn handle_tgproxy_submenu(audit: &AuditLogger) -> Result<()> {
+    loop {
+        println!("\n[T] Telegram WS-Proxy (встроенный чистый Rust SOCKS5 -> WebSocket)");
+        println!("  [1] Проверить доступность Telegram WS DC1–DC5");
+        println!("  [2] Запустить локальный прокси на 127.0.0.1:1080");
+        println!("  [3] Запустить с кастомным портом / --relay (wss://...)");
+        println!("  [0] Назад");
+        let sub = prompt_line("Выбор [0-3]: ")?;
+        match sub.trim() {
+            "0" | "" => break,
+            "1" => {
+                println!("\nПроверка Telegram WS DC1-DC5 (до 4 сек)...");
+                let res = check_all_telegram_dcs(4000, None).await;
+                print_dc_probe_table(&res);
+            }
+            "2" => {
+                start_interactive_tg_proxy("127.0.0.1:1080", None, audit).await?;
+            }
+            "3" => {
+                let addr_in = prompt_line("Адрес SOCKS5 [Enter=127.0.0.1:1080]: ")?;
+                let bind_str = if addr_in.trim().is_empty() {
+                    "127.0.0.1:1080"
+                } else {
+                    addr_in.trim()
+                };
+                let relay_in = prompt_line("Relay URL (wss://..., Enter=пропустить): ")?;
+                let relay = if relay_in.trim().is_empty() {
+                    None
+                } else {
+                    Some(relay_in.trim().to_string())
+                };
+                start_interactive_tg_proxy(bind_str, relay, audit).await?;
+            }
+            other => println!("Неизвестный пункт '{other}'."),
+        }
+    }
+    Ok(())
+}
+
 async fn handle_import_share_code(app_cfg: &AppConfig, audit: &AuditLogger) -> Result<()> {
     let raw = prompt_line("\nВставьте код стратегии (zdpi1:...): ")?;
     let trimmed = raw.trim();
@@ -1177,6 +1302,8 @@ pub fn append_user_hostlist_domain(
 pub fn format_pro_cheatsheet() -> &'static str {
     "=== ZeroDPI PRO CLI Режим ===\n\
      zerodpi scan [--iface system|direct] [--repeats 3] [--json] [--no-hub-report]\n\
+     zerodpi fingerprint [--timeout-ms 5000] [--json]\n\
+     zerodpi tg-proxy [--listen 127.0.0.1:1080] [--relay wss://...] [--check-dcs] [--no-split] [--json]\n\
      zerodpi test <domain> [--repeats 2]\n\
      zerodpi doctor\n\
      zerodpi export-tunnel [--format happ|singbox|txt] [-o file]\n\
@@ -1232,6 +1359,8 @@ mod tests {
         assert!(is_import_shortcut("Ш"));
         assert!(is_tools_shortcut("d"));
         assert!(is_tools_shortcut("В"));
+        assert!(is_tgproxy_shortcut("t"));
+        assert!(is_tgproxy_shortcut("Е"));
     }
 
     #[test]
@@ -1266,6 +1395,8 @@ mod tests {
         let cs = format_pro_cheatsheet();
         for cmd in [
             "scan",
+            "fingerprint",
+            "tg-proxy",
             "test",
             "doctor",
             "export-tunnel",

@@ -24,8 +24,10 @@ use windows_sys::Win32::System::Services::{
 use zerodpi_core::{AppConfig, AuditLogger};
 use zerodpi_engine::StrategyGenome;
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
+use zerodpi_engine::process_map::{ProcessPolicyConfig, ProcessSocketMap, normalize_exe_name};
 use zerodpi_engine::windivert::{
-    EngineSession, WinDivertApi, build_safe_filter, detect_physical_if_index,
+    EngineSession, SocketTrackerSession, WinDivertApi, build_safe_filter,
+    build_safe_filter_with_process_mode, build_socket_tracker_filter, detect_physical_if_index,
 };
 
 use super::acl::{PathAclGuard, Win32AclGuard};
@@ -212,6 +214,110 @@ pub fn open_windivert_with_retry(
     Err(last_err.expect("at least one WinDivertOpen attempt"))
 }
 
+pub(crate) struct ProcessTrackingRuntime {
+    pub map: Arc<ProcessSocketMap>,
+    tracker: Arc<SocketTrackerSession>,
+    pump_handle: Option<std::thread::JoinHandle<Result<u64>>>,
+}
+
+impl ProcessTrackingRuntime {
+    pub(crate) fn shutdown_and_join(&mut self, audit: Option<&AuditLogger>, scope: &str) {
+        self.tracker.shutdown();
+        if let Some(handle) = self.pump_handle.take() {
+            match handle.join() {
+                Ok(Ok(events)) => {
+                    if let Some(log) = audit {
+                        log.info(scope, &format!("socket_tracker_stopped events={events}"));
+                    }
+                }
+                Ok(Err(err)) => {
+                    if let Some(log) = audit {
+                        log.warn(scope, &format!("socket_tracker_err={err:#}"));
+                    }
+                }
+                Err(_) => {
+                    if let Some(log) = audit {
+                        log.warn(scope, "socket_tracker_thread_panicked");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn build_process_policy_config(app_cfg: &AppConfig) -> ProcessPolicyConfig {
+    let mut proc_cfg = ProcessPolicyConfig {
+        enabled: app_cfg.safety.process_bypass,
+        discord_wide_udp: app_cfg.safety.process_bypass
+            && app_cfg.safety.discord_any_udp_port
+            && app_cfg.probe.enable_discord_voice,
+        ..ProcessPolicyConfig::default()
+    };
+    for exe in &app_cfg.safety.blocked_game_processes {
+        let norm = normalize_exe_name(exe);
+        if !norm.is_empty() && !proc_cfg.exclude_processes.iter().any(|e| e == &norm) {
+            proc_cfg.exclude_processes.push(norm);
+        }
+    }
+    proc_cfg
+}
+
+pub(crate) fn build_configured_network_filter(app_cfg: &AppConfig, phys_if: Option<u32>) -> String {
+    if app_cfg.probe.enable_discord_voice
+        && app_cfg.safety.process_bypass
+        && app_cfg.safety.discord_any_udp_port
+    {
+        build_safe_filter_with_process_mode(phys_if, true)
+    } else {
+        build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice)
+    }
+}
+
+pub(crate) fn start_process_tracker_if_enabled(
+    api: &Arc<WinDivertApi>,
+    proc_cfg: ProcessPolicyConfig,
+    phys_if: Option<u32>,
+    stop: &Arc<AtomicBool>,
+    audit: Option<&AuditLogger>,
+    scope: &str,
+) -> Option<ProcessTrackingRuntime> {
+    if !proc_cfg.enabled {
+        return None;
+    }
+
+    let map = Arc::new(ProcessSocketMap::new(proc_cfg));
+    let seeded = map.seed_from_os_tables();
+    let tracker_filter = build_socket_tracker_filter(phys_if);
+    match SocketTrackerSession::open(api.clone(), &tracker_filter, 0) {
+        Ok(tracker) => {
+            let tracker = Arc::new(tracker);
+            let pump_handle = tracker.clone().spawn_background(stop.clone(), map.clone());
+            if let Some(log) = audit {
+                log.info(
+                    scope,
+                    &format!("socket_tracker_started seeded_endpoints={seeded}"),
+                );
+            }
+            Some(ProcessTrackingRuntime {
+                map,
+                tracker,
+                pump_handle: Some(pump_handle),
+            })
+        }
+        Err(err) => {
+            if let Some(log) = audit {
+                log.warn(
+                    scope,
+                    &format!(
+                        "socket_tracker_unavailable seeded_endpoints={seeded} fallback=network_only err={err:#}"
+                    ),
+                );
+            }
+            None
+        }
+    }
+}
+
 fn run_engine_for_service(
     cfg: &ServiceLaunchConfig,
     status_handle: Option<SERVICE_STATUS_HANDLE>,
@@ -267,7 +373,11 @@ fn run_engine_for_service(
     if let Err(errs) = genome.validate(Some(&bin_dir)) {
         bail!("policy validation failed: {}", errs.join("; "));
     }
-    let compiled = Arc::new(CompiledPolicy::compile(&genome, &app_cfg.zapret_dir)?);
+    let proc_cfg = build_process_policy_config(&app_cfg);
+    let compiled = Arc::new(
+        CompiledPolicy::compile(&genome, &app_cfg.zapret_dir)?
+            .with_process_policy(proc_cfg.clone()),
+    );
     let hot_swap = PolicyHotSwap::new(compiled);
 
     let api = Arc::new(WinDivertApi::load(&dll_path)?);
@@ -275,7 +385,7 @@ fn run_engine_for_service(
         .probe
         .direct_if_index
         .or_else(detect_physical_if_index);
-    let filter = build_safe_filter(phys_if, app_cfg.probe.enable_discord_voice);
+    let filter = build_configured_network_filter(&app_cfg, phys_if);
     let conflicts = crate::win::process::check_conflicting_engines_live();
     if !conflicts.is_empty() {
         if !cfg.allow_coexist {
@@ -294,6 +404,8 @@ fn run_engine_for_service(
     let session = open_windivert_with_retry(&api, &filter, 6, Duration::from_millis(350))?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let mut tracker_rt =
+        start_process_tracker_if_enabled(&api, proc_cfg, phys_if, &stop, audit, "run_policy");
     if let Some(handle) = status_handle {
         if let Ok(mut guard) = ACTIVE_CONTROL.lock() {
             *guard = Some(ActiveServiceControl {
@@ -339,7 +451,16 @@ fn run_engine_for_service(
         );
     }
 
-    let loop_res = api.run_loop(session.handle(), &stop, &hot_swap);
+    let loop_res = api.run_loop_with_processes(
+        session.handle(),
+        &stop,
+        &hot_swap,
+        tracker_rt.as_ref().map(|rt| &rt.map),
+    );
+    stop.store(true, Ordering::SeqCst);
+    if let Some(rt) = tracker_rt.as_mut() {
+        rt.shutdown_and_join(audit, "run_policy");
+    }
 
     if status_handle.is_some()
         && let Ok(mut guard) = ACTIVE_CONTROL.lock()
@@ -353,12 +474,14 @@ fn run_engine_for_service(
         log.info(
             "run_policy",
             &format!(
-                "engine_stopped seen={} desynced={} rsts_dropped={} quic={} discord_voice={} recv_err={} send_err={}",
+                "engine_stopped seen={} desynced={} rsts_dropped={} quic={} discord_voice={} discord_proc_udp={} proc_excluded={} recv_err={} send_err={}",
                 stats.packets_seen,
                 stats.packets_desynced,
                 stats.fake_rsts_dropped,
                 stats.quic_desynced,
                 stats.discord_voice_desynced,
+                stats.discord_process_udp_desynced,
+                stats.process_excluded,
                 stats.recv_errors,
                 stats.send_errors
             ),

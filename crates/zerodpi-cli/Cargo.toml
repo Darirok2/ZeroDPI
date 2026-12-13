@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 zerodpi-core = { path = "../zerodpi-core" }
 zerodpi-engine = { path = "../zerodpi-engine" }
+zerodpi-tgproxy = { path = "../zerodpi-tgproxy" }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

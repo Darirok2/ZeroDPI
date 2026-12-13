@@ -801,11 +801,91 @@ async fn hub_http_with_options(
     conn_timeout: Duration,
     nonce: Option<&str>,
 ) -> Result<(u16, String, Vec<u8>)> {
+    http_request_bytes(
+        url,
+        method,
+        body,
+        conn_timeout,
+        Duration::from_secs(8),
+        MAX_HUB_RESPONSE_BYTES,
+        nonce,
+    )
+    .await
+}
+
+pub(crate) fn build_tls_connector() -> Result<TlsConnector> {
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("tls versions")?
+        .with_root_certificates(Arc::new(root_store))
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+async fn read_http_stream<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    method: &str,
+    read_timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if method.eq_ignore_ascii_case("HEAD") {
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        loop {
+            match timeout(read_timeout, stream.read(&mut chunk))
+                .await
+                .context("HTTP HEAD read timed out")?
+            {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 32 * 1024 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => break,
+                Err(e) => return Err(e).context("HTTP HEAD read failed"),
+            }
+        }
+        return Ok(buf);
+    }
+
+    let mut buf = Vec::with_capacity(16 * 1024);
+    match timeout(
+        read_timeout,
+        stream.take((max_bytes + 1) as u64).read_to_end(&mut buf),
+    )
+    .await
+    .context("HTTP read timed out")?
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => {}
+        Err(e) => return Err(e).context("HTTP read failed"),
+    }
+    if buf.len() > max_bytes {
+        bail!("HTTP response exceeded {max_bytes} byte limit");
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn http_request_bytes(
+    url: &str,
+    method: &str,
+    body: Option<&[u8]>,
+    conn_timeout: Duration,
+    read_timeout: Duration,
+    max_bytes: usize,
+    nonce: Option<&str>,
+) -> Result<(u16, String, Vec<u8>)> {
     let (is_https, host, port, path) = parse_http_url(url)?;
     let addr_str = format!("{host}:{port}");
     let payload_len = body.map_or(0, |b| b.len());
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         env!("CARGO_PKG_VERSION")
     );
     if let Some(n) = nonce {
@@ -820,63 +900,27 @@ async fn hub_http_with_options(
 
     let tcp = timeout(conn_timeout, TcpStream::connect(&addr_str))
         .await
-        .context("connect to Hub timed out")?
-        .with_context(|| format!("failed to connect to Hub {addr_str}"))?;
+        .context("connect timed out")?
+        .with_context(|| format!("failed to connect to {addr_str}"))?;
 
     let raw_resp = if is_https {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .context("tls versions")?
-            .with_root_certificates(Arc::new(root_store))
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(cfg));
-        let sni = ServerName::try_from(host.clone()).context("invalid Hub TLS host")?;
-        let mut tls = timeout(Duration::from_secs(6), connector.connect(sni, tcp))
+        let connector = build_tls_connector()?;
+        let sni = ServerName::try_from(host.clone()).context("invalid TLS host")?;
+        let mut tls = timeout(conn_timeout, connector.connect(sni, tcp))
             .await
-            .context("Hub TLS handshake timed out")??;
+            .context("TLS handshake timed out")??;
         tls.write_all(req.as_bytes()).await?;
         if let Some(b) = body {
             tls.write_all(b).await?;
         }
-        let mut buf = Vec::with_capacity(16 * 1024);
-        match timeout(
-            Duration::from_secs(8),
-            tls.take((MAX_HUB_RESPONSE_BYTES + 1) as u64)
-                .read_to_end(&mut buf),
-        )
-        .await
-        .context("Hub TLS read timed out")?
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !buf.is_empty() => {}
-            Err(e) => return Err(e).context("Hub TLS read failed"),
-        }
-        if buf.len() > MAX_HUB_RESPONSE_BYTES {
-            bail!("Hub TLS response exceeded {MAX_HUB_RESPONSE_BYTES} byte limit");
-        }
-        buf
+        read_http_stream(&mut tls, method, read_timeout, max_bytes).await?
     } else {
         let mut tcp = tcp;
         tcp.write_all(req.as_bytes()).await?;
         if let Some(b) = body {
             tcp.write_all(b).await?;
         }
-        let mut buf = Vec::with_capacity(16 * 1024);
-        timeout(
-            Duration::from_secs(8),
-            tcp.take((MAX_HUB_RESPONSE_BYTES + 1) as u64)
-                .read_to_end(&mut buf),
-        )
-        .await
-        .context("Hub HTTP read timed out")??;
-        if buf.len() > MAX_HUB_RESPONSE_BYTES {
-            bail!("Hub HTTP response exceeded {MAX_HUB_RESPONSE_BYTES} byte limit");
-        }
-        buf
+        read_http_stream(&mut tcp, method, read_timeout, max_bytes).await?
     };
 
     parse_http_response(&raw_resp)
@@ -943,7 +987,7 @@ fn is_loopback_host(host: &str) -> bool {
     bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
 }
 
-fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
+pub(crate) fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -965,7 +1009,7 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
     Ok((is_https, host, port, path))
 }
 
-fn find_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn find_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
     for line in headers.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case(name)

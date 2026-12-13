@@ -1,9 +1,13 @@
 //! Win32 elevation check and Riot/Valorant process guard using CreateToolhelp32Snapshot.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
@@ -33,6 +37,81 @@ pub fn is_elevated_admin() -> bool {
         let _ = CloseHandle(token);
         ok != 0 && elevation.TokenIsElevated != 0
     }
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Triggers a Windows UAC elevation prompt (`ShellExecuteW` with `"runas"`) for the current binary.
+///
+/// Returns `Ok(true)` if the elevated child launched, `Ok(false)` if the user declined UAC,
+/// or `Err` on unexpected Win32 failure.
+#[cfg(windows)]
+pub fn elevate_self_runas(args: &str) -> Result<bool> {
+    const SW_SHOWNORMAL: i32 = 1;
+    const SE_ERR_ACCESSDENIED: isize = 5;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_CANCELLED: i32 = 1223;
+
+    let exe = std::env::current_exe().context("resolve current_exe for UAC elevation")?;
+    let cwd = std::env::current_dir().ok();
+
+    let op_w = to_wide_null(OsStr::new("runas"));
+    let exe_w = to_wide_null(exe.as_os_str());
+    let args_trimmed = args.trim();
+    let args_w = if args_trimmed.is_empty() {
+        None
+    } else {
+        Some(to_wide_null(OsStr::new(args_trimmed)))
+    };
+    let cwd_w = cwd.as_deref().map(|p| to_wide_null(p.as_os_str()));
+
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op_w.as_ptr(),
+            exe_w.as_ptr(),
+            args_w.as_ref().map_or(null(), |v| v.as_ptr()),
+            cwd_w.as_ref().map_or(null(), |v| v.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if rc > 32 {
+        return Ok(true);
+    }
+
+    let os_err = std::io::Error::last_os_error();
+    if rc == SE_ERR_ACCESSDENIED
+        || matches!(
+            os_err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED) | Some(ERROR_CANCELLED)
+        )
+    {
+        return Ok(false);
+    }
+
+    bail!("ShellExecuteW(runas) failed (rc={rc}, os_err={os_err})");
+}
+
+#[cfg(not(windows))]
+pub fn elevate_self_runas(_args: &str) -> Result<bool> {
+    Ok(false)
 }
 
 pub fn find_running_processes(targets: &[String]) -> Vec<String> {

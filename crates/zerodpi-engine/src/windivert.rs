@@ -1045,7 +1045,7 @@ fn extract_outbound_endpoint(buf: &[u8]) -> Option<(u8, bool, &[u8], u16)> {
             let mut proto = buf[6];
             let src_ip = &buf[8..24];
             let mut off = 40usize;
-            for _ in 0..4 {
+            for _ in 0..8 {
                 if matches!(proto, 0 | 43 | 60) && off + 2 <= buf.len() {
                     let next = buf[off];
                     let ext_len = ((buf[off + 1] as usize) + 1) * 8;
@@ -1266,5 +1266,71 @@ mod tests {
         // Non-socket layer returns None
         let net_addr = WinDivertAddress::default();
         assert_eq!(net_addr.parse_socket_event(), None);
+    }
+
+    #[test]
+    fn test_ipv6_packet_wire_len_and_outbound_endpoint() {
+        let src_v6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst_v6: [u8; 16] = [
+            0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x68, 0x10, 0x84, 0xe5,
+        ];
+
+        // 1. Standard IPv6 TCP packet (40B base + 20B TCP)
+        let mut tcp_v6 = vec![0u8; 60];
+        tcp_v6[0] = 0x60;
+        tcp_v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        tcp_v6[6] = IPPROTO_TCP;
+        tcp_v6[7] = 64;
+        tcp_v6[8..24].copy_from_slice(&src_v6);
+        tcp_v6[24..40].copy_from_slice(&dst_v6);
+        tcp_v6[40..42].copy_from_slice(&51234u16.to_be_bytes());
+        tcp_v6[42..44].copy_from_slice(&443u16.to_be_bytes());
+
+        assert_eq!(packet_wire_len(&tcp_v6), Some(60));
+        assert_eq!(
+            extract_outbound_endpoint(&tcp_v6),
+            Some((IPPROTO_TCP, true, &src_v6[..], 51234))
+        );
+
+        // 2. IPv6 TCP packet with 8-byte Hop-by-Hop header (40B base + 8B HopOpts + 20B TCP)
+        let mut hop_v6 = vec![0u8; 68];
+        hop_v6[0] = 0x60;
+        hop_v6[4..6].copy_from_slice(&28u16.to_be_bytes());
+        hop_v6[6] = 0; // IPPROTO_HOPOPTS
+        hop_v6[7] = 5;
+        hop_v6[8..24].copy_from_slice(&src_v6);
+        hop_v6[24..40].copy_from_slice(&dst_v6);
+        hop_v6[40..48].copy_from_slice(&[IPPROTO_TCP, 0, 0x01, 0x04, 0, 0, 0, 0]);
+        hop_v6[48..50].copy_from_slice(&54321u16.to_be_bytes());
+        hop_v6[50..52].copy_from_slice(&443u16.to_be_bytes());
+
+        assert_eq!(packet_wire_len(&hop_v6), Some(68));
+        assert_eq!(
+            extract_outbound_endpoint(&hop_v6),
+            Some((IPPROTO_TCP, true, &src_v6[..], 54321))
+        );
+
+        // 3. IPv6 UDP packet (40B base + 12B UDP)
+        let mut udp_v6 = vec![0u8; 52];
+        udp_v6[0] = 0x60;
+        udp_v6[4..6].copy_from_slice(&12u16.to_be_bytes());
+        udp_v6[6] = IPPROTO_UDP;
+        udp_v6[8..24].copy_from_slice(&src_v6);
+        udp_v6[24..40].copy_from_slice(&dst_v6);
+        udp_v6[40..42].copy_from_slice(&60000u16.to_be_bytes());
+        udp_v6[42..44].copy_from_slice(&443u16.to_be_bytes());
+
+        assert_eq!(packet_wire_len(&udp_v6), Some(52));
+        assert_eq!(
+            extract_outbound_endpoint(&udp_v6),
+            Some((IPPROTO_UDP, true, &src_v6[..], 60000))
+        );
+
+        // 4. Non-TCP/UDP next header (e.g. ICMPv6 = 58) is ignored
+        let mut icmp_v6 = vec![0u8; 56];
+        icmp_v6[0] = 0x60;
+        icmp_v6[4..6].copy_from_slice(&16u16.to_be_bytes());
+        icmp_v6[6] = 58;
+        assert_eq!(extract_outbound_endpoint(&icmp_v6), None);
     }
 }

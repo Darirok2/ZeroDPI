@@ -89,6 +89,70 @@ impl CompiledBranch {
     }
 }
 
+const CLOUDFLARE_IPV4_CIDRS: &[&str] = &[
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "162.158.0.0/15",
+    "188.114.96.0/20",
+    "190.93.240.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "131.0.72.0/22",
+];
+
+const CLOUDFLARE_IPV6_CIDRS: &[&str] = &[
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2400:cb00::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+const CLOUDFLARE_HOST_SUFFIXES: &[&str] = &[
+    "cloudflare.com",
+    "cdnjs.cloudflare.com",
+    "cloudflareinsights.com",
+    "workers.dev",
+    "pages.dev",
+];
+
+fn build_default_cloudflare_matcher(
+    exclude_hosts: HostMatcher,
+    exclude_ips: IpMatcher,
+    extra_ipset_path: Option<&Path>,
+) -> RuleMatcher {
+    let mut include_hosts = HostMatcher::new();
+    for suffix in CLOUDFLARE_HOST_SUFFIXES {
+        include_hosts.insert(suffix);
+    }
+    let mut include_ips = match extra_ipset_path {
+        Some(p) => load_ip_matcher(&[p]),
+        None => IpMatcher::new(),
+    };
+    for cidr in CLOUDFLARE_IPV4_CIDRS
+        .iter()
+        .chain(CLOUDFLARE_IPV6_CIDRS.iter())
+    {
+        include_ips.insert_cidr(cidr);
+    }
+    include_ips.finalize();
+
+    RuleMatcher {
+        include_hosts,
+        exclude_hosts,
+        include_ips,
+        exclude_ips,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPolicy {
     pub genome_id: String,
@@ -98,6 +162,7 @@ pub struct CompiledPolicy {
     pub google_matcher: RuleMatcher,
     pub general_matcher: RuleMatcher,
     pub discord_media_matcher: RuleMatcher,
+    pub cloudflare_matcher: RuleMatcher,
     pub rst_ttl_threshold: u8,
     pub any_wssize: Option<u16>,
     pub any_youtube_ws: Option<(u16, u8, u8)>,
@@ -200,6 +265,11 @@ impl CompiledPolicy {
             include_ips: general_ips,
             exclude_ips: exclude_ips.clone(),
         };
+        let cloudflare_matcher = build_default_cloudflare_matcher(
+            exclude_hosts.clone(),
+            exclude_ips.clone(),
+            Some(&lists_dir.join("ipset-cloudflare.txt")),
+        );
         let discord_media_matcher = RuleMatcher {
             include_hosts: discord_hosts,
             exclude_hosts,
@@ -213,6 +283,7 @@ impl CompiledPolicy {
             google_matcher,
             general_matcher,
             discord_media_matcher,
+            cloudflare_matcher,
         ))
     }
 
@@ -222,13 +293,24 @@ impl CompiledPolicy {
         general_matcher: RuleMatcher,
         discord_media_matcher: RuleMatcher,
     ) -> Self {
+        let cloudflare_matcher = build_default_cloudflare_matcher(
+            general_matcher.exclude_hosts.clone(),
+            general_matcher.exclude_ips.clone(),
+            None,
+        );
         Self::build_with_matchers(
             genome,
             None,
             google_matcher,
             general_matcher,
             discord_media_matcher,
+            cloudflare_matcher,
         )
+    }
+
+    pub fn with_cloudflare_matcher(mut self, cloudflare_matcher: RuleMatcher) -> Self {
+        self.cloudflare_matcher = cloudflare_matcher;
+        self
     }
 
     fn build_with_matchers(
@@ -237,6 +319,7 @@ impl CompiledPolicy {
         google_matcher: RuleMatcher,
         general_matcher: RuleMatcher,
         discord_media_matcher: RuleMatcher,
+        cloudflare_matcher: RuleMatcher,
     ) -> Self {
         let mut branches = HashMap::new();
         let mut any_wssize: Option<u16> = None;
@@ -286,6 +369,7 @@ impl CompiledPolicy {
             google_matcher,
             general_matcher,
             discord_media_matcher,
+            cloudflare_matcher,
             rst_ttl_threshold: rst_ttl_threshold.unwrap_or(6),
             any_wssize,
             any_youtube_ws,
@@ -565,7 +649,10 @@ fn default_fake_payload_for(branch: BranchKind) -> Vec<u8> {
             p
         }
         BranchKind::TcpGeneral80 => b"GET / HTTP/1.1\r\nHost: www.google.com\r\n\r\n".to_vec(),
-        _ => default_tls_client_hello(),
+        BranchKind::TcpCloudflare
+        | BranchKind::TcpGoogle
+        | BranchKind::TcpDiscordMedia
+        | BranchKind::TcpGeneral443 => default_tls_client_hello(),
     }
 }
 

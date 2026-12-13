@@ -417,6 +417,48 @@ fn test_builtin_fallback_seeds_count_and_validation() {
             assert!(has_yt && has_anti16);
             has_yt_ws_anti16kb = true;
         }
+        assert!(
+            g.branches
+                .iter()
+                .any(|b| b.branch == BranchKind::TcpCloudflare),
+            "builtin seed {} missing TcpCloudflare branch",
+            g.id
+        );
     }
     assert!(has_yt_ws_anti16kb);
+
+    let cf_json = serde_json::to_string(&BranchKind::TcpCloudflare).unwrap();
+    assert_eq!(cf_json, "\"tcp_cloudflare\"");
+}
+
+#[test]
+fn test_import_zapret_bat_maps_cloudflare_ipset_and_hostlist() {
+    let dir = std::env::temp_dir().join("zerodpi_cf_bat_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bat = r#"@echo off
+start "zapret" /min "%~dp0bin\winws.exe" ^
+--filter-tcp=443 --ipset="%~dp0lists\ipset-cloudflare.txt" --dpi-desync=fake,multisplit --dpi-desync-fooling=badseq,hopbyhop --dpi-desync-autottl=2:3-20 ^
+--new ^
+--filter-tcp=443 --hostlist="%~dp0lists\list-general.txt" --dpi-desync=fake,multisplit --dpi-desync-fooling=badseq --dpi-desync-repeats=4
+"#;
+    std::fs::write(dir.join("cf_split.bat"), bat).unwrap();
+    let lib = import_zapret_seeds(&dir).expect("import cf bat");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(lib.genomes.len(), 1);
+    let g = &lib.genomes[0];
+    assert!(g.validate(None).is_ok());
+    let cf = g
+        .branches
+        .iter()
+        .find(|b| b.branch == BranchKind::TcpCloudflare)
+        .expect("TcpCloudflare branch");
+    assert!(cf.fooling.contains(&FoolingMode::HopByHop));
+    assert_eq!(cf.autottl.as_deref(), Some("2:3-20"));
+    assert!(
+        g.branches
+            .iter()
+            .any(|b| b.branch == BranchKind::TcpGeneral443)
+    );
 }

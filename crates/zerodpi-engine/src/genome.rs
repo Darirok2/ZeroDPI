@@ -148,6 +148,7 @@ pub enum BranchKind {
     TcpGoogle,
     TcpGeneral443,
     TcpGeneral80,
+    TcpCloudflare,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

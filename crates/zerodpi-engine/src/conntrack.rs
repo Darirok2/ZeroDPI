@@ -1,6 +1,7 @@
 //! Bounded per-flow connection tracking, AutoTTL hop calculation, and Inbound Fake-RST Shield.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use crate::genome::{BranchKind, validate_autottl_spec};
 use crate::matcher::MatchDecision;
@@ -9,6 +10,8 @@ use crate::parser::tls::ClientHelloReassembler;
 
 pub const MAX_FLOWS: usize = 4096;
 pub const FLOW_IDLE_MS: u64 = 30_000;
+pub const MAX_SUBNET_TTL_ENTRIES: usize = 1024;
+pub const SUBNET_TTL_IDLE_MS: u64 = 300_000;
 
 #[derive(Default)]
 pub struct FlowEntry {
@@ -60,15 +63,43 @@ pub fn is_likely_spoofed_rst(synack_ttl: u8, rst_ttl: u8, threshold: u8) -> bool
     synack_ttl.abs_diff(rst_ttl) >= threshold
 }
 
-/// Strictly bounded connection table (`MAX_FLOWS` cap prevents unbounded memory growth).
-pub struct ConntrackTable {
-    entries: HashMap<FlowKey, FlowEntry>,
+/// Subnet prefix key for dynamic AutoTTL caching (`/24` for IPv4, `/48` for IPv6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubnetPrefix {
+    V4([u8; 3]),
+    V6([u8; 6]),
 }
 
-impl ConntrackTable {
+impl SubnetPrefix {
+    pub fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Self::V4([o[0], o[1], o[2]])
+            }
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                Self::V6([o[0], o[1], o[2], o[3], o[4], o[5]])
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SubnetTtlEntry {
+    synack_ttl: u8,
+    last_seen_ms: u64,
+}
+
+/// Bounded cache of recently observed inbound `SYN-ACK` TTLs keyed by `/24` or `/48` subnet.
+pub struct SubnetTtlCache {
+    entries: HashMap<SubnetPrefix, SubnetTtlEntry>,
+}
+
+impl SubnetTtlCache {
     pub fn new() -> Self {
         Self {
-            entries: HashMap::with_capacity(512),
+            entries: HashMap::with_capacity(64),
         }
     }
 
@@ -78,6 +109,88 @@ impl ConntrackTable {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn record(&mut self, remote_ip: IpAddr, synack_ttl: u8, now_ms: u64) {
+        let prefix = SubnetPrefix::from_ip(remote_ip);
+        if !self.entries.contains_key(&prefix) && self.entries.len() >= MAX_SUBNET_TTL_ENTRIES {
+            self.prune_expired(now_ms);
+            if self.entries.len() >= MAX_SUBNET_TTL_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_seen_ms)
+                    .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            prefix,
+            SubnetTtlEntry {
+                synack_ttl,
+                last_seen_ms: now_ms,
+            },
+        );
+    }
+
+    pub fn lookup(&self, remote_ip: IpAddr, now_ms: u64) -> Option<u8> {
+        let prefix = SubnetPrefix::from_ip(remote_ip);
+        self.entries.get(&prefix).and_then(|e| {
+            if now_ms.saturating_sub(e.last_seen_ms) <= SUBNET_TTL_IDLE_MS {
+                Some(e.synack_ttl)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn prune_expired(&mut self, now_ms: u64) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, v| now_ms.saturating_sub(v.last_seen_ms) <= SUBNET_TTL_IDLE_MS);
+        before - self.entries.len()
+    }
+}
+
+impl Default for SubnetTtlCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Strictly bounded connection table (`MAX_FLOWS` cap prevents unbounded memory growth).
+pub struct ConntrackTable {
+    entries: HashMap<FlowKey, FlowEntry>,
+    subnet_ttl: SubnetTtlCache,
+}
+
+impl ConntrackTable {
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(512),
+            subnet_ttl: SubnetTtlCache::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn record_subnet_synack_ttl(&mut self, remote_ip: IpAddr, synack_ttl: u8, now_ms: u64) {
+        self.subnet_ttl.record(remote_ip, synack_ttl, now_ms);
+    }
+
+    pub fn lookup_subnet_synack_ttl(&self, remote_ip: IpAddr, now_ms: u64) -> Option<u8> {
+        self.subnet_ttl.lookup(remote_ip, now_ms)
+    }
+
+    pub fn subnet_ttl_len(&self) -> usize {
+        self.subnet_ttl.len()
     }
 
     pub fn get(&self, key: &FlowKey) -> Option<&FlowEntry> {
@@ -101,6 +214,7 @@ impl ConntrackTable {
         let before = self.entries.len();
         self.entries
             .retain(|_, v| now_ms.saturating_sub(v.last_seen_ms) <= FLOW_IDLE_MS);
+        self.subnet_ttl.prune_expired(now_ms);
         before - self.entries.len()
     }
 
@@ -183,5 +297,42 @@ mod tests {
         assert_eq!(after.cached_decision, None);
         assert_eq!(after.cached_branch, None);
         assert_eq!(after.synack_ttl, Some(54));
+    }
+
+    #[test]
+    fn test_subnet_ttl_cache_v4_v6_expiry_and_bound() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let mut ct = ConntrackTable::new();
+
+        let v4_a = IpAddr::V4(Ipv4Addr::new(104, 16, 132, 10));
+        let v4_b = IpAddr::V4(Ipv4Addr::new(104, 16, 132, 99));
+        let v6_a = IpAddr::V6("2606:4700:3030::1".parse::<Ipv6Addr>().unwrap());
+        let v6_b = IpAddr::V6("2606:4700:3030:ffff::2".parse::<Ipv6Addr>().unwrap());
+
+        ct.record_subnet_synack_ttl(v4_a, 56, 1_000);
+        ct.record_subnet_synack_ttl(v6_a, 52, 1_000);
+        assert_eq!(ct.subnet_ttl_len(), 2);
+        assert_eq!(ct.lookup_subnet_synack_ttl(v4_b, 10_000), Some(56));
+        assert_eq!(ct.lookup_subnet_synack_ttl(v6_b, 10_000), Some(52));
+
+        // Expires after SUBNET_TTL_IDLE_MS (300_000 ms)
+        assert_eq!(
+            ct.lookup_subnet_synack_ttl(v4_b, 1_000 + SUBNET_TTL_IDLE_MS + 1),
+            None
+        );
+        ct.prune_idle(1_000 + SUBNET_TTL_IDLE_MS + 1);
+        assert_eq!(ct.subnet_ttl_len(), 0);
+
+        // Strictly bounded to MAX_SUBNET_TTL_ENTRIES
+        for i in 0..(MAX_SUBNET_TTL_ENTRIES + 50) {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                198,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+                1,
+            ));
+            ct.record_subnet_synack_ttl(ip, 55, 2_000 + i as u64);
+        }
+        assert_eq!(ct.subnet_ttl_len(), MAX_SUBNET_TTL_ENTRIES);
     }
 }

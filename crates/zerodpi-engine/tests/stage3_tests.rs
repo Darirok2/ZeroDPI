@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,8 +11,8 @@ use zerodpi_engine::desync::{
 use zerodpi_engine::matcher::{HostMatcher, IpMatcher, RuleMatcher};
 use zerodpi_engine::packet::{
     FlowKey, IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_PSH, TCP_RST, TCP_SYN,
-    build_tcp_packet, ipv4_checksum, recalc_ipv4_checksum, recalc_tcp_checksum,
-    recalc_udp_checksum, split_tls_into_two_records,
+    build_tcp_packet, clamp_tcp_window_and_scale, ipv4_checksum, recalc_ipv4_checksum,
+    recalc_tcp_checksum, recalc_udp_checksum, split_tls_into_two_records,
 };
 use zerodpi_engine::parser::tls::parse_tls_client_hello;
 use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
@@ -2066,4 +2066,498 @@ fn test_youtube_ws_and_stream_throttle_validation_and_share_code_roundtrip() {
         };
         assert!(bad.validate(None).is_err());
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_ipv6_tcp_packet(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    hop_limit: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let tcp_hdr_len = 32usize;
+    let l3_payload_len = tcp_hdr_len + payload.len();
+    let total_len = 40 + l3_payload_len;
+    let mut pkt = vec![0u8; total_len];
+
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(l3_payload_len as u16).to_be_bytes());
+    pkt[6] = IPPROTO_TCP;
+    pkt[7] = hop_limit;
+    pkt[8..24].copy_from_slice(&src_ip);
+    pkt[24..40].copy_from_slice(&dst_ip);
+
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..48].copy_from_slice(&seq.to_be_bytes());
+    pkt[48..52].copy_from_slice(&ack.to_be_bytes());
+    pkt[52] = ((tcp_hdr_len / 4) as u8) << 4;
+    pkt[53] = flags;
+    pkt[54..56].copy_from_slice(&window.to_be_bytes());
+    // NOP, NOP, Timestamp (kind=8, len=10, tsval=1_000_000, tsecr=0)
+    pkt[60] = 1;
+    pkt[61] = 1;
+    pkt[62] = 8;
+    pkt[63] = 10;
+    pkt[64..68].copy_from_slice(&1_000_000u32.to_be_bytes());
+    pkt[72..].copy_from_slice(payload);
+    assert!(recalc_tcp_checksum(&mut pkt));
+    pkt
+}
+
+fn build_synthetic_ipv6_udp_packet(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    hop_limit: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let total_len = 40 + udp_len;
+    let mut pkt = vec![0u8; total_len];
+
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[6] = IPPROTO_UDP;
+    pkt[7] = hop_limit;
+    pkt[8..24].copy_from_slice(&src_ip);
+    pkt[24..40].copy_from_slice(&dst_ip);
+
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+    assert!(recalc_udp_checksum(&mut pkt));
+    pkt
+}
+
+#[test]
+fn test_ipv6_tcp_clienthello_desync_with_hop_by_hop_and_ts_shift() {
+    let src_v6 = "2001:db8::10".parse::<Ipv6Addr>().unwrap().octets();
+    let dst_v6 = "2606:4700::6810:84e5".parse::<Ipv6Addr>().unwrap().octets();
+    let tls = build_synthetic_tls_payload("cloudflare.com");
+    let pkt = build_synthetic_ipv6_tcp_packet(
+        src_v6,
+        dst_v6,
+        54321,
+        443,
+        9000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpCloudflare,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+            fooling: vec![FoolingMode::HopByHop, FoolingMode::Ts],
+            split_pos: vec![SplitPos::Abs(2)],
+            ttl: Some(4),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "cloudflare.com",
+    );
+
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+    match process_packet(&pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 3); // 1 fake + 2 split segments
+            let fake = &pkts[0];
+            assert_eq!(fake[0] >> 4, 6);
+            assert_eq!(fake[6], 0); // IPPROTO_HOPOPTS
+            assert_eq!(fake[7], 4); // Hop Limit rewritten
+            assert_eq!(&fake[40..48], &[IPPROTO_TCP, 0, 0x01, 0x04, 0, 0, 0, 0]);
+
+            let p_fake = ParsedPacket::parse(fake).unwrap();
+            assert!(p_fake.is_ipv6);
+            assert_eq!(p_fake.l4_offset, 48);
+            assert_eq!(p_fake.l4_proto, IPPROTO_TCP);
+            let declared_l3_payload = u16::from_be_bytes([fake[4], fake[5]]) as usize;
+            assert_eq!(40 + declared_l3_payload, fake.len());
+
+            // Verify TSval shifted by +8 bytes and decremented by 600_000
+            let ts_off = p_fake.ts_val_offset.expect("ts_val_offset present");
+            assert_eq!(ts_off, 64 + 8);
+            let ts_val = u32::from_be_bytes(fake[ts_off..ts_off + 4].try_into().unwrap());
+            assert_eq!(ts_val, 1_000_000u32.wrapping_sub(600_000));
+
+            // Verify valid IPv6 TCP checksum
+            let mut verify = fake.clone();
+            assert!(recalc_tcp_checksum(&mut verify));
+            assert_eq!(verify, *fake, "IPv6 HopByHop TCP checksum must be valid");
+
+            // Non-HopByHop real segments must keep Next Header = TCP (6) and no HopOpts
+            for real_seg in &pkts[1..] {
+                assert_eq!(real_seg[6], IPPROTO_TCP);
+                let p_real = ParsedPacket::parse(real_seg).unwrap();
+                assert_eq!(p_real.l4_offset, 40);
+                let mut v = real_seg.clone();
+                assert!(recalc_tcp_checksum(&mut v));
+                assert_eq!(v, *real_seg);
+            }
+        }
+        other => panic!("expected Replace for IPv6 HopByHop, got {other:?}"),
+    }
+    assert_eq!(stats.ipv6_packets_desynced, 1);
+    assert_eq!(stats.packets_desynced, 1);
+
+    // Also verify IPv6 SYN-ACK window+wscale clamping preserves valid IPv6 TCP checksum
+    let mut synack6 = build_synthetic_ipv6_tcp_packet(
+        dst_v6,
+        src_v6,
+        443,
+        54321,
+        1000,
+        9000,
+        TCP_SYN | TCP_ACK,
+        56,
+        65535,
+        &[],
+    );
+    // Replace TS opt with WScale (kind=3, len=3, shift=8) + NOPs
+    synack6[60..64].copy_from_slice(&[3, 3, 8, 1]);
+    synack6[64..72].fill(1);
+    assert!(recalc_tcp_checksum(&mut synack6));
+    let p_synack6 = ParsedPacket::parse(&synack6).unwrap();
+    let clamped = clamp_tcp_window_and_scale(&synack6, &p_synack6, 1024, Some(4)).unwrap();
+    let p_clamped = ParsedPacket::parse(&clamped).unwrap();
+    assert_eq!(p_clamped.window, 1024);
+    assert_eq!(clamped[62], 4);
+    let mut verify_clamped = clamped.clone();
+    assert!(recalc_tcp_checksum(&mut verify_clamped));
+    assert_eq!(verify_clamped, clamped);
+}
+
+#[test]
+fn test_ipv6_udp_quic_initial_desync_valid_checksum() {
+    let src_v6 = "2001:db8::10".parse::<Ipv6Addr>().unwrap().octets();
+    let dst_v6 = "2606:4700::6810:84e5".parse::<Ipv6Addr>().unwrap().octets();
+
+    let mut inc_ips = IpMatcher::new();
+    inc_ips.insert_cidr("2606:4700::/32");
+    inc_ips.finalize();
+    let rm = RuleMatcher {
+        include_hosts: HostMatcher::new(),
+        exclude_hosts: HostMatcher::new(),
+        include_ips: inc_ips,
+        exclude_ips: IpMatcher::new(),
+    };
+    let genome = StrategyGenome {
+        id: "ipv6-quic".into(),
+        name: "IPv6 QUIC".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::UdpQuic,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            ttl: Some(5),
+            repeats: 3,
+            ..Default::default()
+        }],
+    };
+    let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    let mut initial_payload = vec![0u8; 64];
+    initial_payload[0] = 0xc0;
+    initial_payload[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+    let quic_pkt =
+        build_synthetic_ipv6_udp_packet(src_v6, dst_v6, 55000, 443, 64, &initial_payload);
+
+    match process_packet(&quic_pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 4); // 3 fakes + 1 real
+            for (idx, p) in pkts.iter().take(3).enumerate() {
+                assert_eq!(p[0] >> 4, 6);
+                assert_eq!(p[7], 5);
+                let mut verify = p.clone();
+                assert!(recalc_udp_checksum(&mut verify));
+                assert_eq!(verify, *p, "invalid IPv6 UDP checksum on fake {idx}");
+            }
+            assert_eq!(pkts.last().unwrap(), &quic_pkt);
+        }
+        other => panic!("expected Replace for IPv6 QUIC, got {other:?}"),
+    }
+    assert_eq!(stats.quic_desynced, 1);
+    assert_eq!(stats.ipv6_packets_desynced, 1);
+}
+
+#[test]
+fn test_tcp_cloudflare_routing_v4_v6_and_exclude_precedence() {
+    let mut inc_all_ips = IpMatcher::new();
+    inc_all_ips.insert_cidr("0.0.0.0/0");
+    inc_all_ips.insert_cidr("::/0");
+    inc_all_ips.finalize();
+
+    let mut exc_hosts = HostMatcher::new();
+    exc_hosts.insert("riotgames.com");
+    exc_hosts.insert("vk.com");
+
+    let mut exc_ips = IpMatcher::new();
+    exc_ips.insert_cidr("104.16.132.250/32");
+    exc_ips.finalize();
+
+    let general_rm = RuleMatcher {
+        include_hosts: HostMatcher::new(),
+        exclude_hosts: exc_hosts,
+        include_ips: inc_all_ips,
+        exclude_ips: exc_ips,
+    };
+    let empty_rm = RuleMatcher::default();
+
+    let genome = StrategyGenome {
+        id: "cf-routing".into(),
+        name: "Cloudflare Routing".into(),
+        branches: vec![
+            BranchPolicy {
+                branch: BranchKind::TcpCloudflare,
+                enabled: true,
+                actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                fooling: vec![FoolingMode::BadSeq],
+                split_pos: vec![SplitPos::Abs(1)],
+                ttl: Some(7),
+                repeats: 1,
+                ..Default::default()
+            },
+            BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                fooling: vec![FoolingMode::BadSeq],
+                split_pos: vec![SplitPos::Abs(1)],
+                ttl: Some(12),
+                repeats: 1,
+                ..Default::default()
+            },
+        ],
+    };
+    let policy =
+        CompiledPolicy::from_genome_in_memory(&genome, empty_rm.clone(), general_rm, empty_rm);
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Cloudflare IPv4 (104.16.132.229) routes to TcpCloudflare (ttl=7)
+    let tls_example = build_synthetic_tls_payload("example.org");
+    let cf_v4 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [104, 16, 132, 229],
+        51001,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_example,
+    );
+    match process_packet(&cf_v4, true, 10, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.ttl, 7, "must use TcpCloudflare ttl=7");
+        }
+        other => panic!("expected Replace for Cloudflare IPv4, got {other:?}"),
+    }
+
+    // 2. Cloudflare IPv6 (2606:4700::6810:84e5) routes to TcpCloudflare (ttl=7)
+    let src_v6 = "2001:db8::10".parse::<Ipv6Addr>().unwrap().octets();
+    let cf_v6_ip = "2606:4700::6810:84e5".parse::<Ipv6Addr>().unwrap().octets();
+    let cf_v6 = build_synthetic_ipv6_tcp_packet(
+        src_v6,
+        cf_v6_ip,
+        51002,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_example,
+    );
+    match process_packet(&cf_v6, true, 20, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.ttl, 7, "must use TcpCloudflare ttl=7 on IPv6");
+        }
+        other => panic!("expected Replace for Cloudflare IPv6, got {other:?}"),
+    }
+
+    // 3. Non-Cloudflare IP (93.184.216.34) routes to TcpGeneral443 (ttl=12)
+    let non_cf = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [93, 184, 216, 34],
+        51003,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_example,
+    );
+    match process_packet(&non_cf, true, 30, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.ttl, 12, "non-Cloudflare must use TcpGeneral443 ttl=12");
+        }
+        other => panic!("expected Replace for non-Cloudflare, got {other:?}"),
+    }
+
+    // 4. Excluded host on Cloudflare IPv4 CIDR must Pass untouched
+    let tls_riot = build_synthetic_tls_payload("auth.riotgames.com");
+    let exc_host_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [104, 16, 132, 229],
+        51004,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_riot,
+    );
+    assert_eq!(
+        process_packet(&exc_host_pkt, true, 40, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+
+    // 5. Excluded IP inside Cloudflare CIDR must Pass untouched
+    let exc_ip_pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [104, 16, 132, 250],
+        51005,
+        443,
+        1000,
+        2000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls_example,
+    );
+    assert_eq!(
+        process_packet(&exc_ip_pkt, true, 50, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+}
+
+#[test]
+fn test_subnet_autottl_fallback_hits_for_sibling_ip() {
+    let policy = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpCloudflare,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+            fooling: vec![FoolingMode::BadSeq],
+            split_pos: vec![SplitPos::Abs(1)],
+            autottl: Some("2:3-20".into()),
+            repeats: 1,
+            ..Default::default()
+        }],
+        "workers.dev",
+    );
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Inbound SYN-ACK from 104.16.132.10 with ttl=56 (64-56=8 hops -> autottl=6)
+    let synack = build_synthetic_ipv4_tcp_packet(
+        [104, 16, 132, 10],
+        [192, 168, 0, 10],
+        443,
+        52000,
+        9000,
+        1000,
+        TCP_SYN | TCP_ACK,
+        56,
+        65535,
+        &[],
+    );
+    assert_eq!(
+        process_packet(&synack, false, 100, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    assert_eq!(ct.subnet_ttl_len(), 1);
+    assert_eq!(stats.subnet_autottl_hits, 0);
+
+    // 2. New outbound flow to sibling 104.16.132.99 without prior SYN-ACK on that flow
+    let tls = build_synthetic_tls_payload("my-app.workers.dev");
+    let sibling_ch = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [104, 16, 132, 99],
+        52001,
+        443,
+        3000,
+        4000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    match process_packet(&sibling_ch, true, 200, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.ttl, compute_autottl(56, "2:3-20"));
+            assert_eq!(fake.ttl, 6);
+        }
+        other => panic!("expected Replace with subnet autottl, got {other:?}"),
+    }
+    assert_eq!(stats.subnet_autottl_hits, 1);
+
+    // 3. IPv6 /48 sibling subnet autottl
+    let v6_a = "2606:4700:3030::10".parse::<Ipv6Addr>().unwrap().octets();
+    let v6_b = "2606:4700:3030:ffff::99"
+        .parse::<Ipv6Addr>()
+        .unwrap()
+        .octets();
+    let local_v6 = "2001:db8::10".parse::<Ipv6Addr>().unwrap().octets();
+    let synack6 = build_synthetic_ipv6_tcp_packet(
+        v6_a,
+        local_v6,
+        443,
+        52002,
+        7000,
+        1000,
+        TCP_SYN | TCP_ACK,
+        52, // 64-52=12 hops -> autottl=10
+        65535,
+        &[],
+    );
+    assert_eq!(
+        process_packet(&synack6, false, 300, &mut ct, &policy, &mut stats),
+        PacketAction::Pass
+    );
+    let sibling_v6 = build_synthetic_ipv6_tcp_packet(
+        local_v6,
+        v6_b,
+        52003,
+        443,
+        4000,
+        5000,
+        TCP_ACK | TCP_PSH,
+        64,
+        64240,
+        &tls,
+    );
+    match process_packet(&sibling_v6, true, 400, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            let fake = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(fake.ttl, compute_autottl(52, "2:3-20"));
+            assert_eq!(fake.ttl, 10);
+        }
+        other => panic!("expected Replace with IPv6 subnet autottl, got {other:?}"),
+    }
+    assert_eq!(stats.subnet_autottl_hits, 2);
+    assert_eq!(stats.ipv6_packets_desynced, 1);
 }

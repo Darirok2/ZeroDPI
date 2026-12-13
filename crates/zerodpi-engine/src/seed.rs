@@ -157,6 +157,30 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
         ..Default::default()
     };
 
+    let make_cloudflare = |seqovl: Option<u16>| BranchPolicy {
+        branch: BranchKind::TcpCloudflare,
+        enabled: true,
+        actions: vec![
+            DesyncAction::Fake,
+            DesyncAction::Multisplit,
+            DesyncAction::InboundRstShield,
+        ],
+        fooling: vec![FoolingMode::BadSeq, FoolingMode::HopByHop],
+        split_pos: vec![
+            SplitPos::Abs(1),
+            SplitPos::MarkerOffset {
+                marker: "midsld".into(),
+                offset: 0,
+            },
+        ],
+        repeats: 4,
+        autottl: Some("2:3-20".into()),
+        seqovl,
+        fake_payload: tls_alt.clone(),
+        badseq_increment: Some(1000),
+        ..Default::default()
+    };
+
     vec![
         StrategyGenome {
             id: "zerodpi-builtin-general-alt".into(),
@@ -165,6 +189,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 make_quic(6),
                 make_voice(),
                 make_media(None),
+                make_cloudflare(None),
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
@@ -219,6 +244,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 make_quic(6),
                 make_voice(),
                 make_media(Some(681)),
+                make_cloudflare(Some(568)),
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
@@ -270,6 +296,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 make_quic(4),
                 make_voice(),
                 make_media(None),
+                make_cloudflare(None),
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
@@ -301,6 +328,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 make_quic(6),
                 make_voice(),
                 make_media(None),
+                make_cloudflare(None),
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
@@ -362,6 +390,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 make_quic(8),
                 make_voice(),
                 make_media(Some(681)),
+                make_cloudflare(None),
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
@@ -398,6 +427,7 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                 make_quic(6),
                 make_voice(),
                 make_media(Some(681)),
+                make_cloudflare(Some(568)),
                 BranchPolicy {
                     branch: BranchKind::TcpGoogle,
                     enabled: true,
@@ -534,6 +564,7 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
     let mut filter_udp: Option<String> = None;
     let mut filter_l7: Option<String> = None;
     let mut hostlists: Vec<String> = Vec::new();
+    let mut ipsets: Vec<String> = Vec::new();
     let mut hostlist_domains: Option<String> = None;
     let mut wssize_opts: Option<(u16, u8)> = None;
     let mut wssize_cutoff: Option<u8> = None;
@@ -553,6 +584,7 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
             "--filter-udp" => filter_udp = Some(val.to_string()),
             "--filter-l7" => filter_l7 = Some(val.to_string()),
             "--hostlist" => hostlists.push(val.to_string()),
+            "--ipset" => ipsets.push(val.to_string()),
             "--hostlist-domains" => hostlist_domains = Some(val.to_string()),
             "--ip-id" => {
                 policy.ip_id = parse_ip_id_mode(val);
@@ -678,6 +710,7 @@ fn parse_branch_tokens(tokens: &[String]) -> Option<BranchPolicy> {
         filter_udp.as_deref(),
         filter_l7.as_deref(),
         &hostlists,
+        &ipsets,
         hostlist_domains.as_deref(),
     )?;
 
@@ -951,6 +984,7 @@ fn classify_branch(
     filter_udp: Option<&str>,
     filter_l7: Option<&str>,
     hostlists: &[String],
+    ipsets: &[String],
     hostlist_domains: Option<&str>,
 ) -> Option<BranchKind> {
     if filter_udp == Some("443") || filter_l7.is_some_and(|l| l.contains("quic")) {
@@ -969,6 +1003,27 @@ fn classify_branch(
     }
     if hostlists.iter().any(|h| h.contains("list-google.txt")) {
         return Some(BranchKind::TcpGoogle);
+    }
+    let has_general_list = hostlists
+        .iter()
+        .any(|h| h.to_ascii_lowercase().contains("list-general"))
+        || ipsets
+            .iter()
+            .any(|ip| ip.to_ascii_lowercase().contains("ipset-all"));
+    let is_cloudflare = !has_general_list
+        && (hostlists
+            .iter()
+            .any(|h| h.to_ascii_lowercase().contains("cloudflare"))
+            || ipsets
+                .iter()
+                .any(|ip| ip.to_ascii_lowercase().contains("cloudflare"))
+            || hostlist_domains.is_some_and(|d| d.to_ascii_lowercase().contains("cloudflare")));
+    if is_cloudflare
+        && filter_tcp != Some("80")
+        && (filter_tcp.is_some_and(|p| p.contains("443"))
+            || filter_l7.is_some_and(|l| l.contains("tls")))
+    {
+        return Some(BranchKind::TcpCloudflare);
     }
     if filter_tcp.is_some_and(|p| p.contains("443")) {
         return Some(BranchKind::TcpGeneral443);

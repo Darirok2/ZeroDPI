@@ -26,6 +26,8 @@ pub struct DesyncStats {
     pub packets_seen: u64,
     pub packets_passed: u64,
     pub packets_desynced: u64,
+    pub ipv6_packets_desynced: u64,
+    pub subnet_autottl_hits: u64,
     pub packets_emitted: u64,
     pub fake_rsts_dropped: u64,
     pub wssize_clamped: u64,
@@ -99,6 +101,25 @@ pub fn process_packet_with_process(
     }
 }
 
+fn is_ip_excluded_in_policy(ip: IpAddr, policy: &CompiledPolicy) -> bool {
+    policy.general_matcher.exclude_ips.matches_ip(ip)
+        || policy.google_matcher.exclude_ips.matches_ip(ip)
+        || policy.discord_media_matcher.exclude_ips.matches_ip(ip)
+        || policy.cloudflare_matcher.exclude_ips.matches_ip(ip)
+}
+
+fn is_ip_included_in_policy(ip: IpAddr, policy: &CompiledPolicy) -> bool {
+    (!policy.general_matcher.include_ips.is_empty()
+        && policy.general_matcher.include_ips.matches_ip(ip))
+        || (!policy.google_matcher.include_ips.is_empty()
+            && policy.google_matcher.include_ips.matches_ip(ip))
+        || (!policy.discord_media_matcher.include_ips.is_empty()
+            && policy.discord_media_matcher.include_ips.matches_ip(ip))
+        || (policy.branches.contains_key(&BranchKind::TcpCloudflare)
+            && !policy.cloudflare_matcher.include_ips.is_empty()
+            && policy.cloudflare_matcher.include_ips.matches_ip(ip))
+}
+
 fn handle_inbound(
     raw: &[u8],
     parsed: &ParsedPacket,
@@ -112,18 +133,18 @@ fn handle_inbound(
         return PacketAction::Pass;
     }
 
+    let is_excluded_ip = is_ip_excluded_in_policy(parsed.src_ip, policy);
+    let ip_included = is_ip_included_in_policy(parsed.src_ip, policy);
+
     let key = parsed.flow_key(false);
     let entry = conntrack.get_or_insert(key, now_ms);
     entry.inbound_pkts = entry.inbound_pkts.saturating_add(1);
     entry.inbound_bytes = entry
         .inbound_bytes
         .saturating_add(parsed.payload(raw).len() as u32);
-    let is_excluded = policy.general_matcher.exclude_ips.matches_ip(parsed.src_ip)
-        || entry.cached_decision == Some(MatchDecision::Excluded);
-    let is_included = !is_excluded
-        && (entry.cached_decision == Some(MatchDecision::Included)
-            || (!policy.general_matcher.include_ips.is_empty()
-                && policy.general_matcher.include_ips.matches_ip(parsed.src_ip)));
+    let is_excluded = is_excluded_ip || entry.cached_decision == Some(MatchDecision::Excluded);
+    let is_included =
+        !is_excluded && (entry.cached_decision == Some(MatchDecision::Included) || ip_included);
 
     if parsed.is_syn_ack() {
         entry.synack_ttl = Some(parsed.ttl);
@@ -132,23 +153,37 @@ fn handle_inbound(
             Some(bk) => policy.branches.get(&bk).and_then(|b| b.youtube_ws),
             None => policy.any_youtube_ws,
         };
+        let wssize_applied_pkts = entry.wssize_applied_pkts;
+        let mut clamp_action: Option<(Vec<u8>, bool)> = None;
         if is_included && let Some((win, scale, cutoff_pkts)) = yt_ws {
-            if entry.wssize_applied_pkts < cutoff_pkts as u16
+            if wssize_applied_pkts < cutoff_pkts as u16
                 && let Some(clamped) = clamp_tcp_window_and_scale(raw, parsed, win, Some(scale))
             {
                 entry.wssize_applied_pkts = entry.wssize_applied_pkts.saturating_add(1);
-                stats.youtube_ws_clamped += 1;
-                stats.packets_desynced += 1;
-                stats.packets_emitted += 1;
-                return PacketAction::Replace(vec![clamped]);
+                clamp_action = Some((clamped, true));
             }
         } else if is_included
             && let Some(win) = policy.any_wssize
             && parsed.window > win
             && let Some(clamped) = clamp_tcp_window(raw, parsed, win)
         {
-            stats.wssize_clamped += 1;
+            clamp_action = Some((clamped, false));
+        }
+
+        if !is_excluded {
+            conntrack.record_subnet_synack_ttl(parsed.src_ip, parsed.ttl, now_ms);
+        }
+
+        if let Some((clamped, is_yt)) = clamp_action {
+            if is_yt {
+                stats.youtube_ws_clamped += 1;
+            } else {
+                stats.wssize_clamped += 1;
+            }
             stats.packets_desynced += 1;
+            if parsed.is_ipv6 {
+                stats.ipv6_packets_desynced += 1;
+            }
             stats.packets_emitted += 1;
             return PacketAction::Replace(vec![clamped]);
         }
@@ -177,7 +212,7 @@ fn handle_outbound_tcp(
     let payload = parsed.payload(raw);
     if payload.is_empty() {
         if parsed.is_syn_only()
-            && !policy.general_matcher.exclude_ips.matches_ip(parsed.dst_ip)
+            && !is_ip_excluded_in_policy(parsed.dst_ip, policy)
             && (policy.general_matcher.include_ips.is_empty()
                 || policy.general_matcher.include_ips.matches_ip(parsed.dst_ip))
             && let Some(branch) = policy.branches.get(&BranchKind::TcpGeneral443)
@@ -191,14 +226,16 @@ fn handle_outbound_tcp(
             )
         {
             stats.packets_desynced += 1;
+            if parsed.is_ipv6 {
+                stats.ipv6_packets_desynced += 1;
+            }
             stats.packets_emitted += 1;
             return PacketAction::Replace(vec![syn_pkt]);
         }
         if (parsed.tcp_flags & TCP_ACK) != 0 && !parsed.is_rst() && !parsed.is_syn_only() {
             let key = parsed.flow_key(true);
-            let ip_included = !policy.general_matcher.exclude_ips.matches_ip(parsed.dst_ip)
-                && !policy.general_matcher.include_ips.is_empty()
-                && policy.general_matcher.include_ips.matches_ip(parsed.dst_ip);
+            let ip_included = !is_ip_excluded_in_policy(parsed.dst_ip, policy)
+                && is_ip_included_in_policy(parsed.dst_ip, policy);
             let entry_opt = if ip_included && policy.any_youtube_ws.is_some() {
                 Some(conntrack.get_or_insert(key, now_ms))
             } else {
@@ -224,6 +261,9 @@ fn handle_outbound_tcp(
                     {
                         stats.youtube_ws_clamped += 1;
                         stats.packets_desynced += 1;
+                        if parsed.is_ipv6 {
+                            stats.ipv6_packets_desynced += 1;
+                        }
                         stats.packets_emitted += 1;
                         return PacketAction::Replace(vec![clamped]);
                     }
@@ -369,6 +409,9 @@ fn handle_outbound_tcp(
                 }
                 stats.stream_anti16kb_applied += 1;
                 stats.packets_desynced += 1;
+                if parsed.is_ipv6 {
+                    stats.ipv6_packets_desynced += 1;
+                }
                 stats.packets_emitted += chunks.len() as u64;
                 return PacketAction::Replace(chunks);
             }
@@ -379,6 +422,9 @@ fn handle_outbound_tcp(
         {
             stats.youtube_ws_clamped += 1;
             stats.packets_desynced += 1;
+            if parsed.is_ipv6 {
+                stats.ipv6_packets_desynced += 1;
+            }
             stats.packets_emitted += 1;
             return PacketAction::Replace(vec![clamped]);
         }
@@ -401,13 +447,27 @@ fn handle_outbound_tcp(
         active_l7 = L7Metadata::None;
     }
 
+    let mut used_subnet_autottl = false;
+    let effective_synack_ttl = if let Some(t) = synack_ttl {
+        Some(t)
+    } else if branch.policy.ttl.is_none() && branch.policy.autottl.is_some() {
+        if let Some(sub_ttl) = conntrack.lookup_subnet_synack_ttl(parsed.dst_ip, now_ms) {
+            used_subnet_autottl = true;
+            Some(sub_ttl)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut out_packets = craft_tcp_desync_sequence(
         raw,
         parsed,
         &working_payload,
         &active_l7,
         branch,
-        synack_ttl,
+        effective_synack_ttl,
         is_continuation_chunk,
     );
 
@@ -427,7 +487,13 @@ fn handle_outbound_tcp(
             }
             stats.youtube_ws_clamped += 1;
         }
+        if used_subnet_autottl {
+            stats.subnet_autottl_hits += 1;
+        }
         stats.packets_desynced += 1;
+        if parsed.is_ipv6 {
+            stats.ipv6_packets_desynced += 1;
+        }
         stats.packets_emitted += out_packets.len() as u64;
         PacketAction::Replace(out_packets)
     }
@@ -484,6 +550,10 @@ fn match_tcp_branch(
     dst_ip: IpAddr,
     policy: &CompiledPolicy,
 ) -> (MatchDecision, BranchKind) {
+    if policy.general_matcher.evaluate(host, Some(dst_ip)) == MatchDecision::Excluded {
+        return (MatchDecision::Excluded, BranchKind::TcpGeneral443);
+    }
+
     if policy.branches.contains_key(&BranchKind::TcpDiscordMedia) {
         let d = policy.discord_media_matcher.evaluate(host, Some(dst_ip));
         if d == MatchDecision::Excluded {
@@ -501,6 +571,18 @@ fn match_tcp_branch(
         }
         if d == MatchDecision::Included && dst_port == 443 {
             return (MatchDecision::Included, BranchKind::TcpGoogle);
+        }
+    }
+
+    if policy.branches.contains_key(&BranchKind::TcpCloudflare) {
+        let d = policy.cloudflare_matcher.evaluate(host, Some(dst_ip));
+        if d == MatchDecision::Excluded {
+            return (MatchDecision::Excluded, BranchKind::TcpCloudflare);
+        }
+        if d == MatchDecision::Included
+            && matches!(dst_port, 443 | 2053 | 2083 | 2087 | 2096 | 8443)
+        {
+            return (MatchDecision::Included, BranchKind::TcpCloudflare);
         }
     }
 
@@ -711,7 +793,12 @@ fn build_fake_opts(
             }
             FoolingMode::DataNoAck => opts.data_no_ack = true,
             FoolingMode::Ts => opts.ts_increment = Some(-600_000),
-            FoolingMode::None | FoolingMode::HopByHop => {}
+            FoolingMode::HopByHop => {
+                if parsed.is_ipv6 {
+                    opts.hop_by_hop = true;
+                }
+            }
+            FoolingMode::None => {}
         }
     }
 
@@ -924,6 +1011,9 @@ fn handle_outbound_udp(
             stats.discord_process_udp_desynced += 1;
         }
         stats.packets_desynced += 1;
+        if parsed.is_ipv6 {
+            stats.ipv6_packets_desynced += 1;
+        }
         stats.packets_emitted += out.len() as u64;
         return PacketAction::Replace(out);
     }
@@ -973,6 +1063,9 @@ fn handle_outbound_udp(
 
     stats.quic_desynced += 1;
     stats.packets_desynced += 1;
+    if parsed.is_ipv6 {
+        stats.ipv6_packets_desynced += 1;
+    }
     stats.packets_emitted += out.len() as u64;
     PacketAction::Replace(out)
 }

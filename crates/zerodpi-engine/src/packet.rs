@@ -138,7 +138,7 @@ fn parse_ipv6(data: &[u8]) -> Option<ParsedPacket> {
 
     // Skip common extension headers if present (hop-by-hop=0, routing=43, dstopt=60)
     let mut offset = 40usize;
-    for _ in 0..4 {
+    for _ in 0..8 {
         if matches!(proto, 0 | 43 | 60) && offset + 2 <= total_len {
             let next = data[offset];
             let ext_len = ((data[offset + 1] as usize) + 1) * 8;
@@ -402,6 +402,7 @@ pub struct TcpCraftOpts {
     pub add_md5sig: bool,
     pub ts_increment: Option<i32>,
     pub data_no_ack: bool,
+    pub hop_by_hop: bool,
 }
 
 /// Crafts a new TCP/IP packet from `template` with `new_payload` and evasion options.
@@ -414,19 +415,39 @@ pub fn build_tcp_packet(
     if parsed.l4_proto != IPPROTO_TCP {
         return None;
     }
+    let hop_opts_len = if parsed.is_ipv6 && opts.hop_by_hop {
+        8usize
+    } else {
+        0usize
+    };
     let extra_md5 = if opts.add_md5sig && parsed.l4_header_len + 20 <= 60 {
         20usize
     } else {
         0usize
     };
     let new_l4_hdr_len = parsed.l4_header_len + extra_md5;
-    let new_total_len = parsed.l4_offset + new_l4_hdr_len + new_payload.len();
+    let new_total_len = parsed.l4_offset + hop_opts_len + new_l4_hdr_len + new_payload.len();
     if !parsed.is_ipv6 && new_total_len > u16::MAX as usize {
+        return None;
+    }
+    if parsed.is_ipv6 && (new_total_len - 40) > u16::MAX as usize {
         return None;
     }
 
     let mut out = Vec::with_capacity(new_total_len);
-    out.extend_from_slice(&template[..parsed.payload_offset]);
+    if hop_opts_len > 0 {
+        if parsed.l4_offset < 40 || template.len() < parsed.payload_offset {
+            return None;
+        }
+        out.extend_from_slice(&template[..40]);
+        let next_proto_after_base = out[6];
+        out[6] = 0; // IPPROTO_HOPOPTS
+        // Valid 8-byte IPv6 Hop-by-Hop header with PadN(4) option
+        out.extend_from_slice(&[next_proto_after_base, 0, 0x01, 0x04, 0, 0, 0, 0]);
+        out.extend_from_slice(&template[40..parsed.payload_offset]);
+    } else {
+        out.extend_from_slice(&template[..parsed.payload_offset]);
+    }
     if extra_md5 > 0 {
         // TCP MD5 Signature option (kind=19, len=18, 16-byte dummy digest) + 2 NOP padding = 20B
         out.push(19);
@@ -455,7 +476,7 @@ pub fn build_tcp_packet(
     }
 
     // Update TCP data offset, seq, ack, flags, optional TSval
-    let tcp_off = parsed.l4_offset;
+    let tcp_off = parsed.l4_offset + hop_opts_len;
     let doff_words = (new_l4_hdr_len / 4) as u8;
     out[tcp_off + 12] = (doff_words << 4) | (out[tcp_off + 12] & 0x0f);
 
@@ -470,17 +491,18 @@ pub fn build_tcp_packet(
     }
     out[tcp_off + 13] = flags;
 
-    if let (Some(ts_off), Some(inc)) = (parsed.ts_val_offset, opts.ts_increment)
-        && ts_off + 4 <= out.len()
-    {
-        let old_ts = u32::from_be_bytes([
-            out[ts_off],
-            out[ts_off + 1],
-            out[ts_off + 2],
-            out[ts_off + 3],
-        ]);
-        let new_ts = (old_ts as i64).wrapping_add(inc as i64) as u32;
-        out[ts_off..ts_off + 4].copy_from_slice(&new_ts.to_be_bytes());
+    if let (Some(ts_off), Some(inc)) = (parsed.ts_val_offset, opts.ts_increment) {
+        let shifted_ts_off = ts_off + hop_opts_len;
+        if shifted_ts_off + 4 <= out.len() {
+            let old_ts = u32::from_be_bytes([
+                out[shifted_ts_off],
+                out[shifted_ts_off + 1],
+                out[shifted_ts_off + 2],
+                out[shifted_ts_off + 3],
+            ]);
+            let new_ts = (old_ts as i64).wrapping_add(inc as i64) as u32;
+            out[shifted_ts_off..shifted_ts_off + 4].copy_from_slice(&new_ts.to_be_bytes());
+        }
     }
 
     if !parsed.is_ipv6 {

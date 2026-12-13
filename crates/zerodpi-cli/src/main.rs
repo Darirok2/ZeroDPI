@@ -21,11 +21,11 @@ use progress::{
 };
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, DomainReport, DpiFingerprint, DryRunEvaluator, EvalSource,
-    EvolutionProgressEvent, EvolutionSummary, InterfaceMode, ProbeProtocol, ProbeVerdict,
-    ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec, TargetsConfig,
-    append_local_youtube_ggc_targets, current_memory_stats, generate_html_report,
-    probe_dpi_fingerprint, probe_evaluator_fooling, run_evolution_with_progress,
-    run_evolution_with_seeds, run_scan_with_progress,
+    EvolutionProgressEvent, EvolutionSummary, InterfaceMode, OptimizationProfile, ProbeProtocol,
+    ProbeVerdict, ReportContext, ScanProgressEvent, ScanReport, StrategyEvaluator, TargetSpec,
+    TargetsConfig, append_local_youtube_ggc_targets, current_memory_stats, generate_html_report,
+    pick_winner_for_profile, probe_dpi_fingerprint, probe_evaluator_fooling,
+    run_evolution_with_progress, run_evolution_with_seeds, run_scan_with_progress,
 };
 use zerodpi_dns::{
     DnsProxyConfig, DnsProxyStats, DnsUpstreamKind, flush_system_dns_cache, run_dns_proxy,
@@ -44,6 +44,10 @@ use zerodpi_engine::windivert::{
     WinDivertApi, build_socket_tracker_filter, detect_physical_if_index,
 };
 use zerodpi_engine::{BranchKind, DesyncAction, StrategyGenome, import_zapret_seeds};
+use zerodpi_router::{
+    HybridAutopilotServer, PersonalVpnProfile, UpstreamProxyConfig, WHITELIST_VPN_WARNING,
+    build_hybrid_policy_from_scan, export_singbox_hybrid_json,
+};
 use zerodpi_tgproxy::{
     DcStatus, TgProxyConfig, TgProxyStats, build_tg_socks_links, check_all_telegram_dcs,
     run_tg_proxy,
@@ -100,6 +104,23 @@ impl From<IfaceArg> for InterfaceMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EvolveProfileArg {
+    Balanced,
+    Stability,
+    Latency,
+}
+
+impl From<EvolveProfileArg> for OptimizationProfile {
+    fn from(arg: EvolveProfileArg) -> Self {
+        match arg {
+            EvolveProfileArg::Balanced => Self::Balanced,
+            EvolveProfileArg::Stability => Self::MaxStability,
+            EvolveProfileArg::Latency => Self::MinLatency,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Run low-level TLS 1.2/1.3, HTTP/2 >=64KB, QUIC and optional UDP probes on current network state
@@ -151,6 +172,8 @@ enum Commands {
         seed: Option<u64>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = EvolveProfileArg::Balanced)]
+        profile: EvolveProfileArg,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -420,6 +443,25 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Hybrid 4-lane autopilot router (Direct RU/Banks/Games + DPI Bypass + TG-WS + Personal VPN)
+    Router {
+        #[arg(long, default_value = "127.0.0.1:1090")]
+        listen: String,
+        #[arg(long)]
+        vpn_uri: Option<String>,
+        #[arg(long)]
+        upstream_socks: Option<String>,
+        #[arg(long)]
+        tg_proxy: Option<String>,
+        #[arg(long)]
+        export_singbox: Option<PathBuf>,
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__watchdog", hide = true)]
     Watchdog {
         #[arg(long)]
@@ -607,6 +649,7 @@ async fn main() -> Result<()> {
         Commands::Stats { .. } => "stats",
         Commands::Reload { .. } => "reload",
         Commands::Relay { .. } => "relay",
+        Commands::Router { .. } => "router",
         Commands::Watchdog { .. } => "watchdog",
     };
 
@@ -775,6 +818,7 @@ async fn main() -> Result<()> {
             isp,
             seed,
             db,
+            profile,
             json,
             no_hub_report,
         } => {
@@ -823,10 +867,12 @@ async fn main() -> Result<()> {
                     )?
                 };
 
+                let opt_profile: OptimizationProfile = profile.into();
                 if json {
                     println!("{}", serde_json::to_string_pretty(&summary.top5)?);
                 } else {
                     print_evolution_summary(&summary, &store, &db_path);
+                    print_nsga2_profile_recommendation(&summary, opt_profile);
                 }
             } else {
                 run_live_evolution(
@@ -842,6 +888,12 @@ async fn main() -> Result<()> {
                     &audit,
                 )
                 .await?;
+                if !json {
+                    println!(
+                        "NSGA-II активный профиль выбора: {}",
+                        OptimizationProfile::from(profile).as_str()
+                    );
+                }
             }
         }
         Commands::Backup { config, dir } => {
@@ -1229,6 +1281,30 @@ async fn main() -> Result<()> {
                 lan_user.as_deref(),
                 lan_pass.as_deref(),
                 !no_direct_passthrough,
+                json,
+                &audit,
+            )
+            .await?;
+        }
+        Commands::Router {
+            listen,
+            vpn_uri,
+            upstream_socks,
+            tg_proxy,
+            export_singbox,
+            config,
+            db,
+            json,
+        } => {
+            let app_cfg = AppConfig::load_or_default(&config)?;
+            run_router_cli(
+                &app_cfg,
+                db.as_deref(),
+                &listen,
+                vpn_uri.as_deref(),
+                upstream_socks.as_deref(),
+                tg_proxy.as_deref(),
+                export_singbox.as_deref(),
                 json,
                 &audit,
             )
@@ -2587,6 +2663,41 @@ pub(crate) fn print_evolution_summary(
     } else {
         println!("Needs Tunnel: {}", summary.needs_tunnel.join(", "));
     }
+
+    if !summary.pareto_front.is_empty() {
+        println!();
+        println!("=== NSGA-II PARETO FRONT (пробой × пинг × сложность) ===");
+        for (idx, p) in summary.pareto_front.iter().take(6).enumerate() {
+            println!(
+                "  #{} [rank={}] {:<28} | success={:.1}% | lat={:.0}ms | complexity={} | crowd={}",
+                idx + 1,
+                p.rank,
+                truncate(&p.strategy.genome.name, 27),
+                p.objectives.success * 100.0,
+                p.objectives.latency_ms,
+                p.objectives.complexity as usize,
+                if p.crowding_distance.is_finite() {
+                    format!("{:.3}", p.crowding_distance)
+                } else {
+                    "INF".to_string()
+                }
+            );
+        }
+    }
+}
+
+fn print_nsga2_profile_recommendation(summary: &EvolutionSummary, profile: OptimizationProfile) {
+    if let Some(winner) = pick_winner_for_profile(summary, profile) {
+        let h12: String = winner.genome_hash.chars().take(12).collect();
+        println!(
+            "NSGA-II [{}]: лидер '{}' ({h12}, fitness={:.4}, success={:.1}%, complexity={})",
+            profile.as_str(),
+            winner.genome.name,
+            winner.fitness,
+            winner.success_ratio * 100.0,
+            winner.complexity
+        );
+    }
 }
 
 fn summarize_genome_techniques(genome: &StrategyGenome) -> String {
@@ -3548,6 +3659,210 @@ pub(crate) async fn run_relay_cli(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_router_cli(
+    app_cfg: &AppConfig,
+    db: Option<&Path>,
+    listen: &str,
+    vpn_uri: Option<&str>,
+    upstream_socks: Option<&str>,
+    tg_proxy: Option<&str>,
+    export_singbox: Option<&Path>,
+    json: bool,
+    audit: &AuditLogger,
+) -> Result<()> {
+    let listen_addr: std::net::SocketAddr = listen
+        .parse()
+        .with_context(|| format!("некорректный адрес --listen '{listen}'"))?;
+
+    let vpn_profile = match vpn_uri.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            PersonalVpnProfile::parse(raw)
+                .map_err(|e| anyhow::anyhow!("Ошибка разбора --vpn-uri: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let upstream_cfg = match upstream_socks.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let normalized = if raw.contains("://") {
+                raw.to_string()
+            } else {
+                format!("socks5://{raw}")
+            };
+            Some(
+                UpstreamProxyConfig::parse(&normalized)
+                    .map_err(|e| anyhow::anyhow!("Ошибка разбора --upstream-socks: {e}"))?,
+            )
+        }
+        None => match &vpn_profile {
+            Some(PersonalVpnProfile::UpstreamProxy(u)) => Some(u.clone()),
+            _ => None,
+        },
+    };
+
+    let tg_addr: Option<std::net::SocketAddr> = tg_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .with_context(|| format!("некорректный адрес --tg-proxy '{s}'"))
+        })
+        .transpose()?;
+
+    let db_path = db.unwrap_or(&app_cfg.storage.cache_db_path);
+    let mut latest_report = None;
+    if let Ok(store) = CacheStore::open(db_path) {
+        let isp_key = store
+            .latest_real_isp_key()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "dryrun-sim".to_string());
+        if let Ok(top) = store.top_strategies_for_profile(&isp_key, 1)
+            && let Some(first) = top.first()
+        {
+            latest_report = Some(first.report.clone());
+        }
+    }
+
+    let policy = build_hybrid_policy_from_scan(latest_report.as_ref(), tg_addr, upstream_cfg, &[]);
+
+    if let Some(ref warn) = policy.whitelist_warning
+        && !json
+    {
+        println!("[WARN] {warn} ({WHITELIST_VPN_WARNING})");
+    }
+
+    if let Some(out_path) = export_singbox {
+        let sb_json = export_singbox_hybrid_json(&policy, vpn_profile.as_ref())
+            .map_err(|e| anyhow::anyhow!("Ошибка экспорта sing-box JSON: {e}"))?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        zerodpi_core::atomic_write(out_path, sb_json.as_bytes())?;
+        audit.info(
+            "router",
+            &format!(
+                "exported_singbox path={} vpn_hosts={}",
+                out_path.display(),
+                policy.vpn_hosts.len()
+            ),
+        );
+        if json {
+            println!("{sb_json}");
+        } else {
+            println!(
+                "[OK] Гибридный профиль sing-box сохранён -> {} (IpBlocked-хостов: {})",
+                out_path.display(),
+                policy.vpn_hosts.len()
+            );
+            if let Some(ref prof) = vpn_profile {
+                println!("     VPN профиль: {}", prof.redacted_summary());
+            }
+        }
+        return Ok(());
+    }
+
+    let server = HybridAutopilotServer::bind(listen_addr, policy.clone()).await?;
+    let bound = server.local_addr()?;
+    let stats = server.stats();
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mode": "hybrid_router",
+                "listen": bound.to_string(),
+                "vpn_profile": vpn_profile.as_ref().map(|p| p.redacted_summary()),
+                "vpn_hosts": policy.vpn_hosts,
+                "tg_proxy": policy.tg_ws_socks_addr.map(|a| a.to_string()),
+                "whitelist_suspected": policy.whitelist_suspected,
+            }))?
+        );
+    } else {
+        println!("========================================================================");
+        println!("  ZeroDPI Hybrid Autopilot (DPI + Personal VPN + TG-WS + Direct РФ/Игры)");
+        println!("  SOCKS5/HTTP   : {bound}");
+        println!(
+            "  Личный VPN    : {}",
+            vpn_profile
+                .as_ref()
+                .map(|p| p.redacted_summary())
+                .unwrap_or_else(|| "не задан".to_string())
+        );
+        println!(
+            "  Upstream SOCKS: {}",
+            policy
+                .upstream_vpn_proxy
+                .as_ref()
+                .map(|u| format!("{}:{}", u.host, u.port))
+                .unwrap_or_else(|| "нет".to_string())
+        );
+        println!(
+            "  TG WS-Proxy   : {}",
+            policy
+                .tg_ws_socks_addr
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "не подключен".to_string())
+        );
+        println!("  IpBlocked хост: {}", policy.vpn_hosts.len());
+        println!("  Нажмите Ctrl+C для остановки...");
+        println!("========================================================================");
+    }
+
+    audit.info(
+        "router",
+        &format!(
+            "started listen={bound} vpn_hosts={} upstream={} tg={}",
+            policy.vpn_hosts.len(),
+            policy.upstream_vpn_proxy.is_some(),
+            policy.tg_ws_socks_addr.is_some()
+        ),
+    );
+
+    let handle = tokio::spawn(async move { server.run(rx).await });
+    tokio::signal::ctrl_c().await?;
+    let _ = tx.send(true);
+    match handle.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err.into()),
+        Err(join_err) => bail!("router task failed: {join_err}"),
+    }
+
+    let snap = stats.snapshot();
+    audit.info(
+        "router",
+        &format!(
+            "stopped total={} direct={} dpi={} vpn={} tg={} err={} tx={} rx={}",
+            snap.connections_total,
+            snap.direct_hits,
+            snap.dpi_bypass_hits,
+            snap.personal_vpn_hits,
+            snap.tg_ws_hits,
+            snap.errors,
+            snap.bytes_tx,
+            snap.bytes_rx
+        ),
+    );
+    if !json {
+        println!(
+            "\n[Router] Остановлен (всего={}, direct={}, dpi={}, vpn={}, tg={}, err={}, tx={}B, rx={}B).",
+            snap.connections_total,
+            snap.direct_hits,
+            snap.dpi_bypass_hits,
+            snap.personal_vpn_hits,
+            snap.tg_ws_hits,
+            snap.errors,
+            snap.bytes_tx,
+            snap.bytes_rx
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3672,5 +3987,30 @@ mod tests {
                 ..
             })
         ));
+
+        let ev_prof =
+            Cli::try_parse_from(["zerodpi", "evolve", "--dry-run", "--profile", "stability"])
+                .unwrap();
+        assert!(matches!(
+            ev_prof.command,
+            Some(Commands::Evolve {
+                dry_run: true,
+                profile: EvolveProfileArg::Stability,
+                ..
+            })
+        ));
+
+        let rtr = Cli::try_parse_from([
+            "zerodpi",
+            "router",
+            "--listen",
+            "127.0.0.1:1090",
+            "--tg-proxy",
+            "127.0.0.1:1080",
+            "--upstream-socks",
+            "socks5://127.0.0.1:10808",
+        ])
+        .unwrap();
+        assert!(matches!(rtr.command, Some(Commands::Router { .. })));
     }
 }

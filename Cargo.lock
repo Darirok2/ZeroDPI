@@ -1175,6 +1175,7 @@ dependencies = [
  "zerodpi-dns",
  "zerodpi-edge",
  "zerodpi-engine",
+ "zerodpi-router",
  "zerodpi-tgproxy",
 ]
 

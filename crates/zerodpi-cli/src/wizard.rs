@@ -45,8 +45,8 @@ use crate::win::uri::register_zerodpi_uri_scheme_hkcu;
 use crate::{
     clean_domain_and_port, current_active_strategy_pair, print_dc_probe_table,
     print_evolution_summary, print_scan_report, run_apply_command, run_doctor_command,
-    run_export_tunnel_command, run_live_evolution, run_relay_cli, run_reload_cli, run_stats_cli,
-    run_test_domain_command,
+    run_export_tunnel_command, run_live_evolution, run_relay_cli, run_reload_cli, run_router_cli,
+    run_stats_cli, run_test_domain_command,
 };
 
 pub async fn run_wizard(
@@ -1339,8 +1339,9 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
         println!("  [8] Живая статистика службы (zerodpi stats)");
         println!("  [9] Hot-reload списков без перезапуска службы (zerodpi reload)");
         println!("  [10] Relay / LAN Proxy для IpBlocked и раздачи в Wi-Fi (zerodpi relay)");
+        println!("  [11] Гибрид DPI + личный VPN (zerodpi router / sing-box)");
         println!("  [0] Назад в главное меню");
-        let sub = prompt_line("Выбор [0-10]: ")?;
+        let sub = prompt_line("Выбор [0-11]: ")?;
         match sub.trim() {
             "0" | "" => break,
             "1" => run_doctor_command(app_cfg, audit).await?,
@@ -1479,6 +1480,57 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                     println!("[INFO] {err}");
                 }
             }
+            "11" => {
+                let listen_in =
+                    prompt_line("Адрес локального гибридного роутера [Enter=127.0.0.1:1090]: ")?;
+                let listen = if listen_in.trim().is_empty() {
+                    "127.0.0.1:1090".to_string()
+                } else {
+                    listen_in.trim().to_string()
+                };
+                let vpn_in =
+                    prompt_line("Личный VPN URI (vless:// / ss:// / WireGuard, Enter=нет): ")?;
+                let socks_in = prompt_line(
+                    "Локальный upstream SOCKS5/HTTP для VPN-полосы (напр. 127.0.0.1:10808, Enter=нет): ",
+                )?;
+                let tg_in =
+                    prompt_line("Локальный TG WS-Proxy (напр. 127.0.0.1:1080, Enter=нет): ")?;
+                let sb_in = prompt_line(
+                    "Экспортировать sing-box JSON в файл вместо запуска (путь, Enter=запустить прокси): ",
+                )?;
+                let sb_path = if sb_in.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(sb_in.trim()))
+                };
+                if let Err(err) = run_router_cli(
+                    app_cfg,
+                    None,
+                    &listen,
+                    if vpn_in.trim().is_empty() {
+                        None
+                    } else {
+                        Some(vpn_in.trim())
+                    },
+                    if socks_in.trim().is_empty() {
+                        None
+                    } else {
+                        Some(socks_in.trim())
+                    },
+                    if tg_in.trim().is_empty() {
+                        None
+                    } else {
+                        Some(tg_in.trim())
+                    },
+                    sb_path.as_deref(),
+                    false,
+                    audit,
+                )
+                .await
+                {
+                    println!("[INFO] {err}");
+                }
+            }
             other => println!("Неизвестный пункт '{other}'."),
         }
     }
@@ -1588,6 +1640,7 @@ pub fn format_pro_cheatsheet() -> &'static str {
      zerodpi tg-proxy [--listen 127.0.0.1:1080] [--relay wss://...] [--check-dcs] [--no-split] [--json]\n\
      zerodpi dns-proxy [--listen 127.0.0.1:5353] [--upstream cloudflare-doh,google-doh] [--allow-type65] [--flush-cache]\n\
      zerodpi relay [--listen 127.0.0.1:1088] [--relay-url wss://...] [--fallback-url wss://...] [--lan]\n\
+     zerodpi router [--listen 127.0.0.1:1090] [--vpn-uri ...] [--upstream-socks ...] [--tg-proxy ...]\n\
      zerodpi stats [--json] | zerodpi reload [--json]\n\
      zerodpi test <domain> [--repeats 2]\n\
      zerodpi doctor\n\
@@ -1687,6 +1740,7 @@ mod tests {
             "tg-proxy",
             "dns-proxy",
             "relay",
+            "router",
             "stats",
             "reload",
             "test",

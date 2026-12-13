@@ -15,6 +15,7 @@ zerodpi-engine = { path = "../zerodpi-engine" }
 zerodpi-tgproxy = { path = "../zerodpi-tgproxy" }
 zerodpi-dns = { path = "../zerodpi-dns" }
 zerodpi-edge = { path = "../zerodpi-edge" }
+zerodpi-router = { path = "../zerodpi-router" }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

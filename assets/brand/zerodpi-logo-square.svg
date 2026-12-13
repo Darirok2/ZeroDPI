@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <radialGradient id="tile-glow" cx="50%" cy="18%" r="76%">
+      <stop offset="0%" stop-color="#1A2B45" />
+      <stop offset="55%" stop-color="#0E1523" />
+      <stop offset="100%" stop-color="#090D15" />
+    </radialGradient>
+    <radialGradient id="split-aura" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="cyan-face" x1="21" y1="21" x2="107" y2="107" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5F3FC" />
+      <stop offset="38%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#0891B2" />
+    </linearGradient>
+    <linearGradient id="blue-face" x1="21" y1="21" x2="107" y2="107" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="45%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" fill="url(#tile-glow)" />
+  <circle cx="64" cy="64" r="48" fill="url(#split-aura)" />
+  <polygon points="21,54 21,37 37,21 44,21 44,34 42.4,34 34,42.4 34,67" fill="url(#cyan-face)" />
+  <polygon points="50,21 107,21 65.25,62.75 56.05,53.55 75.6,34 50,34" fill="url(#cyan-face)" />
+  <polygon points="78,107 21,107 62.75,65.25 71.95,74.45 52.4,94 78,94" fill="url(#blue-face)" />
+  <polygon points="107,74 107,91 91,107 84,107 84,94 85.6,94 94,85.6 94,61" fill="url(#blue-face)" />
+</svg>

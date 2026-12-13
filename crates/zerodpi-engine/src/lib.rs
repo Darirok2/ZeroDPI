@@ -19,11 +19,15 @@ pub mod packet;
 pub mod parser;
 pub mod policy;
 pub mod process_map;
+pub mod reflex;
 pub mod seed;
 pub mod windivert;
 
 pub use conntrack::ConntrackTable;
-pub use desync::{DesyncStats, PacketAction, process_packet, process_packet_with_process};
+pub use desync::{
+    DesyncStats, PacketAction, process_packet, process_packet_with_process,
+    process_packet_with_reflex,
+};
 pub use genome::{
     BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, MAX_PAYLOAD_BYTES, SplitPos,
     StrategyGenome, validate_autottl_spec, validate_payload_ref,
@@ -36,5 +40,8 @@ pub use matcher::{HostMatcher, IpMatcher, MatchDecision, RuleMatcher};
 pub use policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
 pub use process_map::{
     ProcessPolicyConfig, ProcessRole, ProcessSocketMap, SocketEndpointKey, SocketEntry,
+};
+pub use reflex::{
+    LiveReflexTable, ReflexEntry, ReflexPromotionOutcome, ReflexReason, is_hard_protected_domain,
 };
 pub use seed::{SeedLibrary, builtin_fallback_seeds, import_zapret_seeds};

@@ -3,13 +3,13 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
 
-use crate::conntrack::{ConntrackTable, compute_autottl, is_likely_spoofed_rst};
+use crate::conntrack::{ConntrackState, ConntrackTable, compute_autottl, is_likely_spoofed_rst};
 use crate::genome::{BranchKind, DesyncAction, FoolingMode, IpIdMode, SplitPos};
 use crate::matcher::MatchDecision;
 use crate::packet::{
-    IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_PSH, TcpCraftOpts, build_tcp_packet,
-    build_udp_packet, clamp_tcp_window, clamp_tcp_window_and_scale, craft_fake_host_slice,
-    split_tls_into_two_records,
+    IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_FIN, TCP_PSH, TcpCraftOpts,
+    build_tcp_packet, build_udp_packet, clamp_tcp_window, clamp_tcp_window_and_scale,
+    craft_fake_host_slice, split_tls_into_two_records,
 };
 use crate::parser::http::{HttpRequestInfo, parse_http_request};
 use crate::parser::quic::parse_quic_initial_sni;
@@ -19,6 +19,9 @@ use crate::parser::tls::{
 };
 use crate::policy::{CompiledBranch, CompiledPolicy};
 use crate::process_map::ProcessRole;
+use crate::reflex::{
+    LiveReflexTable, ReflexPromotionOutcome, ReflexReason, is_hard_protected_domain,
+};
 use crate::windivert::RIOT_GAME_UDP_PORTS;
 
 #[derive(Debug, Default, Clone)]
@@ -37,6 +40,9 @@ pub struct DesyncStats {
     pub discord_voice_desynced: u64,
     pub process_excluded: u64,
     pub discord_process_udp_desynced: u64,
+    pub reflex_promoted_hosts: u64,
+    pub reflex_hits: u64,
+    pub reflex_protected_skips: u64,
     pub recv_errors: u64,
     pub send_errors: u64,
 }
@@ -74,25 +80,81 @@ pub fn process_packet_with_process(
     stats: &mut DesyncStats,
     process_role: Option<ProcessRole>,
 ) -> PacketAction {
+    let (state, reflex) = conntrack.split_mut();
+    process_packet_inner(
+        raw,
+        is_outbound,
+        now_ms,
+        state,
+        policy,
+        stats,
+        process_role,
+        reflex,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn process_packet_with_reflex(
+    raw: &[u8],
+    is_outbound: bool,
+    now_ms: u64,
+    conntrack: &mut ConntrackTable,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+    process_role: Option<ProcessRole>,
+    reflex: &mut LiveReflexTable,
+) -> PacketAction {
+    let (state, _) = conntrack.split_mut();
+    process_packet_inner(
+        raw,
+        is_outbound,
+        now_ms,
+        state,
+        policy,
+        stats,
+        process_role,
+        reflex,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_packet_inner(
+    raw: &[u8],
+    is_outbound: bool,
+    now_ms: u64,
+    conntrack: &mut ConntrackState,
+    policy: &CompiledPolicy,
+    stats: &mut DesyncStats,
+    process_role: Option<ProcessRole>,
+    reflex: &mut LiveReflexTable,
+) -> PacketAction {
     stats.packets_seen += 1;
 
+    let parsed = ParsedPacket::parse(raw);
+
     if process_role == Some(ProcessRole::Excluded) {
+        if let Some(ref p) = parsed {
+            let key = p.flow_key(is_outbound);
+            let entry = conntrack.get_or_insert(key, now_ms);
+            entry.process_excluded = true;
+            entry.cached_decision = Some(MatchDecision::Excluded);
+        }
         stats.packets_passed += 1;
         stats.process_excluded += 1;
         return PacketAction::Pass;
     }
 
-    let Some(parsed) = ParsedPacket::parse(raw) else {
+    let Some(parsed) = parsed else {
         stats.packets_passed += 1;
         return PacketAction::Pass;
     };
 
     if !is_outbound {
-        return handle_inbound(raw, &parsed, now_ms, conntrack, policy, stats);
+        return handle_inbound(raw, &parsed, now_ms, conntrack, policy, stats, reflex);
     }
 
     match parsed.l4_proto {
-        IPPROTO_TCP => handle_outbound_tcp(raw, &parsed, now_ms, conntrack, policy, stats),
+        IPPROTO_TCP => handle_outbound_tcp(raw, &parsed, now_ms, conntrack, policy, stats, reflex),
         IPPROTO_UDP => handle_outbound_udp(raw, &parsed, policy, stats, process_role),
         _ => {
             stats.packets_passed += 1;
@@ -124,9 +186,10 @@ fn handle_inbound(
     raw: &[u8],
     parsed: &ParsedPacket,
     now_ms: u64,
-    conntrack: &mut ConntrackTable,
+    conntrack: &mut ConntrackState,
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
+    reflex: &mut LiveReflexTable,
 ) -> PacketAction {
     if parsed.l4_proto != IPPROTO_TCP {
         stats.packets_passed += 1;
@@ -135,14 +198,15 @@ fn handle_inbound(
 
     let is_excluded_ip = is_ip_excluded_in_policy(parsed.src_ip, policy);
     let ip_included = is_ip_included_in_policy(parsed.src_ip, policy);
+    let payload = parsed.payload(raw);
 
     let key = parsed.flow_key(false);
     let entry = conntrack.get_or_insert(key, now_ms);
     entry.inbound_pkts = entry.inbound_pkts.saturating_add(1);
-    entry.inbound_bytes = entry
-        .inbound_bytes
-        .saturating_add(parsed.payload(raw).len() as u32);
-    let is_excluded = is_excluded_ip || entry.cached_decision == Some(MatchDecision::Excluded);
+    entry.inbound_bytes = entry.inbound_bytes.saturating_add(payload.len() as u32);
+    let is_excluded = is_excluded_ip
+        || entry.process_excluded
+        || entry.cached_decision == Some(MatchDecision::Excluded);
     let is_included =
         !is_excluded && (entry.cached_decision == Some(MatchDecision::Included) || ip_included);
 
@@ -195,19 +259,95 @@ fn handle_inbound(
     {
         stats.fake_rsts_dropped += 1;
         return PacketAction::Drop;
+    } else if policy.reflex_enabled
+        && !is_excluded
+        && !is_included
+        && !entry.reflex_evaluated
+        && entry.observed_host.is_some()
+    {
+        let reason_opt = if parsed.is_rst() {
+            if entry.is_in_16kb_freeze_window() {
+                Some(ReflexReason::FreezeAt16Kb)
+            } else if let Some(synack_ttl) = entry.synack_ttl
+                && is_likely_spoofed_rst(synack_ttl, parsed.ttl, policy.rst_ttl_threshold)
+            {
+                Some(ReflexReason::SpoofedTtlRst)
+            } else if entry.inbound_bytes < 12_000
+                && entry
+                    .client_hello_ms
+                    .is_none_or(|ch_ms| now_ms.saturating_sub(ch_ms) <= 10_000)
+            {
+                Some(ReflexReason::EarlyRst)
+            } else {
+                None
+            }
+        } else if (parsed.tcp_flags & TCP_FIN) != 0 && entry.is_in_16kb_freeze_window() {
+            Some(ReflexReason::FreezeAt16Kb)
+        } else if entry.inbound_bytes <= 512 && is_fatal_tls_alert(payload) {
+            Some(ReflexReason::TlsAlertAfterHello)
+        } else {
+            None
+        };
+
+        if let Some(reason) = reason_opt
+            && let Some(host) = entry.observed_host.as_deref()
+        {
+            entry.reflex_evaluated = true;
+            if policy.is_host_excluded(host) {
+                stats.reflex_protected_skips += 1;
+            } else {
+                match reflex.promote(host, reason, now_ms) {
+                    ReflexPromotionOutcome::Promoted => {
+                        stats.reflex_promoted_hosts += 1;
+                    }
+                    ReflexPromotionOutcome::HardProtectedSkipped => {
+                        stats.reflex_protected_skips += 1;
+                    }
+                    ReflexPromotionOutcome::AlreadyPromoted
+                    | ReflexPromotionOutcome::InvalidDomain => {}
+                }
+            }
+        }
     }
 
     stats.packets_passed += 1;
     PacketAction::Pass
 }
 
+fn is_fatal_tls_alert(payload: &[u8]) -> bool {
+    payload.len() >= 7
+        && payload[0] == 0x15
+        && payload[1] == 0x03
+        && payload[2] <= 0x04
+        && u16::from_be_bytes([payload[3], payload[4]]) >= 2
+        && payload[5] == 0x02
+}
+
+fn select_reflex_branch(dst_port: u16, policy: &CompiledPolicy) -> Option<BranchKind> {
+    if dst_port == 80 && policy.branches.contains_key(&BranchKind::TcpGeneral80) {
+        return Some(BranchKind::TcpGeneral80);
+    }
+    if policy.branches.contains_key(&BranchKind::TcpGeneral443) {
+        return Some(BranchKind::TcpGeneral443);
+    }
+    [
+        BranchKind::TcpCloudflare,
+        BranchKind::TcpGoogle,
+        BranchKind::TcpDiscordMedia,
+        BranchKind::TcpGeneral80,
+    ]
+    .into_iter()
+    .find(|&bk| policy.branches.contains_key(&bk))
+}
+
 fn handle_outbound_tcp(
     raw: &[u8],
     parsed: &ParsedPacket,
     now_ms: u64,
-    conntrack: &mut ConntrackTable,
+    conntrack: &mut ConntrackState,
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
+    reflex: &mut LiveReflexTable,
 ) -> PacketAction {
     let payload = parsed.payload(raw);
     if payload.is_empty() {
@@ -348,10 +488,27 @@ fn handle_outbound_tcp(
         L7Metadata::None => None,
     };
 
+    if let Some(h) = host {
+        let entry = conntrack.get_or_insert(key, now_ms);
+        entry.record_observed_host(h, matches!(l7, L7Metadata::Tls(_)), now_ms);
+    }
+
     let (decision, branch_kind) = if let (Some(dec), Some(bk)) = (cached_decision, cached_branch) {
         (dec, bk)
     } else {
-        let res = match_tcp_branch(parsed.dst_port, host, parsed.dst_ip, policy);
+        let mut res = match_tcp_branch(parsed.dst_port, host, parsed.dst_ip, policy);
+        if res.0 == MatchDecision::NoMatch
+            && policy.reflex_enabled
+            && let Some(h) = host
+            && !policy.is_host_excluded(h)
+            && !is_hard_protected_domain(h)
+            && !is_ip_excluded_in_policy(parsed.dst_ip, policy)
+            && reflex.is_promoted(h, now_ms)
+            && let Some(rb) = select_reflex_branch(parsed.dst_port, policy)
+        {
+            stats.reflex_hits += 1;
+            res = (MatchDecision::Included, rb);
+        }
         let entry = conntrack.get_or_insert(key, now_ms);
         entry.cached_decision = Some(res.0);
         if res.0 == MatchDecision::Included {
@@ -1068,4 +1225,383 @@ fn handle_outbound_udp(
     }
     stats.packets_emitted += out.len() as u64;
     PacketAction::Replace(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::genome::{BranchPolicy, StrategyGenome};
+    use crate::matcher::{HostMatcher, IpMatcher, RuleMatcher};
+    use crate::packet::{FlowKey, TCP_RST, recalc_ipv4_checksum, recalc_tcp_checksum};
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_tcp_v4(
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        ttl: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total_len = 40 + payload.len();
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[8] = ttl;
+        pkt[9] = IPPROTO_TCP;
+        pkt[12..16].copy_from_slice(&src_ip);
+        pkt[16..20].copy_from_slice(&dst_ip);
+        recalc_ipv4_checksum(&mut pkt);
+
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+        pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+        pkt[32] = 5 << 4;
+        pkt[33] = flags;
+        pkt[34..36].copy_from_slice(&64240u16.to_be_bytes());
+        pkt[40..].copy_from_slice(payload);
+        recalc_tcp_checksum(&mut pkt);
+        pkt
+    }
+
+    fn make_tls_ch(sni: &str) -> Vec<u8> {
+        let sni_b = sni.as_bytes();
+        let list_len = 3 + sni_b.len();
+        let ext_len = 2 + list_len;
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(sni_b.len() as u16).to_be_bytes());
+        ext.extend_from_slice(sni_b);
+        ext.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x33; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let hs_len = body.len();
+        let mut hs = vec![
+            0x01,
+            ((hs_len >> 16) & 0xff) as u8,
+            ((hs_len >> 8) & 0xff) as u8,
+            (hs_len & 0xff) as u8,
+        ];
+        hs.extend_from_slice(&body);
+
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    fn make_general_policy(excluded: &[&str]) -> CompiledPolicy {
+        let mut exc_hosts = HostMatcher::new();
+        for h in excluded {
+            exc_hosts.insert(h);
+        }
+        let mut inc_hosts = HostMatcher::new();
+        inc_hosts.insert("youtube.com");
+        let rm = RuleMatcher {
+            include_hosts: inc_hosts,
+            exclude_hosts: exc_hosts,
+            include_ips: IpMatcher::new(),
+            exclude_ips: IpMatcher::new(),
+        };
+        let genome = StrategyGenome {
+            id: "reflex-unit".into(),
+            name: "reflex-unit".into(),
+            branches: vec![BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                fooling: vec![FoolingMode::BadSeq],
+                split_pos: vec![SplitPos::Abs(1)],
+                repeats: 1,
+                ..Default::default()
+            }],
+        };
+        CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm)
+    }
+
+    #[test]
+    fn test_reflex_promotes_unlisted_sni_on_early_rst_and_hits_next_hello() {
+        let policy = make_general_policy(&[]);
+        let mut ct = ConntrackTable::new();
+        let mut stats = DesyncStats::default();
+
+        let client = [192, 168, 0, 10];
+        let server = [93, 184, 216, 34];
+        let ch = make_tls_ch("unlisted-blocked.example");
+
+        let ch1 = make_tcp_v4(
+            client,
+            server,
+            50001,
+            443,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch,
+        );
+        assert_eq!(
+            process_packet(&ch1, true, 100, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+
+        let rst1 = make_tcp_v4(
+            server,
+            client,
+            443,
+            50001,
+            200,
+            100 + ch.len() as u32,
+            TCP_RST | TCP_ACK,
+            54,
+            &[],
+        );
+        assert_eq!(
+            process_packet(&rst1, false, 120, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+        assert_eq!(stats.reflex_promoted_hosts, 1);
+        assert!(ct.reflex().peek_promoted("unlisted-blocked.example", 130));
+
+        let ch2 = make_tcp_v4(
+            client,
+            server,
+            50002,
+            443,
+            500,
+            600,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch,
+        );
+        match process_packet(&ch2, true, 150, &mut ct, &policy, &mut stats) {
+            PacketAction::Replace(pkts) => assert!(pkts.len() >= 2),
+            other => panic!("expected promoted Replace, got {other:?}"),
+        }
+        assert_eq!(stats.reflex_hits, 1);
+    }
+
+    #[test]
+    fn test_reflex_never_promotes_hard_protected_or_user_excluded_hosts() {
+        let policy = make_general_policy(&["custom-excluded.example"]);
+        let mut ct = ConntrackTable::new();
+        let mut stats = DesyncStats::default();
+        let client = [192, 168, 0, 10];
+
+        for (idx, host) in [
+            "online.sberbank.ru",
+            "gosuslugi.ru",
+            "nalog.gov.ru",
+            "vanguard.riotgames.com",
+            "tbank.ru",
+            "custom-excluded.example",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let port = 51000 + idx as u16;
+            let server = [198, 51, 100, (idx + 1) as u8];
+            let ch = make_tls_ch(host);
+            let pkt = make_tcp_v4(
+                client,
+                server,
+                port,
+                443,
+                100,
+                200,
+                TCP_ACK | TCP_PSH,
+                64,
+                &ch,
+            );
+            assert_eq!(
+                process_packet(&pkt, true, 100, &mut ct, &policy, &mut stats),
+                PacketAction::Pass
+            );
+            let rst = make_tcp_v4(
+                server,
+                client,
+                443,
+                port,
+                200,
+                300,
+                TCP_RST | TCP_ACK,
+                54,
+                &[],
+            );
+            assert_eq!(
+                process_packet(&rst, false, 120, &mut ct, &policy, &mut stats),
+                PacketAction::Pass
+            );
+        }
+
+        assert_eq!(stats.reflex_promoted_hosts, 0);
+        assert_eq!(stats.reflex_protected_skips, 5);
+        assert!(ct.reflex().is_empty());
+
+        // Even if pre-seeded into LiveReflexTable, user exclude list overrides reflex
+        let mut external_reflex = LiveReflexTable::new();
+        assert_eq!(
+            external_reflex.promote("custom-excluded.example", ReflexReason::EarlyRst, 100),
+            ReflexPromotionOutcome::Promoted
+        );
+        let ch_exc = make_tls_ch("custom-excluded.example");
+        let pkt_exc = make_tcp_v4(
+            client,
+            [198, 51, 100, 99],
+            52000,
+            443,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch_exc,
+        );
+        assert_eq!(
+            process_packet_with_reflex(
+                &pkt_exc,
+                true,
+                150,
+                &mut ct,
+                &policy,
+                &mut stats,
+                None,
+                &mut external_reflex
+            ),
+            PacketAction::Pass
+        );
+        assert_eq!(stats.reflex_hits, 0);
+
+        // Excluded process flow is also immune to reflex promotion
+        let ch_game = make_tls_ch("some-unlisted.example");
+        let game_server = [203, 0, 113, 77];
+        let game_pkt = make_tcp_v4(
+            client,
+            game_server,
+            53000,
+            443,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch_game,
+        );
+        assert_eq!(
+            process_packet_with_process(
+                &game_pkt,
+                true,
+                200,
+                &mut ct,
+                &policy,
+                &mut stats,
+                Some(ProcessRole::Excluded)
+            ),
+            PacketAction::Pass
+        );
+        let game_rst = make_tcp_v4(
+            game_server,
+            client,
+            443,
+            53000,
+            200,
+            300,
+            TCP_RST | TCP_ACK,
+            54,
+            &[],
+        );
+        assert_eq!(
+            process_packet(&game_rst, false, 220, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+        assert_eq!(stats.reflex_promoted_hosts, 0);
+        let fk = FlowKey {
+            proto: IPPROTO_TCP,
+            local_ip: IpAddr::V4(Ipv4Addr::from(client)),
+            local_port: 53000,
+            remote_ip: IpAddr::V4(Ipv4Addr::from(game_server)),
+            remote_port: 443,
+        };
+        assert!(ct.get(&fk).unwrap().process_excluded);
+    }
+
+    #[test]
+    fn test_reflex_disabled_in_policy_skips_promotion_and_bypass() {
+        let policy = make_general_policy(&[]).with_reflex_enabled(false);
+        let mut ct = ConntrackTable::new();
+        assert_eq!(
+            ct.reflex_mut()
+                .promote("preseeded.example", ReflexReason::EarlyRst, 50),
+            ReflexPromotionOutcome::Promoted
+        );
+        let mut stats = DesyncStats::default();
+        let client = [192, 168, 0, 10];
+        let server = [203, 0, 113, 10];
+
+        let ch_pre = make_tls_ch("preseeded.example");
+        let pkt_pre = make_tcp_v4(
+            client,
+            server,
+            54000,
+            443,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch_pre,
+        );
+        assert_eq!(
+            process_packet(&pkt_pre, true, 100, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+        assert_eq!(stats.reflex_hits, 0);
+
+        let ch_new = make_tls_ch("new-unlisted.example");
+        let pkt_new = make_tcp_v4(
+            client,
+            server,
+            54001,
+            443,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch_new,
+        );
+        assert_eq!(
+            process_packet(&pkt_new, true, 110, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+        let rst = make_tcp_v4(
+            server,
+            client,
+            443,
+            54001,
+            200,
+            300,
+            TCP_RST | TCP_ACK,
+            54,
+            &[],
+        );
+        assert_eq!(
+            process_packet(&rst, false, 120, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+        assert_eq!(stats.reflex_promoted_hosts, 0);
+    }
 }

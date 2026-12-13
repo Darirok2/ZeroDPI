@@ -168,6 +168,7 @@ pub struct CompiledPolicy {
     pub any_youtube_ws: Option<(u16, u8, u8)>,
     pub any_rst_shield: bool,
     pub process_policy: ProcessPolicyConfig,
+    pub reflex_enabled: bool,
 }
 
 impl CompiledPolicy {
@@ -375,12 +376,38 @@ impl CompiledPolicy {
             any_youtube_ws,
             any_rst_shield,
             process_policy: ProcessPolicyConfig::default(),
+            reflex_enabled: true,
         }
     }
 
     pub fn with_process_policy(mut self, process_policy: ProcessPolicyConfig) -> Self {
         self.process_policy = process_policy;
         self
+    }
+
+    pub fn with_reflex_enabled(mut self, enabled: bool) -> Self {
+        self.reflex_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` if `host` is explicitly excluded by any static/user exclude list.
+    pub fn is_host_excluded(&self, host: &str) -> bool {
+        self.general_matcher.exclude_hosts.matches(host)
+            || self.google_matcher.exclude_hosts.matches(host)
+            || self.discord_media_matcher.exclude_hosts.matches(host)
+            || self.cloudflare_matcher.exclude_hosts.matches(host)
+    }
+
+    /// Returns `true` if `host` is explicitly included by any enabled include list and not excluded.
+    pub fn is_host_included(&self, host: &str) -> bool {
+        if self.is_host_excluded(host) {
+            return false;
+        }
+        self.general_matcher.include_hosts.matches(host)
+            || self.google_matcher.include_hosts.matches(host)
+            || self.discord_media_matcher.include_hosts.matches(host)
+            || (self.branches.contains_key(&BranchKind::TcpCloudflare)
+                && self.cloudflare_matcher.include_hosts.matches(host))
     }
 }
 

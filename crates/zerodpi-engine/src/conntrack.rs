@@ -7,11 +7,14 @@ use crate::genome::{BranchKind, validate_autottl_spec};
 use crate::matcher::MatchDecision;
 use crate::packet::FlowKey;
 use crate::parser::tls::ClientHelloReassembler;
+use crate::reflex::{LiveReflexTable, normalize_reflex_domain};
 
 pub const MAX_FLOWS: usize = 4096;
 pub const FLOW_IDLE_MS: u64 = 30_000;
 pub const MAX_SUBNET_TTL_ENTRIES: usize = 1024;
 pub const SUBNET_TTL_IDLE_MS: u64 = 300_000;
+pub const FREEZE_16KB_MIN_BYTES: u32 = 12_000;
+pub const FREEZE_16KB_MAX_BYTES: u32 = 24_576;
 
 #[derive(Default)]
 pub struct FlowEntry {
@@ -27,6 +30,29 @@ pub struct FlowEntry {
     pub cached_branch: Option<BranchKind>,
     pub reassembler: Option<ClientHelloReassembler>,
     pub last_seen_ms: u64,
+    pub observed_host: Option<String>,
+    pub client_hello_ms: Option<u64>,
+    pub process_excluded: bool,
+    pub reflex_evaluated: bool,
+}
+
+impl FlowEntry {
+    /// Records the normalized host observed from TLS SNI / HTTP Host and marks the initial
+    /// `ClientHello` timestamp when applicable.
+    pub fn record_observed_host(&mut self, host: &str, is_tls_hello: bool, now_ms: u64) {
+        if self.observed_host.is_none() {
+            self.observed_host = normalize_reflex_domain(host)
+                .or_else(|| Some(host.trim().trim_end_matches('.').to_ascii_lowercase()));
+        }
+        if is_tls_hello && self.client_hello_ms.is_none() {
+            self.client_hello_ms = Some(now_ms);
+        }
+    }
+
+    /// Returns `true` when inbound byte volume sits inside the 16KB DPI freeze window.
+    pub fn is_in_16kb_freeze_window(&self) -> bool {
+        (FREEZE_16KB_MIN_BYTES..=FREEZE_16KB_MAX_BYTES).contains(&self.inbound_bytes)
+    }
 }
 
 /// Estimates IP hop distance from observed incoming SYN-ACK TTL.
@@ -159,49 +185,37 @@ impl Default for SubnetTtlCache {
     }
 }
 
-/// Strictly bounded connection table (`MAX_FLOWS` cap prevents unbounded memory growth).
-pub struct ConntrackTable {
+pub(crate) struct ConntrackState {
     entries: HashMap<FlowKey, FlowEntry>,
     subnet_ttl: SubnetTtlCache,
 }
 
-impl ConntrackTable {
-    pub fn new() -> Self {
+impl ConntrackState {
+    fn new() -> Self {
         Self {
             entries: HashMap::with_capacity(512),
             subnet_ttl: SubnetTtlCache::new(),
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn record_subnet_synack_ttl(&mut self, remote_ip: IpAddr, synack_ttl: u8, now_ms: u64) {
+    pub(crate) fn record_subnet_synack_ttl(
+        &mut self,
+        remote_ip: IpAddr,
+        synack_ttl: u8,
+        now_ms: u64,
+    ) {
         self.subnet_ttl.record(remote_ip, synack_ttl, now_ms);
     }
 
-    pub fn lookup_subnet_synack_ttl(&self, remote_ip: IpAddr, now_ms: u64) -> Option<u8> {
+    pub(crate) fn lookup_subnet_synack_ttl(&self, remote_ip: IpAddr, now_ms: u64) -> Option<u8> {
         self.subnet_ttl.lookup(remote_ip, now_ms)
     }
 
-    pub fn subnet_ttl_len(&self) -> usize {
-        self.subnet_ttl.len()
-    }
-
-    pub fn get(&self, key: &FlowKey) -> Option<&FlowEntry> {
-        self.entries.get(key)
-    }
-
-    pub fn get_mut(&mut self, key: &FlowKey) -> Option<&mut FlowEntry> {
+    pub(crate) fn get_mut(&mut self, key: &FlowKey) -> Option<&mut FlowEntry> {
         self.entries.get_mut(key)
     }
 
-    pub fn get_or_insert(&mut self, key: FlowKey, now_ms: u64) -> &mut FlowEntry {
+    pub(crate) fn get_or_insert(&mut self, key: FlowKey, now_ms: u64) -> &mut FlowEntry {
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_FLOWS {
             self.evict_for_capacity(now_ms);
         }
@@ -210,19 +224,12 @@ impl ConntrackTable {
         entry
     }
 
-    pub fn prune_idle(&mut self, now_ms: u64) -> usize {
+    fn prune_idle(&mut self, now_ms: u64) -> usize {
         let before = self.entries.len();
         self.entries
             .retain(|_, v| now_ms.saturating_sub(v.last_seen_ms) <= FLOW_IDLE_MS);
         self.subnet_ttl.prune_expired(now_ms);
         before - self.entries.len()
-    }
-
-    pub fn clear_cached_decisions(&mut self) {
-        for entry in self.entries.values_mut() {
-            entry.cached_decision = None;
-            entry.cached_branch = None;
-        }
     }
 
     fn evict_for_capacity(&mut self, now_ms: u64) {
@@ -237,6 +244,83 @@ impl ConntrackTable {
             .map(|(k, _)| *k)
         {
             self.entries.remove(&oldest_key);
+        }
+    }
+}
+
+/// Strictly bounded connection table (`MAX_FLOWS` cap prevents unbounded memory growth).
+pub struct ConntrackTable {
+    state: ConntrackState,
+    pub reflex: LiveReflexTable,
+}
+
+impl ConntrackTable {
+    pub fn new() -> Self {
+        Self::with_reflex(LiveReflexTable::new())
+    }
+
+    pub fn with_reflex(reflex: LiveReflexTable) -> Self {
+        Self {
+            state: ConntrackState::new(),
+            reflex,
+        }
+    }
+
+    pub fn reflex(&self) -> &LiveReflexTable {
+        &self.reflex
+    }
+
+    pub fn reflex_mut(&mut self) -> &mut LiveReflexTable {
+        &mut self.reflex
+    }
+
+    pub(crate) fn split_mut(&mut self) -> (&mut ConntrackState, &mut LiveReflexTable) {
+        (&mut self.state, &mut self.reflex)
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.entries.is_empty()
+    }
+
+    pub fn record_subnet_synack_ttl(&mut self, remote_ip: IpAddr, synack_ttl: u8, now_ms: u64) {
+        self.state
+            .record_subnet_synack_ttl(remote_ip, synack_ttl, now_ms);
+    }
+
+    pub fn lookup_subnet_synack_ttl(&self, remote_ip: IpAddr, now_ms: u64) -> Option<u8> {
+        self.state.lookup_subnet_synack_ttl(remote_ip, now_ms)
+    }
+
+    pub fn subnet_ttl_len(&self) -> usize {
+        self.state.subnet_ttl.len()
+    }
+
+    pub fn get(&self, key: &FlowKey) -> Option<&FlowEntry> {
+        self.state.entries.get(key)
+    }
+
+    pub fn get_mut(&mut self, key: &FlowKey) -> Option<&mut FlowEntry> {
+        self.state.get_mut(key)
+    }
+
+    pub fn get_or_insert(&mut self, key: FlowKey, now_ms: u64) -> &mut FlowEntry {
+        self.state.get_or_insert(key, now_ms)
+    }
+
+    pub fn prune_idle(&mut self, now_ms: u64) -> usize {
+        let removed = self.state.prune_idle(now_ms);
+        self.reflex.prune_expired(now_ms);
+        removed
+    }
+
+    pub fn clear_cached_decisions(&mut self) {
+        for entry in self.state.entries.values_mut() {
+            entry.cached_decision = None;
+            entry.cached_branch = None;
         }
     }
 }

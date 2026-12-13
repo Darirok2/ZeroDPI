@@ -7,8 +7,8 @@ use std::io::Read;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -127,10 +127,13 @@ pub fn verify_windivert_integrity(dll_path: &Path) -> Result<PathBuf> {
 }
 
 use crate::conntrack::ConntrackTable;
-use crate::desync::{DesyncStats, PacketAction, process_packet_with_process};
+use crate::desync::{
+    DesyncStats, PacketAction, process_packet_with_process, process_packet_with_reflex,
+};
 use crate::packet::{IPPROTO_TCP, IPPROTO_UDP};
 use crate::policy::{LocalPolicyCache, PolicyHotSwap};
 use crate::process_map::{ProcessRole, ProcessSocketMap};
+use crate::reflex::LiveReflexTable;
 
 pub const WINDIVERT_LAYER_NETWORK: u32 = 0;
 pub const WINDIVERT_LAYER_SOCKET: u32 = 3;
@@ -691,6 +694,19 @@ impl WinDivertApi {
         hot_swap: &PolicyHotSwap,
         process_map: Option<&Arc<ProcessSocketMap>>,
     ) -> Result<DesyncStats> {
+        self.run_loop_with_context(handle, stop, hot_swap, process_map, None)
+    }
+
+    /// Runs the batched WinDivert packet loop with optional per-process classification and
+    /// shared `LiveReflexTable` context.
+    pub fn run_loop_with_context(
+        &self,
+        handle: isize,
+        stop: &AtomicBool,
+        hot_swap: &PolicyHotSwap,
+        process_map: Option<&Arc<ProcessSocketMap>>,
+        reflex: Option<&Arc<RwLock<LiveReflexTable>>>,
+    ) -> Result<DesyncStats> {
         const ERROR_NO_DATA: i32 = 232;
         const ERROR_OPERATION_ABORTED: i32 = 995;
         const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
@@ -756,6 +772,11 @@ impl WinDivertApi {
             let now_ms = started.elapsed().as_millis() as u64;
             if now_ms.saturating_sub(last_prune_ms) >= 10_000 {
                 conntrack.prune_idle(now_ms);
+                if let Some(shared_reflex) = reflex
+                    && let Ok(mut guard) = shared_reflex.write()
+                {
+                    guard.prune_expired(now_ms);
+                }
                 last_prune_ms = now_ms;
             }
             let (policy, policy_changed) = cache.get_with_changed(hot_swap);
@@ -796,15 +817,31 @@ impl WinDivertApi {
                     None
                 };
 
-                match process_packet_with_process(
-                    pkt,
-                    is_outbound,
-                    now_ms,
-                    &mut conntrack,
-                    policy,
-                    &mut stats,
-                    process_role,
-                ) {
+                let action = if let Some(shared_reflex) = reflex {
+                    let mut guard = shared_reflex.write().expect("reflex rwlock poisoned");
+                    process_packet_with_reflex(
+                        pkt,
+                        is_outbound,
+                        now_ms,
+                        &mut conntrack,
+                        policy,
+                        &mut stats,
+                        process_role,
+                        &mut guard,
+                    )
+                } else {
+                    process_packet_with_process(
+                        pkt,
+                        is_outbound,
+                        now_ms,
+                        &mut conntrack,
+                        policy,
+                        &mut stats,
+                        process_role,
+                    )
+                };
+
+                match action {
                     PacketAction::Pass => {
                         pass_buf.extend_from_slice(pkt);
                         pass_addrs.push(addr);

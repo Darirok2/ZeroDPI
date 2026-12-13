@@ -35,6 +35,8 @@ use super::ipc_pipe::{
     CONTROL_PIPE_NAME, CpuPercentSampler, IpcPipeServer, IpcRequest, IpcResponse, LiveServiceStats,
     PipeSecurityMode, current_process_memory_mb,
 };
+use super::process::detect_active_games;
+use super::turbo_guard::{GameTurboController, GameTurboTransition, build_game_turbo_genome};
 use super::watchdog::{install_ctrl_handler, is_ctrl_cancelled};
 
 const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
@@ -330,6 +332,7 @@ fn reload_policy_from_disk(
     bin_dir: &Path,
     is_scm_service: bool,
     hot_swap: &PolicyHotSwap,
+    turbo_controller: Option<&Arc<Mutex<GameTurboController>>>,
 ) -> Result<(String, String, u64)> {
     if is_scm_service {
         let acl = Win32AclGuard;
@@ -353,14 +356,28 @@ fn reload_policy_from_disk(
     }
 
     let fresh_proc_cfg = build_process_policy_config(&fresh_app_cfg);
-    let compiled = Arc::new(
+    let normal_compiled = Arc::new(
         CompiledPolicy::compile(&genome, &fresh_app_cfg.zapret_dir)?
-            .with_process_policy(fresh_proc_cfg)
+            .with_process_policy(fresh_proc_cfg.clone())
             .with_reflex_enabled(fresh_app_cfg.safety.live_reflex),
     );
-    let strategy_name = compiled.genome_name.clone();
-    let genome_hash = compiled.genome_hash.clone();
-    let generation = hot_swap.swap(compiled);
+    let active_policy = if let Some(ctrl) = turbo_controller {
+        let turbo_genome = build_game_turbo_genome(&genome);
+        let turbo_compiled = Arc::new(
+            CompiledPolicy::compile(&turbo_genome, &fresh_app_cfg.zapret_dir)?
+                .with_process_policy(fresh_proc_cfg)
+                .with_reflex_enabled(fresh_app_cfg.safety.live_reflex),
+        );
+        let mut guard = ctrl
+            .lock()
+            .map_err(|_| anyhow::anyhow!("game turbo controller mutex poisoned"))?;
+        guard.update_policies(normal_compiled, turbo_compiled)
+    } else {
+        normal_compiled
+    };
+    let strategy_name = active_policy.genome_name.clone();
+    let genome_hash = active_policy.genome_hash.clone();
+    let generation = hot_swap.swap(active_policy);
     Ok((strategy_name, genome_hash, generation))
 }
 
@@ -425,6 +442,16 @@ fn run_engine_for_service(
             .with_process_policy(proc_cfg.clone())
             .with_reflex_enabled(app_cfg.safety.live_reflex),
     );
+    let turbo_genome = build_game_turbo_genome(&genome);
+    let turbo_compiled = Arc::new(
+        CompiledPolicy::compile(&turbo_genome, &app_cfg.zapret_dir)?
+            .with_process_policy(proc_cfg.clone())
+            .with_reflex_enabled(app_cfg.safety.live_reflex),
+    );
+    let turbo_controller = Arc::new(Mutex::new(GameTurboController::new(
+        Arc::clone(&compiled),
+        turbo_compiled,
+    )));
     let hot_swap = Arc::new(PolicyHotSwap::new(compiled));
     let live_counters = Arc::new(LiveDesyncCounters::new());
     let shared_reflex = Arc::new(RwLock::new(LiveReflexTable::default()));
@@ -511,6 +538,7 @@ fn run_engine_for_service(
     let ipc_stop = Arc::new(AtomicBool::new(false));
     let ipc_handler = {
         let hot_swap = Arc::clone(&hot_swap);
+        let turbo_controller = Arc::clone(&turbo_controller);
         let live_counters = Arc::clone(&live_counters);
         let policy_path = cfg.policy_path.clone();
         let config_path = cfg.config_path.clone();
@@ -556,6 +584,7 @@ fn run_engine_for_service(
                     &bin_dir,
                     is_scm_service,
                     &hot_swap,
+                    Some(&turbo_controller),
                 ) {
                     Ok((strategy_name, genome_hash, generation)) => {
                         let reloaded_at_unix = SystemTime::now()
@@ -613,6 +642,49 @@ fn run_engine_for_service(
         }
     };
 
+    let turbo_handle = {
+        let stop = Arc::clone(&stop);
+        let hot_swap = Arc::clone(&hot_swap);
+        let controller = Arc::clone(&turbo_controller);
+        let extra_blocked = app_cfg.safety.blocked_game_processes.clone();
+        let audit = audit.cloned();
+        std::thread::Builder::new()
+            .name("game_turbo_guard".to_string())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let detected = detect_active_games(&extra_blocked);
+                    let transition = match controller.lock() {
+                        Ok(mut guard) => guard.poll_step(&detected, &hot_swap),
+                        Err(_) => GameTurboTransition::None,
+                    };
+                    match transition {
+                        GameTurboTransition::Entered(games) => {
+                            if let Some(log) = audit.as_ref() {
+                                log.info(
+                                    "game_turbo",
+                                    &format!("game_turbo_entered games={}", games.join(",")),
+                                );
+                            }
+                        }
+                        GameTurboTransition::Exited => {
+                            if let Some(log) = audit.as_ref() {
+                                log.info("game_turbo", "game_turbo_exited");
+                            }
+                        }
+                        GameTurboTransition::None => {}
+                    }
+
+                    for _ in 0..12 {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            })
+            .context("failed to spawn game_turbo_guard thread")?
+    };
+
     let loop_res = api.run_loop_with_telemetry(
         session.handle(),
         &stop,
@@ -622,6 +694,7 @@ fn run_engine_for_service(
         Some(&live_counters),
     );
     stop.store(true, Ordering::SeqCst);
+    let _ = turbo_handle.join();
     if let Some(srv) = ipc_server.as_mut() {
         srv.shutdown_and_join();
     }
@@ -777,12 +850,74 @@ mod tests {
 
         fs::write(&list_general, "example-before.com\nexample-after.com\n").unwrap();
         let (name, hash, generation) =
-            reload_policy_from_disk(&policy_path, &cfg_path, &bin_dir, false, &hot_swap)
+            reload_policy_from_disk(&policy_path, &cfg_path, &bin_dir, false, &hot_swap, None)
                 .expect("reload_policy_from_disk");
 
         assert_eq!(name, genome.name);
         assert!(!hash.is_empty());
         assert_eq!(generation, 2);
+        assert!(hot_swap.snapshot().is_host_included("example-after.com"));
+    }
+
+    #[test]
+    fn test_reload_policy_from_disk_preserves_active_game_turbo_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zapret_dir = dir.path().join("zapret");
+        let bin_dir = zapret_dir.join("bin");
+        let lists_dir = zapret_dir.join("lists");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lists_dir).unwrap();
+        fs::write(bin_dir.join("WinDivert.dll"), b"stub").unwrap();
+
+        let cfg_path = dir.path().join("config.yaml");
+        let app_cfg = AppConfig {
+            zapret_dir: zapret_dir.clone(),
+            ..AppConfig::default()
+        };
+        app_cfg.save_yaml_atomic(&cfg_path).unwrap();
+
+        let genome = zerodpi_engine::builtin_fallback_seeds(&[])
+            .into_iter()
+            .next()
+            .expect("fallback seed");
+        let turbo_genome = build_game_turbo_genome(&genome);
+        let policy_path = dir.path().join("active_policy.json");
+        fs::write(&policy_path, serde_json::to_vec_pretty(&genome).unwrap()).unwrap();
+
+        let list_general = lists_dir.join("list-general.txt");
+        fs::write(&list_general, "example-before.com\n").unwrap();
+
+        let initial_normal = Arc::new(CompiledPolicy::compile(&genome, &zapret_dir).unwrap());
+        let initial_turbo = Arc::new(CompiledPolicy::compile(&turbo_genome, &zapret_dir).unwrap());
+        let hot_swap = PolicyHotSwap::new(Arc::clone(&initial_normal));
+        let turbo_ctrl = Arc::new(Mutex::new(GameTurboController::new(
+            initial_normal,
+            initial_turbo,
+        )));
+
+        {
+            let mut guard = turbo_ctrl.lock().unwrap();
+            assert_eq!(
+                guard.poll_step(&["VALORANT.exe".to_string()], &hot_swap),
+                GameTurboTransition::Entered(vec!["VALORANT.exe".to_string()])
+            );
+        }
+        assert_eq!(hot_swap.snapshot().genome_id, turbo_genome.id);
+
+        fs::write(&list_general, "example-before.com\nexample-after.com\n").unwrap();
+        let (name, _hash, generation) = reload_policy_from_disk(
+            &policy_path,
+            &cfg_path,
+            &bin_dir,
+            false,
+            &hot_swap,
+            Some(&turbo_ctrl),
+        )
+        .expect("reload_policy_from_disk");
+
+        assert_eq!(name, turbo_genome.name);
+        assert_eq!(generation, 3);
+        assert_eq!(hot_swap.snapshot().genome_id, turbo_genome.id);
         assert!(hot_swap.snapshot().is_host_included("example-after.com"));
     }
 }

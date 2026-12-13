@@ -134,3 +134,29 @@ jobs:
             --title "ZeroDPI $tag" `
             --notes-file dist/RELEASE_NOTES.md `
             --latest
+      - name: Mirror release to ZeroDPI Hub (if HUB_ADMIN_TOKEN configured)
+        if: env.HUB_ADMIN_TOKEN != ''
+        shell: pwsh
+        env:
+          HUB_ADMIN_TOKEN: ${{ secrets.HUB_ADMIN_TOKEN }}
+          HUB_URL: https://zerodpi.space
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v', 'V')
+          $uploads = @(
+            @{ File = "dist/zerodpi.exe"; Name = "zerodpi.exe" },
+            @{ File = "dist/ZeroDPI-$tag-win64-portable.zip"; Name = "ZeroDPI-latest-win64-portable.zip" },
+            @{ File = "dist/SHA256SUMS.txt"; Name = "SHA256SUMS.txt" }
+          )
+          foreach ($u in $uploads) {
+            curl.exe -fsS --retry 2 --max-time 60 `
+              -X POST "$($env:HUB_URL)/api/admin/publish-release" `
+              -H "X-Admin-Token: $($env:HUB_ADMIN_TOKEN)" `
+              -H "X-Release-Version: $ver" `
+              -H "X-Release-Tag: $tag" `
+              -H "X-Release-Filename: $($u.Name)" `
+              --data-binary "@$($u.File)"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed uploading $($u.Name) to ZeroDPI Hub"
+            }
+          }

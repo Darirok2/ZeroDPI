@@ -29,6 +29,14 @@ use crate::win::watchdog::ServicePauseGuard;
 
 pub const DEFAULT_HUB_BASE_URL: &str = "https://zerodpi.space";
 pub const RELEASES_LATEST_URL: &str = "https://github.com/Darirok2/ZeroDPI/releases/latest";
+pub const GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+    "https://mirror.ghproxy.com/",
+    "https://gh.llkk.cc/",
+];
+const GITHUB_REPO_RELEASES_BASE: &str = "https://github.com/Darirok2/ZeroDPI/releases";
 const GITHUB_HOST: &str = "github.com";
 const RELEASES_LATEST_PATH: &str = "/Darirok2/ZeroDPI/releases/latest";
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
@@ -62,6 +70,10 @@ pub struct ReleaseManifest {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256sums_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sig_ed25519_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,16 +180,135 @@ pub async fn fetch_hub_release_manifest(
     Ok(manifest)
 }
 
+/// Prepends public GitHub proxy mirror prefixes to a `https://github.com/...` URL.
+pub fn build_github_mirror_urls(github_url: &str) -> Vec<String> {
+    let trimmed = github_url.trim();
+    if !trimmed.starts_with("https://github.com/") {
+        return Vec::new();
+    }
+    GITHUB_MIRROR_PREFIXES
+        .iter()
+        .map(|prefix| format!("{prefix}{trimmed}"))
+        .collect()
+}
+
+fn push_unique_candidate(out: &mut Vec<(String, String)>, label: &str, url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || parse_http_url(trimmed).is_err() {
+        return;
+    }
+    if !out.iter().any(|(_, existing)| existing == trimmed) {
+        out.push((label.to_string(), trimmed.to_string()));
+    }
+}
+
+/// Builds deduplicated download candidates in fallback priority order:
+/// 1. Direct GitHub Releases URL
+/// 2. Public GitHub mirror proxies + manifest `mirror_urls`
+/// 3. Direct copy hosted on `zerodpi.space` (`server_download_url` / `{hub_base}/downloads/{asset}`)
+pub fn build_download_candidates(
+    manifest: &ReleaseManifest,
+    hub_base_url: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let asset = asset_filename_from_url(&manifest.download_url);
+    let tag = manifest.tag.trim();
+    let base = resolve_release_hub_base(hub_base_url);
+
+    let github_url = if manifest.download_url.starts_with("https://github.com/") {
+        Some(manifest.download_url.trim().to_string())
+    } else if !tag.is_empty() {
+        Some(format!(
+            "{GITHUB_REPO_RELEASES_BASE}/download/{tag}/{asset}"
+        ))
+    } else {
+        None
+    };
+
+    if let Some(ref gh) = github_url {
+        push_unique_candidate(&mut out, "github", gh);
+        for mirror_url in build_github_mirror_urls(gh) {
+            push_unique_candidate(&mut out, "github-mirror", &mirror_url);
+        }
+    }
+
+    for extra in &manifest.mirror_urls {
+        push_unique_candidate(&mut out, "github-mirror", extra);
+    }
+
+    if let Some(ref srv) = manifest.server_download_url {
+        push_unique_candidate(&mut out, "hub-server", srv);
+    }
+    if !manifest.download_url.starts_with("https://github.com/") {
+        push_unique_candidate(&mut out, "hub-server", &manifest.download_url);
+    }
+    if !asset.is_empty() {
+        push_unique_candidate(&mut out, "hub-server", &format!("{base}/downloads/{asset}"));
+    }
+
+    out
+}
+
+async fn fetch_github_manifest_via_mirrors(op_timeout: Duration) -> Result<ReleaseManifest> {
+    let manifest_origin =
+        format!("{GITHUB_REPO_RELEASES_BASE}/latest/download/release-manifest.json");
+    for url in build_github_mirror_urls(&manifest_origin) {
+        if let Ok((200, _, body)) =
+            http_get_with_redirects(&url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await
+            && let Ok(mut m) = serde_json::from_slice::<ReleaseManifest>(&body)
+            && parse_semver(&normalized_manifest_version(&m)).is_some()
+        {
+            m.source = "github-mirror".to_string();
+            return Ok(m);
+        }
+    }
+
+    let sums_origin = format!("{GITHUB_REPO_RELEASES_BASE}/latest/download/SHA256SUMS.txt");
+    for url in build_github_mirror_urls(&sums_origin) {
+        if let Ok((200, _, body)) =
+            http_get_with_redirects(&url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await
+        {
+            let sums_text = String::from_utf8_lossy(&body);
+            if let Some(sha256) = parse_sha256sums_entry(&sums_text, "zerodpi.exe") {
+                return Ok(ReleaseManifest {
+                    version: String::new(),
+                    tag: "latest".to_string(),
+                    download_url: format!(
+                        "{GITHUB_REPO_RELEASES_BASE}/latest/download/zerodpi.exe"
+                    ),
+                    sha256,
+                    sha256sums_url: Some(sums_origin),
+                    server_download_url: None,
+                    mirror_urls: Vec::new(),
+                    sig_ed25519_hex: None,
+                    pubkey_hex: None,
+                    source: "github-mirror".to_string(),
+                });
+            }
+        }
+    }
+
+    bail!("GitHub and all GitHub release mirrors failed")
+}
+
 async fn fetch_github_release_manifest(op_timeout: Duration) -> Result<ReleaseManifest> {
-    let tag = fetch_latest_tag(op_timeout).await?;
+    let tag = match fetch_latest_tag(op_timeout).await {
+        Ok(t) => t,
+        Err(direct_err) => {
+            if let Ok(m) = fetch_github_manifest_via_mirrors(op_timeout).await
+                && !m.version.trim().is_empty()
+            {
+                return Ok(m);
+            }
+            return Err(direct_err);
+        }
+    };
     let version = tag.trim_start_matches(['v', 'V']).to_string();
     if parse_semver(&version).is_none() {
         bail!("invalid GitHub release tag '{tag}'");
     }
 
-    let manifest_url = format!(
-        "https://github.com/Darirok2/ZeroDPI/releases/download/{tag}/release-manifest.json"
-    );
+    let manifest_url = format!("{GITHUB_REPO_RELEASES_BASE}/download/{tag}/release-manifest.json");
     if let Ok((200, _, body)) =
         http_get_with_redirects(&manifest_url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await
         && let Ok(mut m) = serde_json::from_slice::<ReleaseManifest>(&body)
@@ -192,8 +323,7 @@ async fn fetch_github_release_manifest(op_timeout: Duration) -> Result<ReleaseMa
         return Ok(m);
     }
 
-    let sums_url =
-        format!("https://github.com/Darirok2/ZeroDPI/releases/download/{tag}/SHA256SUMS.txt");
+    let sums_url = format!("{GITHUB_REPO_RELEASES_BASE}/download/{tag}/SHA256SUMS.txt");
     let (status, _, body) =
         http_get_with_redirects(&sums_url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await?;
     if status != 200 {
@@ -212,11 +342,11 @@ async fn fetch_github_release_manifest(op_timeout: Duration) -> Result<ReleaseMa
     Ok(ReleaseManifest {
         version,
         tag: tag.clone(),
-        download_url: format!(
-            "https://github.com/Darirok2/ZeroDPI/releases/download/{tag}/{asset_name}"
-        ),
+        download_url: format!("{GITHUB_REPO_RELEASES_BASE}/download/{tag}/{asset_name}"),
         sha256,
         sha256sums_url: Some(sums_url),
+        server_download_url: None,
+        mirror_urls: Vec::new(),
         sig_ed25519_hex: None,
         pubkey_hex: None,
         source: "github".to_string(),
@@ -450,7 +580,80 @@ struct SelfUpdateJson<'a> {
     backup_path: Option<String>,
 }
 
-/// Checks for updates (`zerodpi.space` first, GitHub fallback when enabled) and
+/// Downloads from ordered `(source_label, url)` candidates until one writes a file to `dest_path`
+/// whose SHA-256 strictly matches `expected_sha256`. Cleans up invalid partial files before trying
+/// the next candidate.
+pub async fn download_verified_candidates(
+    candidates: &[(String, String)],
+    expected_sha256: &str,
+    dest_path: &Path,
+    conn_timeout: Duration,
+    read_timeout: Duration,
+    quiet: bool,
+    audit: Option<&AuditLogger>,
+) -> Result<(String, String)> {
+    if candidates.is_empty() {
+        bail!("no release download candidates available");
+    }
+
+    let mut errors = Vec::new();
+    for (idx, (label, url)) in candidates.iter().enumerate() {
+        let _ = fs::remove_file(dest_path);
+        if !quiet {
+            println!(
+                "  [{}/{}] Скачивание ({label}): {url}",
+                idx + 1,
+                candidates.len()
+            );
+        }
+        match http_get_with_redirects(url, conn_timeout, read_timeout, MAX_UPDATE_BINARY_BYTES)
+            .await
+        {
+            Ok((200, _, bytes)) => {
+                if let Err(err) = fs::write(dest_path, &bytes) {
+                    let msg = format!("{label} ({url}): write error: {err}");
+                    if let Some(log) = audit {
+                        log.warn("self_update", &msg);
+                    }
+                    errors.push(msg);
+                    continue;
+                }
+                match verify_file_sha256(dest_path, expected_sha256) {
+                    Ok(()) => return Ok((label.clone(), url.clone())),
+                    Err(err) => {
+                        let _ = fs::remove_file(dest_path);
+                        let msg = format!("{label} ({url}): checksum rejected: {err:#}");
+                        if let Some(log) = audit {
+                            log.warn("self_update", &msg);
+                        }
+                        errors.push(msg);
+                    }
+                }
+            }
+            Ok((status, _, _)) => {
+                let msg = format!("{label} ({url}): HTTP {status}");
+                if let Some(log) = audit {
+                    log.warn("self_update", &msg);
+                }
+                errors.push(msg);
+            }
+            Err(err) => {
+                let msg = format!("{label} ({url}): {err:#}");
+                if let Some(log) = audit {
+                    log.warn("self_update", &msg);
+                }
+                errors.push(msg);
+            }
+        }
+    }
+
+    bail!(
+        "all download candidates failed:\n  - {}",
+        errors.join("\n  - ")
+    )
+}
+
+/// Checks for updates (`zerodpi.space` first, GitHub/mirrors fallback when enabled) and
 /// optionally downloads, verifies, and applies the update with `.bak` rollback.
 pub async fn run_self_update(
     app_cfg: &AppConfig,
@@ -578,12 +781,15 @@ pub async fn run_self_update(
         return Ok(());
     }
 
+    let candidates = build_download_candidates(&manifest, app_cfg.hub.url.as_deref());
+    let (_, _, _) = (&candidates, &manifest.download_url, clean_latest.as_str());
     if !apply {
         audit.info(
             "self_update",
             &format!(
-                "preview current={current} latest={clean_latest} source={} sig={sig_verified}",
-                manifest.source
+                "preview current={current} latest={clean_latest} source={} sig={sig_verified} candidates={}",
+                manifest.source,
+                candidates.len()
             ),
         );
         if json {
@@ -605,6 +811,12 @@ pub async fn run_self_update(
                 manifest.source
             );
             println!("  URL    : {}", manifest.download_url);
+            if !candidates.is_empty() {
+                println!(
+                    "  Зеркала: {} источников (GitHub -> зеркала -> zerodpi.space)",
+                    candidates.len()
+                );
+            }
             println!("  SHA256 : {}", manifest.sha256);
             println!(
                 "  Ed25519: {}",
@@ -622,7 +834,10 @@ pub async fn run_self_update(
     if !is_valid_sha256_hex(manifest.sha256.trim()) {
         bail!("release manifest is missing a valid 64-hex SHA-256 digest");
     }
-    let _ = parse_http_url(&manifest.download_url)?;
+    if candidates.is_empty() {
+        let _ = parse_http_url(&manifest.download_url)?;
+        bail!("no valid HTTP/HTTPS release download URLs found");
+    }
 
     let current_exe = std::env::current_exe().context("resolve current_exe for self-update")?;
     let exe_dir = current_exe
@@ -645,34 +860,26 @@ pub async fn run_self_update(
 
     if !json {
         println!(
-            "Скачивание ZeroDPI v{clean_latest} ({})...",
-            manifest.download_url
+            "Скачивание ZeroDPI v{clean_latest} (кандидатов: {})...",
+            candidates.len()
         );
     }
-    let (status, _headers, bytes) = http_get_with_redirects(
-        &manifest.download_url,
+    let (used_source, used_url) = download_verified_candidates(
+        &candidates,
+        &manifest.sha256,
+        &download_tmp,
         Duration::from_secs(12),
         Duration::from_secs(60),
-        MAX_UPDATE_BINARY_BYTES,
+        json,
+        Some(audit),
     )
     .await?;
-    if status != 200 {
-        bail!("failed to download update payload (HTTP {status})");
-    }
+    audit.info(
+        "self_update",
+        &format!("downloaded source={used_source} url={used_url}"),
+    );
 
-    fs::write(&download_tmp, &bytes).with_context(|| {
-        format!(
-            "failed to write downloaded update to {}",
-            download_tmp.display()
-        )
-    })?;
-
-    if let Err(err) = verify_file_sha256(&download_tmp, &manifest.sha256) {
-        let _ = fs::remove_file(&download_tmp);
-        return Err(err);
-    }
-
-    let is_zip = asset_filename_from_url(&manifest.download_url)
+    let is_zip = asset_filename_from_url(&used_url)
         .to_ascii_lowercase()
         .ends_with(".zip");
     if is_zip {
@@ -954,6 +1161,8 @@ mod tests {
             download_url: "https://zerodpi.space/downloads/zerodpi-0.5.0.exe".to_string(),
             sha256: "A".repeat(64),
             sha256sums_url: None,
+            server_download_url: None,
+            mirror_urls: Vec::new(),
             sig_ed25519_hex: Some(TEST_SIG.to_string()),
             pubkey_hex: Some(TEST_PUB.to_string()),
             source: "hub".to_string(),
@@ -1001,5 +1210,130 @@ mod tests {
         assert_eq!(fs::read(&current).unwrap(), b"new-binary-v2");
         assert_eq!(fs::read(&bak).unwrap(), b"old-binary-v1");
         assert!(!staged.exists());
+    }
+
+    #[test]
+    fn build_github_mirror_urls_and_download_candidates_order_and_dedup() {
+        let gh_url = "https://github.com/Darirok2/ZeroDPI/releases/download/v0.5.0/zerodpi.exe";
+        let mirrors = build_github_mirror_urls(gh_url);
+        assert_eq!(mirrors.len(), GITHUB_MIRROR_PREFIXES.len());
+        assert_eq!(
+            mirrors[0],
+            format!("{}{}", GITHUB_MIRROR_PREFIXES[0], gh_url)
+        );
+        assert!(build_github_mirror_urls("https://zerodpi.space/downloads/zerodpi.exe").is_empty());
+
+        let manifest = ReleaseManifest {
+            version: "0.5.0".to_string(),
+            tag: "v0.5.0".to_string(),
+            download_url: gh_url.to_string(),
+            sha256: "a".repeat(64),
+            sha256sums_url: None,
+            server_download_url: Some("https://zerodpi.space/downloads/zerodpi.exe".to_string()),
+            mirror_urls: vec![mirrors[0].clone()],
+            sig_ed25519_hex: None,
+            pubkey_hex: None,
+            source: "hub".to_string(),
+        };
+        let candidates = build_download_candidates(&manifest, Some("https://zerodpi.space"));
+        assert_eq!(candidates[0], ("github".to_string(), gh_url.to_string()));
+        for i in 0..GITHUB_MIRROR_PREFIXES.len() {
+            assert_eq!(candidates[1 + i].0, "github-mirror");
+            assert_eq!(candidates[1 + i].1, mirrors[i]);
+        }
+        assert_eq!(
+            candidates.last().unwrap(),
+            &(
+                "hub-server".to_string(),
+                "https://zerodpi.space/downloads/zerodpi.exe".to_string()
+            )
+        );
+        // Duplicates across manifest.mirror_urls and server_download_url must be removed
+        assert_eq!(candidates.len(), 1 + GITHUB_MIRROR_PREFIXES.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn download_verified_candidates_retries_http_error_and_tamper_to_succeed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let good_payload = b"MZ-verified-zerodpi-binary";
+        let good_src = dir.path().join("expected.bin");
+        fs::write(&good_src, good_payload).unwrap();
+        let expected_sha = sha256_file_hex(&good_src).unwrap();
+
+        let l_err = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_err = l_err.local_addr().unwrap();
+        let l_tamper = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_tamper = l_tamper.local_addr().unwrap();
+        let l_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = l_ok.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l_err.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l_tamper.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nTAMPERED!!")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = l_ok.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    good_payload.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(good_payload).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let dest = dir.path().join("downloaded.exe");
+        let candidates = vec![
+            (
+                "github".to_string(),
+                format!("http://{addr_err}/zerodpi.exe"),
+            ),
+            (
+                "github-mirror".to_string(),
+                format!("http://{addr_tamper}/zerodpi.exe"),
+            ),
+            (
+                "hub-server".to_string(),
+                format!("http://{addr_ok}/downloads/zerodpi.exe"),
+            ),
+        ];
+
+        let (label, url) = download_verified_candidates(
+            &candidates,
+            &expected_sha,
+            &dest,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(label, "hub-server");
+        assert!(url.contains(&addr_ok.to_string()));
+        assert_eq!(fs::read(&dest).unwrap(), good_payload);
     }
 }

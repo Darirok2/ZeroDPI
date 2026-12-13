@@ -32,6 +32,13 @@ pub enum ProbeVerdict {
     NeedsTunnel,
     ProtocolUnsupported,
     OtherError,
+    DnsError,
+    DnsSpoofed,
+    ConnRefused,
+    BrokenIpv6,
+    MtuBlackhole,
+    IpBlocked,
+    WhitelistSuspected,
 }
 
 impl ProbeVerdict {
@@ -46,6 +53,29 @@ impl ProbeVerdict {
         )
     }
 
+    pub fn is_tunnel_candidate(self) -> bool {
+        matches!(self, Self::IpBlocked | Self::NeedsTunnel)
+    }
+
+    pub fn diagnosis_ru(self) -> &'static str {
+        match self {
+            Self::Ok => "Доступен",
+            Self::DpiRst => "DPI (RST/сброс)",
+            Self::DpiTlsTimeout => "DPI (таймаут TLS)",
+            Self::Dpi16KbFreeze => "Обрыв на ~16 КБ (ТСПУ)",
+            Self::NeedsTunnel => "Блокировка IP (нужен релей/VPN)",
+            Self::ProtocolUnsupported => "Протокол не поддерживается",
+            Self::OtherError => "Прочая ошибка соединения",
+            Self::DnsError => "Ошибка DNS (домен не найден/таймаут DNS)",
+            Self::DnsSpoofed => "Подмена DNS (заглушка)",
+            Self::ConnRefused => "Порт закрыт / отказ соединения",
+            Self::BrokenIpv6 => "Сломанный IPv6 у провайдера",
+            Self::MtuBlackhole => "Потеря крупных пакетов (MTU)",
+            Self::IpBlocked => "Блокировка IP (нужен релей/VPN)",
+            Self::WhitelistSuspected => "Подозрение на белые списки (CF/релей тоже недоступен)",
+        }
+    }
+
     pub fn badge(self) -> &'static str {
         match self {
             Self::Ok => "OK",
@@ -55,6 +85,13 @@ impl ProbeVerdict {
             Self::NeedsTunnel => "TUNNEL",
             Self::ProtocolUnsupported => "UNSUP",
             Self::OtherError => "ERR",
+            Self::DnsError => "DNS_ERR",
+            Self::DnsSpoofed => "DNS_SPOOF",
+            Self::ConnRefused => "CONN_REF",
+            Self::BrokenIpv6 => "BROKEN_V6",
+            Self::MtuBlackhole => "MTU_DROP",
+            Self::IpBlocked => "IP_BLK",
+            Self::WhitelistSuspected => "WHITELIST",
         }
     }
 }
@@ -68,6 +105,8 @@ pub struct SingleProbeSample {
     pub http_status: Option<u16>,
     pub alpn: Option<String>,
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub throughput_kbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +119,8 @@ pub struct AggregatedProbeResult {
     pub successes: usize,
     pub alpn: Option<String>,
     pub http_status: Option<u16>,
+    #[serde(default)]
+    pub median_throughput_kbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,6 +131,13 @@ pub enum DomainStatus {
     DpiBlocked,
     Freeze16Kb,
     NeedsTunnel,
+    DnsError,
+    DnsSpoofed,
+    ConnRefused,
+    BrokenIpv6,
+    MtuBlackhole,
+    IpBlocked,
+    WhitelistSuspected,
 }
 
 impl DomainStatus {
@@ -100,6 +148,30 @@ impl DomainStatus {
             Self::DpiBlocked => "DPI_BLOCKED",
             Self::Freeze16Kb => "16KB_FREEZE",
             Self::NeedsTunnel => "NEEDS_TUNNEL",
+            Self::DnsError => "DNS_ERROR",
+            Self::DnsSpoofed => "DNS_SPOOFED",
+            Self::ConnRefused => "CONN_REFUSED",
+            Self::BrokenIpv6 => "BROKEN_IPV6",
+            Self::MtuBlackhole => "MTU_BLACKHOLE",
+            Self::IpBlocked => "IP_BLOCKED",
+            Self::WhitelistSuspected => "WHITELIST",
+        }
+    }
+
+    pub fn diagnosis_ru(self) -> &'static str {
+        match self {
+            Self::Ok => "Доступен",
+            Self::PartialBypass => "Частично доступен",
+            Self::DpiBlocked => "Блокировка DPI",
+            Self::Freeze16Kb => "Обрыв на ~16 КБ (ТСПУ)",
+            Self::NeedsTunnel => "Блокировка IP (нужен релей/VPN)",
+            Self::DnsError => "Ошибка DNS (домен не найден/таймаут DNS)",
+            Self::DnsSpoofed => "Подмена DNS (заглушка)",
+            Self::ConnRefused => "Порт закрыт / отказ соединения",
+            Self::BrokenIpv6 => "Сломанный IPv6 у провайдера",
+            Self::MtuBlackhole => "Потеря крупных пакетов (MTU)",
+            Self::IpBlocked => "Блокировка IP (нужен релей/VPN)",
+            Self::WhitelistSuspected => "Подозрение на белые списки (CF/релей тоже недоступен)",
         }
     }
 }
@@ -113,6 +185,8 @@ pub struct DomainReport {
     pub probes: Vec<AggregatedProbeResult>,
     pub domain_score: f64,
     pub median_latency_ms: u64,
+    #[serde(default)]
+    pub throughput_mbps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,4 +204,14 @@ pub struct ScanReport {
     pub invalid_policy: bool,
     #[serde(default)]
     pub network_down: bool,
+    #[serde(default)]
+    pub avg_throughput_mbps: Option<f64>,
+    #[serde(default)]
+    pub throughput_penalty: f64,
+    #[serde(default)]
+    pub broken_ipv6_detected: bool,
+    #[serde(default)]
+    pub whitelist_suspected: bool,
+    #[serde(default)]
+    pub diagnosis_summary: Vec<String>,
 }

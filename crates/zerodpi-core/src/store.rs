@@ -904,6 +904,11 @@ mod tests {
             needs_tunnel: vec![],
             invalid_policy: false,
             network_down: false,
+            avg_throughput_mbps: None,
+            throughput_penalty: 0.0,
+            broken_ipv6_detected: false,
+            whitelist_suspected: false,
+            diagnosis_summary: vec![],
         }
     }
 

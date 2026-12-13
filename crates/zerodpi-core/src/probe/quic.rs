@@ -8,7 +8,9 @@ use tokio::time::timeout;
 use crate::config::ProbeConfig;
 
 use super::model::{ProbeVerdict, SingleProbeSample};
-use super::net::{ProbePhase, bind_udp, classify_io_error, resolve_first_addr};
+use super::net::{
+    ProbePhase, bind_udp, classify_io_error, is_likely_spoofed_dns_ip, resolve_first_addr,
+};
 use super::tls_http::TlsClients;
 
 pub async fn probe_quic(
@@ -39,9 +41,22 @@ pub async fn probe_quic(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("dns:{:?}", e.kind())),
+                throughput_kbps: None,
             };
         }
     };
+
+    if is_likely_spoofed_dns_ip(host, addr.ip()) {
+        return SingleProbeSample {
+            verdict: ProbeVerdict::DnsSpoofed,
+            latency_ms: start.elapsed().as_millis() as u64,
+            bytes_read: 0,
+            http_status: None,
+            alpn: None,
+            error_code: Some(format!("dns_spoofed:{}", addr.ip())),
+            throughput_kbps: None,
+        };
+    }
 
     let udp = match bind_udp(addr.is_ipv6(), direct_if_index) {
         Ok(s) => s,
@@ -53,6 +68,7 @@ pub async fn probe_quic(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("udp_bind:{:?}", e.kind())),
+                throughput_kbps: None,
             };
         }
     };
@@ -67,6 +83,7 @@ pub async fn probe_quic(
                 http_status: None,
                 alpn: None,
                 error_code: Some("quic_crypto_init".to_string()),
+                throughput_kbps: None,
             };
         }
     };
@@ -82,6 +99,7 @@ pub async fn probe_quic(
                     http_status: None,
                     alpn: None,
                     error_code: Some(format!("quic_ep:{:?}", e.kind())),
+                    throughput_kbps: None,
                 };
             }
         };
@@ -98,6 +116,7 @@ pub async fn probe_quic(
                 http_status: None,
                 alpn: None,
                 error_code: Some(format!("quic_start:{e}")),
+                throughput_kbps: None,
             };
         }
     };
@@ -112,6 +131,7 @@ pub async fn probe_quic(
                 http_status: None,
                 alpn: Some("h3".to_string()),
                 error_code: None,
+                throughput_kbps: None,
             }
         }
         Ok(Err(quinn::ConnectionError::TimedOut)) => SingleProbeSample {
@@ -121,6 +141,7 @@ pub async fn probe_quic(
             http_status: None,
             alpn: None,
             error_code: Some("quic_timed_out".to_string()),
+            throughput_kbps: None,
         },
         Ok(Err(quinn::ConnectionError::Reset)) => SingleProbeSample {
             verdict: ProbeVerdict::DpiRst,
@@ -129,6 +150,7 @@ pub async fn probe_quic(
             http_status: None,
             alpn: None,
             error_code: Some("quic_reset".to_string()),
+            throughput_kbps: None,
         },
         Ok(Err(e)) => SingleProbeSample {
             verdict: ProbeVerdict::DpiTlsTimeout,
@@ -137,6 +159,7 @@ pub async fn probe_quic(
             http_status: None,
             alpn: None,
             error_code: Some(format!("quic_err:{e}")),
+            throughput_kbps: None,
         },
         Err(_) => SingleProbeSample {
             verdict: ProbeVerdict::DpiTlsTimeout,
@@ -145,6 +168,7 @@ pub async fn probe_quic(
             http_status: None,
             alpn: None,
             error_code: Some("quic_timeout".to_string()),
+            throughput_kbps: None,
         },
     };
 

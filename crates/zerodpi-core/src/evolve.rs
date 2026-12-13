@@ -177,6 +177,7 @@ impl StrategyEvaluator for DryRunEvaluator {
                     successes: if tcp_bp.is_some() { 3 } else { 0 },
                     alpn: Some("http/1.1".into()),
                     http_status: None,
+                    median_throughput_kbps: None,
                 });
             }
             if target.tls13 {
@@ -189,6 +190,7 @@ impl StrategyEvaluator for DryRunEvaluator {
                     successes: if tls_verdict.is_ok() { 3 } else { 0 },
                     alpn: Some("http/1.1".into()),
                     http_status: None,
+                    median_throughput_kbps: None,
                 });
             }
             if target.http2 {
@@ -211,6 +213,7 @@ impl StrategyEvaluator for DryRunEvaluator {
                         None
                     },
                     http_status: if h2_verdict.is_ok() { Some(200) } else { None },
+                    median_throughput_kbps: None,
                 });
             }
             if target.quic {
@@ -227,6 +230,7 @@ impl StrategyEvaluator for DryRunEvaluator {
                         None
                     },
                     http_status: None,
+                    median_throughput_kbps: None,
                 });
             }
             if target.discord_udp {
@@ -248,6 +252,7 @@ impl StrategyEvaluator for DryRunEvaluator {
                         None
                     },
                     http_status: None,
+                    median_throughput_kbps: None,
                 });
             }
             domain_reports.push(summarize_domain(target, probes));
@@ -1823,6 +1828,11 @@ mod tests {
                 needs_tunnel: Vec::new(),
                 invalid_policy: true,
                 network_down: false,
+                avg_throughput_mbps: None,
+                throughput_penalty: 0.0,
+                broken_ipv6_detected: false,
+                whitelist_suspected: false,
+                diagnosis_summary: Vec::new(),
             }
         }
     }

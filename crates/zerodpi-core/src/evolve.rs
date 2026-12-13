@@ -17,6 +17,7 @@ use zerodpi_engine::{
 
 use crate::config::{AppConfig, InterfaceMode, TargetSpec};
 use crate::logging::AuditLogger;
+use crate::probe::fingerprint::{DpiFingerprint, DpiType};
 use crate::probe::model::{
     AggregatedProbeResult, DomainReport, ProbeProtocol, ProbeVerdict, ScanReport,
 };
@@ -365,6 +366,18 @@ pub fn build_initial_population_with_seeds(
     rng: &mut Rng64,
     extra_seeds: &[StrategyGenome],
 ) -> Result<(Vec<StrategyGenome>, Vec<String>)> {
+    build_initial_population_with_fingerprint(zapret_dir, target_pop, rng, extra_seeds, None)
+}
+
+/// Builds an initial population biased by an optional [`DpiFingerprint`] (TTL, fooling, split hints)
+/// while still guaranteeing 100% valid genomes and retaining diverse `.bat` fallback seeds.
+pub fn build_initial_population_with_fingerprint(
+    zapret_dir: &Path,
+    target_pop: usize,
+    rng: &mut Rng64,
+    extra_seeds: &[StrategyGenome],
+    fingerprint: Option<&DpiFingerprint>,
+) -> Result<(Vec<StrategyGenome>, Vec<String>)> {
     let lib = import_zapret_seeds(zapret_dir)?;
     let bin_dir = zapret_dir.join("bin");
     let payloads = lib.payloads;
@@ -385,13 +398,28 @@ pub fn build_initial_population_with_seeds(
         }
     }
 
-    // 1. Add ZeroDPI native preset genomes derived from best seed + native actions
-    if let Some(base) = lib
+    // 1. Prepend fingerprint-biased seeds when an active DPI fingerprint is provided
+    let base_seed = lib
         .genomes
         .iter()
         .find(|g| g.name.contains("ALT13"))
-        .or_else(|| lib.genomes.first())
+        .or_else(|| lib.genomes.first());
+
+    if let Some(fp) = fingerprint
+        && fp.dpi_type != DpiType::Clean
+        && let Some(base) = base_seed
     {
+        for fp_seed in synthesize_fingerprint_seeds(base, fp) {
+            if fp_seed.validate(Some(&bin_dir)).is_ok()
+                && seen_hashes.insert(fp_seed.canonical_hash())
+            {
+                pop.push(fp_seed);
+            }
+        }
+    }
+
+    // 2. Add ZeroDPI native preset genomes derived from best seed + native actions
+    if let Some(base) = base_seed {
         for native in synthesize_native_presets(base) {
             if native.validate(Some(&bin_dir)).is_ok()
                 && seen_hashes.insert(native.canonical_hash())
@@ -401,18 +429,25 @@ pub fn build_initial_population_with_seeds(
         }
     }
 
-    // 2. Add all imported .bat seeds
+    // 3. Add all imported .bat seeds
     for g in lib.genomes {
         if g.validate(Some(&bin_dir)).is_ok() && seen_hashes.insert(g.canonical_hash()) {
             pop.push(g);
         }
     }
 
-    // 3. Pad up to target_pop via valid mutations if needed
+    // 4. Pad up to target_pop via valid mutations if needed
     let mut idx = 0usize;
     while pop.len() < target_pop && !pop.is_empty() && idx < target_pop * 4 {
         let parent = &pop[rng.gen_range(pop.len())];
-        let child = mutate_genome(parent, &payloads, Some(&bin_dir), rng, idx);
+        let child = mutate_genome_with_fingerprint(
+            parent,
+            &payloads,
+            Some(&bin_dir),
+            rng,
+            idx,
+            fingerprint,
+        );
         if child.validate(Some(&bin_dir)).is_ok() && seen_hashes.insert(child.canonical_hash()) {
             pop.push(child);
         }
@@ -424,6 +459,151 @@ pub fn build_initial_population_with_seeds(
     }
 
     Ok((pop, payloads))
+}
+
+fn preferred_split_positions(fp: &DpiFingerprint) -> Vec<SplitPos> {
+    match fp.recommended_split.as_deref().map(str::trim) {
+        Some("1") => vec![SplitPos::Abs(1)],
+        Some("2") => vec![SplitPos::Abs(2)],
+        _ => vec![
+            SplitPos::Abs(1),
+            SplitPos::MarkerOffset {
+                marker: "midsld".into(),
+                offset: 0,
+            },
+        ],
+    }
+}
+
+fn preferred_fooling_list(fp: &DpiFingerprint) -> Vec<FoolingMode> {
+    let modes = fp.preferred_fooling_modes();
+    if modes.is_empty() {
+        vec![FoolingMode::BadSeq, FoolingMode::Ts]
+    } else {
+        modes
+    }
+}
+
+fn is_tcp_desync_branch(kind: BranchKind) -> bool {
+    matches!(
+        kind,
+        BranchKind::TcpGoogle | BranchKind::TcpGeneral443 | BranchKind::TcpDiscordMedia
+    )
+}
+
+fn synthesize_fingerprint_seeds(base: &StrategyGenome, fp: &DpiFingerprint) -> Vec<StrategyGenome> {
+    let mut seeds = Vec::new();
+    let split_pos = preferred_split_positions(fp);
+    let foolings = preferred_fooling_list(fp);
+
+    let ttl_candidates: Vec<Option<u8>> = match fp.recommended_fake_ttl {
+        Some(ttl) if ttl >= 1 => vec![
+            Some(ttl),
+            Some(ttl.saturating_sub(1).max(1)),
+            Some(ttl.saturating_add(1).min(64)),
+        ],
+        _ => vec![None],
+    };
+
+    if fp.client_split_passes {
+        let mut split_only = base.clone();
+        split_only.id = "fp-split-clean".into();
+        split_only.name = "Fingerprint (Split-Bypass)".into();
+        for b in &mut split_only.branches {
+            if is_tcp_desync_branch(b.branch) {
+                b.enabled = true;
+                b.actions = vec![DesyncAction::Multisplit, DesyncAction::TlsRecordSplit];
+                if fp.resets_on_16kb {
+                    b.actions.push(DesyncAction::InboundRstShield);
+                    b.actions.push(DesyncAction::Wssize {
+                        window: 1024,
+                        scale: 0,
+                    });
+                }
+                b.split_pos = split_pos.clone();
+                b.fooling.clear();
+                b.badseq_increment = None;
+                repair_branch(b);
+            }
+        }
+        seeds.push(split_only);
+    }
+
+    for (idx, cand_ttl) in ttl_candidates.iter().enumerate() {
+        let fool = foolings[idx % foolings.len()];
+        let mut fake_split = base.clone();
+        fake_split.id = format!(
+            "fp-fake-ttl-{}",
+            cand_ttl.map_or_else(|| "auto".into(), |t| t.to_string())
+        );
+        fake_split.name = format!(
+            "Fingerprint (Fake+Split ttl={})",
+            cand_ttl.map_or_else(|| "auto".into(), |t| t.to_string())
+        );
+        for b in &mut fake_split.branches {
+            if is_tcp_desync_branch(b.branch) {
+                b.enabled = true;
+                b.actions = if fp.client_split_passes {
+                    vec![DesyncAction::Fake, DesyncAction::Multisplit]
+                } else {
+                    vec![DesyncAction::Fake, DesyncAction::Hostfakesplit]
+                };
+                if fp.resets_on_16kb {
+                    b.actions.push(DesyncAction::InboundRstShield);
+                    b.actions.push(DesyncAction::Wssize {
+                        window: 1024,
+                        scale: 0,
+                    });
+                }
+                b.split_pos = split_pos.clone();
+                b.fooling = vec![fool];
+                b.badseq_increment = if fool == FoolingMode::BadSeq {
+                    Some(-10000)
+                } else {
+                    None
+                };
+                if let Some(ttl) = cand_ttl {
+                    b.autottl = None;
+                    b.ttl = Some(*ttl);
+                }
+                repair_branch(b);
+            }
+        }
+        seeds.push(fake_split);
+    }
+
+    if fp.blocks_direct_client_hello && !fp.client_split_passes {
+        let mut faked = base.clone();
+        faked.id = "fp-tspu-fakedsplit".into();
+        faked.name = "Fingerprint (TSPU Fakedsplit)".into();
+        let primary_fool = foolings[0];
+        let primary_ttl = ttl_candidates[0];
+        for b in &mut faked.branches {
+            if is_tcp_desync_branch(b.branch) {
+                b.enabled = true;
+                b.actions = vec![
+                    DesyncAction::Fake,
+                    DesyncAction::Fakedsplit,
+                    DesyncAction::InboundRstShield,
+                ];
+                b.split_pos = split_pos.clone();
+                b.fooling = vec![primary_fool];
+                b.badseq_increment = if primary_fool == FoolingMode::BadSeq {
+                    Some(-10000)
+                } else {
+                    None
+                };
+                if let Some(ttl) = primary_ttl {
+                    b.autottl = None;
+                    b.ttl = Some(ttl);
+                }
+                repair_branch(b);
+            }
+        }
+        seeds.push(faked);
+    }
+
+    seeds
 }
 
 fn synthesize_native_presets(base: &StrategyGenome) -> Vec<StrategyGenome> {
@@ -536,6 +716,18 @@ pub fn mutate_genome(
     rng: &mut Rng64,
     child_idx: usize,
 ) -> StrategyGenome {
+    mutate_genome_with_fingerprint(genome, payloads, bin_dir, rng, child_idx, None)
+}
+
+/// Mutates 1-2 branches while biasing TTL, fooling, and split actions toward `fingerprint`.
+pub fn mutate_genome_with_fingerprint(
+    genome: &StrategyGenome,
+    payloads: &[String],
+    bin_dir: Option<&Path>,
+    rng: &mut Rng64,
+    child_idx: usize,
+    fingerprint: Option<&DpiFingerprint>,
+) -> StrategyGenome {
     let mut out = genome.clone();
     out.id = format!("evo-m-{child_idx:03}");
     out.name = format!("evo-m-{child_idx:03}");
@@ -548,7 +740,7 @@ pub fn mutate_genome(
     for _ in 0..mutations {
         let b_idx = rng.gen_range(out.branches.len());
         let bp = &mut out.branches[b_idx];
-        mutate_branch(bp, payloads, bin_dir, rng);
+        mutate_branch(bp, payloads, bin_dir, rng, fingerprint);
         repair_branch(bp);
     }
 
@@ -560,6 +752,7 @@ fn mutate_branch(
     payloads: &[String],
     bin_dir: Option<&Path>,
     rng: &mut Rng64,
+    fingerprint: Option<&DpiFingerprint>,
 ) {
     if bp.branch == BranchKind::UdpQuic || bp.branch == BranchKind::UdpDiscordVoice {
         match rng.gen_range(3) {
@@ -585,22 +778,53 @@ fn mutate_branch(
         return;
     }
 
+    let fp = fingerprint.filter(|f| f.dpi_type != DpiType::Clean);
+
     match rng.gen_range(7) {
         0 => {
-            // Mutate primary TCP split/fake action
-            let choices = [
-                vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
-                vec![DesyncAction::Fake, DesyncAction::Multidisorder],
-                vec![DesyncAction::Fake, DesyncAction::Multisplit],
-                vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
-                vec![DesyncAction::Hostfakesplit, DesyncAction::TlsRecordSplit],
-                vec![DesyncAction::Multidisorder, DesyncAction::TlsRecordSplit],
-            ];
-            let mut next_actions = choices[rng.gen_range(choices.len())].clone();
-            if rng.gen_bool(0.5) {
+            // Mutate primary TCP split/fake action (biased by DPI fingerprint when present)
+            let mut next_actions = if let Some(f) = fp
+                && rng.gen_bool(0.75)
+            {
+                if f.client_split_passes {
+                    let split_choices = [
+                        vec![DesyncAction::Multisplit],
+                        vec![DesyncAction::Multisplit, DesyncAction::TlsRecordSplit],
+                        vec![DesyncAction::Multidisorder, DesyncAction::TlsRecordSplit],
+                        vec![DesyncAction::Hostfakesplit],
+                        vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                    ];
+                    split_choices[rng.gen_range(split_choices.len())].clone()
+                } else {
+                    let fake_choices = [
+                        vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+                        vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                        vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
+                        vec![DesyncAction::Fake, DesyncAction::Multidisorder],
+                    ];
+                    fake_choices[rng.gen_range(fake_choices.len())].clone()
+                }
+            } else {
+                let choices = [
+                    vec![DesyncAction::Fake, DesyncAction::Hostfakesplit],
+                    vec![DesyncAction::Fake, DesyncAction::Multidisorder],
+                    vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                    vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
+                    vec![DesyncAction::Hostfakesplit, DesyncAction::TlsRecordSplit],
+                    vec![DesyncAction::Multidisorder, DesyncAction::TlsRecordSplit],
+                ];
+                choices[rng.gen_range(choices.len())].clone()
+            };
+
+            let add_shield = fp.is_some_and(|f| f.resets_on_16kb) || rng.gen_bool(0.5);
+            if add_shield && !next_actions.contains(&DesyncAction::InboundRstShield) {
                 next_actions.push(DesyncAction::InboundRstShield);
             }
-            if rng.gen_bool(0.4) {
+            if (fp.is_some_and(|f| f.resets_on_16kb) || rng.gen_bool(0.4))
+                && !next_actions
+                    .iter()
+                    .any(|a| matches!(a, DesyncAction::Wssize { .. }))
+            {
                 next_actions.push(DesyncAction::Wssize {
                     window: if rng.gen_bool(0.5) { 1024 } else { 512 },
                     scale: 0,
@@ -609,47 +833,71 @@ fn mutate_branch(
             bp.actions = next_actions;
         }
         1 => {
-            // Mutate fooling mode
-            let f_choices = [
-                vec![FoolingMode::Ts],
-                vec![FoolingMode::BadSeq],
-                vec![FoolingMode::Ts, FoolingMode::Md5Sig],
-                vec![FoolingMode::BadSum],
-                vec![FoolingMode::DataNoAck],
-            ];
-            bp.fooling = f_choices[rng.gen_range(f_choices.len())].clone();
+            // Mutate fooling mode (prefer fingerprint fooling hints when available)
+            let fp_modes = fp.map(|f| f.preferred_fooling_modes()).unwrap_or_default();
+            if !fp_modes.is_empty() && rng.gen_bool(0.8) {
+                let chosen = fp_modes[rng.gen_range(fp_modes.len())];
+                bp.fooling = vec![chosen];
+            } else {
+                let f_choices = [
+                    vec![FoolingMode::Ts],
+                    vec![FoolingMode::BadSeq],
+                    vec![FoolingMode::Ts, FoolingMode::Md5Sig],
+                    vec![FoolingMode::BadSum],
+                    vec![FoolingMode::DataNoAck],
+                ];
+                bp.fooling = f_choices[rng.gen_range(f_choices.len())].clone();
+            }
             if bp.fooling.contains(&FoolingMode::BadSeq) {
                 bp.badseq_increment = Some([-10000, -66000, 1_000_000][rng.gen_range(3)]);
             }
         }
         2 => {
             // Mutate split positions
-            let sp_choices = [
-                vec![SplitPos::Abs(1)],
-                vec![
-                    SplitPos::Abs(1),
-                    SplitPos::MarkerOffset {
-                        marker: "midsld".into(),
-                        offset: 0,
-                    },
-                ],
-                vec![
-                    SplitPos::Abs(2),
-                    SplitPos::MarkerOffset {
-                        marker: "sniext".into(),
-                        offset: 1,
-                    },
-                ],
-            ];
-            bp.split_pos = sp_choices[rng.gen_range(sp_choices.len())].clone();
+            if let Some(f) = fp
+                && f.recommended_split.is_some()
+                && rng.gen_bool(0.75)
+            {
+                bp.split_pos = preferred_split_positions(f);
+            } else {
+                let sp_choices = [
+                    vec![SplitPos::Abs(1)],
+                    vec![
+                        SplitPos::Abs(1),
+                        SplitPos::MarkerOffset {
+                            marker: "midsld".into(),
+                            offset: 0,
+                        },
+                    ],
+                    vec![
+                        SplitPos::Abs(2),
+                        SplitPos::MarkerOffset {
+                            marker: "sniext".into(),
+                            offset: 1,
+                        },
+                    ],
+                ];
+                bp.split_pos = sp_choices[rng.gen_range(sp_choices.len())].clone();
+            }
         }
         3 => {
             // Mutate repeats (favor smaller/cleaner counts)
             bp.repeats = [1, 2, 3, 5, 7][rng.gen_range(5)];
         }
         4 => {
-            // Mutate TTL / AutoTTL (mutually exclusive)
-            if rng.gen_bool(0.5) {
+            // Mutate TTL / AutoTTL (center around recommended_fake_ttl when known)
+            if let Some(f) = fp
+                && let Some(rec_ttl) = f.recommended_fake_ttl.filter(|&t| t >= 1)
+                && rng.gen_bool(0.85)
+            {
+                let ttls = [
+                    rec_ttl.saturating_sub(1).max(1),
+                    rec_ttl,
+                    rec_ttl.saturating_add(1).min(64),
+                ];
+                bp.autottl = None;
+                bp.ttl = Some(ttls[rng.gen_range(ttls.len())]);
+            } else if rng.gen_bool(0.5) {
                 bp.ttl = None;
                 bp.autottl = Some("2:3-20".into());
             } else {
@@ -1032,6 +1280,56 @@ pub fn run_evolution_with_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn run_evolution_with_fingerprint(
+    app_cfg: &AppConfig,
+    targets: &[TargetSpec],
+    store: &CacheStore,
+    evaluator: &mut dyn StrategyEvaluator,
+    isp_key: &str,
+    pop_override: Option<usize>,
+    gens_override: Option<usize>,
+    seed_override: Option<u64>,
+    extra_seeds: &[StrategyGenome],
+    fingerprint: Option<&DpiFingerprint>,
+    audit: Option<&AuditLogger>,
+    cancel_check: Option<&dyn Fn() -> bool>,
+    on_progress: Option<&mut dyn FnMut(EvolutionProgressEvent<'_>)>,
+) -> Result<EvolutionSummary> {
+    if let Some(fp) = fingerprint {
+        let mut cfg_with_fp = app_cfg.clone();
+        cfg_with_fp.evolution.fingerprint = Some(fp.clone());
+        return run_evolution_with_seeds(
+            &cfg_with_fp,
+            targets,
+            store,
+            evaluator,
+            isp_key,
+            pop_override,
+            gens_override,
+            seed_override,
+            extra_seeds,
+            audit,
+            cancel_check,
+            on_progress,
+        );
+    }
+    run_evolution_with_seeds(
+        app_cfg,
+        targets,
+        store,
+        evaluator,
+        isp_key,
+        pop_override,
+        gens_override,
+        seed_override,
+        extra_seeds,
+        audit,
+        cancel_check,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_evolution_with_seeds(
     app_cfg: &AppConfig,
     targets: &[TargetSpec],
@@ -1047,6 +1345,7 @@ pub fn run_evolution_with_seeds(
     mut on_progress: Option<&mut dyn FnMut(EvolutionProgressEvent<'_>)>,
 ) -> Result<EvolutionSummary> {
     let evo = &app_cfg.evolution;
+    let fingerprint = evo.fingerprint.as_ref();
     let pop_size = pop_override.unwrap_or(evo.population_size).max(6);
     let max_gens = gens_override.unwrap_or(evo.generations).max(1);
     let mut rng = match seed_override {
@@ -1055,20 +1354,27 @@ pub fn run_evolution_with_seeds(
     };
     let bin_dir = app_cfg.zapret_dir.join("bin");
 
-    let (mut current_genomes, payloads) =
-        build_initial_population_with_seeds(&app_cfg.zapret_dir, pop_size, &mut rng, extra_seeds)?;
+    let (mut current_genomes, payloads) = build_initial_population_with_fingerprint(
+        &app_cfg.zapret_dir,
+        pop_size,
+        &mut rng,
+        extra_seeds,
+        fingerprint,
+    )?;
     let canary_targets = select_canary_targets(targets);
 
     if let Some(log) = audit {
         log.info(
             "evolve",
             &format!(
-                "start isp={} pop={} max_gens={} warm_seeds={} canary_targets={} sqlite_ver={}",
+                "start isp={} pop={} max_gens={} warm_seeds={} canary_targets={} fp_type={:?} fp_ttl={:?} sqlite_ver={}",
                 isp_key,
                 current_genomes.len(),
                 max_gens,
                 extra_seeds.len(),
                 canary_targets.len(),
+                fingerprint.map(|f| f.dpi_type),
+                fingerprint.and_then(|f| f.recommended_fake_ttl),
                 store.sqlite_version()
             ),
         );
@@ -1373,7 +1679,14 @@ pub fn run_evolution_with_seeds(
                 p1.genome.clone()
             };
             if rng.gen_bool(evo.mutation_rate) {
-                child = mutate_genome(&child, &payloads, Some(&bin_dir), &mut rng, global_child_id);
+                child = mutate_genome_with_fingerprint(
+                    &child,
+                    &payloads,
+                    Some(&bin_dir),
+                    &mut rng,
+                    global_child_id,
+                    fingerprint,
+                );
             }
             global_child_id += 1;
             if child.validate(Some(&bin_dir)).is_ok() && seen.insert(child.canonical_hash()) {

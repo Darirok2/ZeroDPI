@@ -17,18 +17,21 @@ pub use config::{
 };
 pub use evolve::{
     DryRunEvaluator, EvolutionProgressEvent, EvolutionSummary, GenerationStat, Rng64,
-    StrategyEvaluator, build_initial_population, build_initial_population_with_seeds,
-    classify_strategy_niche, crossover_genomes, mutate_genome, repair_branch, run_evolution,
+    StrategyEvaluator, build_initial_population, build_initial_population_with_fingerprint,
+    build_initial_population_with_seeds, classify_strategy_niche, crossover_genomes, mutate_genome,
+    mutate_genome_with_fingerprint, repair_branch, run_evolution, run_evolution_with_fingerprint,
     run_evolution_with_progress, run_evolution_with_seeds, select_canary_targets,
     tournament_select,
 };
 pub use isp::{detect_isp_key, detect_isp_key_for_config};
 pub use logging::{AuditLogger, MemoryStats, current_memory_stats};
 pub use probe::{
-    AggregatedProbeResult, DomainReport, DomainStatus, ProbeProtocol, ProbeVerdict,
-    ScanProgressEvent, ScanReport, SingleProbeSample, append_local_youtube_ggc_targets,
-    discover_local_youtube_ggc_targets, extract_googlevideo_hosts_from_html, run_scan,
-    run_scan_with_progress,
+    AggregatedProbeResult, ClientHelloOutcome, DomainReport, DomainStatus, DpiFingerprint, DpiType,
+    FingerprintObservations, ProbeProtocol, ProbeVerdict, ScanProgressEvent, ScanReport,
+    SingleProbeSample, TtlProbeSignal, TtlSearchResult, append_local_youtube_ggc_targets,
+    binary_search_ttl_hop, classify_fingerprint_observations, discover_local_youtube_ggc_targets,
+    extract_googlevideo_hosts_from_html, probe_dpi_fingerprint, probe_evaluator_fooling,
+    probe_evaluator_fooling_on_targets, run_scan, run_scan_with_progress,
 };
 pub use report::{ReportContext, generate_html_report};
 pub use store::{CacheStore, CachedEvaluation, EvalSource, RankedStrategy, WatchSample};

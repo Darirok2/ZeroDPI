@@ -1,4 +1,5 @@
 pub mod discord_udp;
+pub mod fingerprint;
 pub mod model;
 pub mod net;
 pub mod quic;
@@ -17,6 +18,12 @@ use crate::config::{AppConfig, InterfaceMode, TargetSpec};
 use crate::logging::AuditLogger;
 
 use discord_udp::probe_stun_udp;
+pub use fingerprint::{
+    ClientHelloOutcome, DpiFingerprint, DpiType, FingerprintObservations, TtlProbeSignal,
+    TtlSearchResult, binary_search_ttl_hop, build_probe_client_hello,
+    classify_fingerprint_observations, fooling_mode_name, parse_fooling_mode,
+    probe_dpi_fingerprint, probe_evaluator_fooling, probe_evaluator_fooling_on_targets,
+};
 pub use model::{
     AggregatedProbeResult, DomainReport, DomainStatus, ProbeProtocol, ProbeVerdict, ScanReport,
     SingleProbeSample,

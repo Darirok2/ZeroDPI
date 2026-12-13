@@ -693,3 +693,401 @@ fn test_evolve_fingerprint_seeding_populates_recommended_ttl_and_mode_in_gen0() 
         sum.top5[0].fitness
     );
 }
+
+#[test]
+fn test_cooperative_coevolution_assembles_superior_super_genome() {
+    use zerodpi_core::TargetSpec;
+    use zerodpi_core::evolve::{
+        assemble_cooperative_super_genome, branch_for_domain_report, score_branch_on_report,
+    };
+    use zerodpi_core::probe::{AggregatedProbeResult, ProbeProtocol, ProbeVerdict};
+    use zerodpi_core::store::RankedStrategy;
+    use zerodpi_engine::{FoolingMode, SplitPos};
+
+    // 1. Verify branch_for_domain_report across all 7 BranchKind targets
+    let mk_report = |name: &str, host: &str, probes: Vec<AggregatedProbeResult>| DomainReport {
+        name: name.into(),
+        host: host.into(),
+        weight: 1.0,
+        status: DomainStatus::Ok,
+        probes,
+        domain_score: 1.0,
+        median_latency_ms: 80,
+        throughput_mbps: None,
+    };
+    let mk_probe = |protocol: ProbeProtocol| AggregatedProbeResult {
+        protocol,
+        verdict: ProbeVerdict::Ok,
+        median_latency_ms: 80,
+        median_bytes_read: 0,
+        attempts: 1,
+        successes: 1,
+        alpn: None,
+        http_status: None,
+        median_throughput_kbps: None,
+    };
+
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "YouTube",
+            "www.youtube.com",
+            vec![mk_probe(ProbeProtocol::Tls13)]
+        )),
+        BranchKind::TcpGoogle
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "YT GGC",
+            "rr1---sn-4g5ednsz.googlevideo.com",
+            vec![mk_probe(ProbeProtocol::Http2Bulk)]
+        )),
+        BranchKind::TcpGoogle
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "Discord Media 2053",
+            "discord.media:2053",
+            vec![mk_probe(ProbeProtocol::Tls13)]
+        )),
+        BranchKind::TcpDiscordMedia
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "Discord CDN",
+            "cdn.discordapp.com",
+            vec![mk_probe(ProbeProtocol::Tls13)]
+        )),
+        BranchKind::TcpDiscordMedia
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "Cloudflare CDN",
+            "cdnjs.cloudflare.com",
+            vec![mk_probe(ProbeProtocol::Tls13)]
+        )),
+        BranchKind::TcpCloudflare
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "Voice STUN",
+            "stun.l.google.com:19302",
+            vec![mk_probe(ProbeProtocol::DiscordUdp)]
+        )),
+        BranchKind::UdpDiscordVoice
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "QUIC Probe",
+            "cloudflare-quic.com",
+            vec![mk_probe(ProbeProtocol::Quic)]
+        )),
+        BranchKind::UdpQuic
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report("HTTP Plain", "example.com:80", vec![])),
+        BranchKind::TcpGeneral80
+    );
+    assert_eq!(
+        branch_for_domain_report(&mk_report(
+            "Discord Main",
+            "discord.com",
+            vec![mk_probe(ProbeProtocol::Tls13)]
+        )),
+        BranchKind::TcpGeneral443
+    );
+
+    // 2. Construct complementary parents A and B
+    let strong_google = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![
+            DesyncAction::Fake,
+            DesyncAction::Hostfakesplit,
+            DesyncAction::TlsRecordSplit,
+            DesyncAction::InboundRstShield,
+            DesyncAction::Wssize {
+                window: 1024,
+                scale: 0,
+            },
+        ],
+        fooling: vec![FoolingMode::Ts],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 2,
+        autottl: Some("2:3-20".into()),
+        ..Default::default()
+    };
+    let weak_google = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Multisplit],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 8,
+        ..Default::default()
+    };
+
+    let weak_discord_media = BranchPolicy {
+        branch: BranchKind::TcpDiscordMedia,
+        enabled: true,
+        actions: vec![DesyncAction::Fake],
+        fooling: vec![FoolingMode::Ts],
+        repeats: 6,
+        ..Default::default()
+    };
+    let strong_discord_media = BranchPolicy {
+        branch: BranchKind::TcpDiscordMedia,
+        enabled: true,
+        actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+        fooling: vec![FoolingMode::Ts],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 2,
+        ..Default::default()
+    };
+
+    let weak_voice = BranchPolicy {
+        branch: BranchKind::UdpDiscordVoice,
+        enabled: false,
+        actions: vec![DesyncAction::Fake],
+        repeats: 1,
+        ..Default::default()
+    };
+    let strong_voice = BranchPolicy {
+        branch: BranchKind::UdpDiscordVoice,
+        enabled: true,
+        actions: vec![DesyncAction::Fake],
+        repeats: 4,
+        ..Default::default()
+    };
+
+    let strong_cloudflare = BranchPolicy {
+        branch: BranchKind::TcpCloudflare,
+        enabled: true,
+        actions: vec![
+            DesyncAction::Fake,
+            DesyncAction::Hostfakesplit,
+            DesyncAction::InboundRstShield,
+            DesyncAction::Wssize {
+                window: 1024,
+                scale: 0,
+            },
+        ],
+        fooling: vec![FoolingMode::Ts],
+        repeats: 2,
+        ..Default::default()
+    };
+
+    let parent_a = StrategyGenome {
+        id: "parent-a-google".into(),
+        name: "Parent A (Strong Google)".into(),
+        branches: vec![strong_google.clone(), weak_discord_media, weak_voice],
+    };
+    let parent_b = StrategyGenome {
+        id: "parent-b-discord-cf".into(),
+        name: "Parent B (Strong Discord+CF)".into(),
+        branches: vec![
+            weak_google,
+            strong_discord_media.clone(),
+            strong_voice.clone(),
+            strong_cloudflare.clone(),
+        ],
+    };
+
+    let targets = vec![
+        TargetSpec {
+            name: "YouTube Web".into(),
+            host: "www.youtube.com".into(),
+            port: 443,
+            path: "/".into(),
+            weight: 1.5,
+            tls12: true,
+            tls13: true,
+            http2: true,
+            bulk_64kb: true,
+            quic: false,
+            discord_udp: false,
+        },
+        TargetSpec {
+            name: "YouTube GGC".into(),
+            host: "rr1---sn-4g5ednsz.googlevideo.com".into(),
+            port: 443,
+            path: "/generate_204".into(),
+            weight: 1.5,
+            tls12: true,
+            tls13: true,
+            http2: true,
+            bulk_64kb: false,
+            quic: false,
+            discord_udp: false,
+        },
+        TargetSpec {
+            name: "Discord Media 2053".into(),
+            host: "discord.media".into(),
+            port: 2053,
+            path: "/".into(),
+            weight: 1.6,
+            tls12: true,
+            tls13: true,
+            http2: false,
+            bulk_64kb: false,
+            quic: false,
+            discord_udp: false,
+        },
+        TargetSpec {
+            name: "Voice STUN".into(),
+            host: "stun.l.google.com".into(),
+            port: 19302,
+            path: "/".into(),
+            weight: 1.2,
+            tls12: false,
+            tls13: false,
+            http2: false,
+            bulk_64kb: false,
+            quic: false,
+            discord_udp: true,
+        },
+        TargetSpec {
+            name: "Cloudflare CDN".into(),
+            host: "cdnjs.cloudflare.com".into(),
+            port: 443,
+            path: "/".into(),
+            weight: 1.2,
+            tls12: true,
+            tls13: true,
+            http2: true,
+            bulk_64kb: true,
+            quic: false,
+            discord_udp: false,
+        },
+    ];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_cfg = AppConfig {
+        zapret_dir: dir.path().join("no_zapret_dir"),
+        ..Default::default()
+    };
+    let mut eval = DryRunEvaluator::new(app_cfg.clone());
+    let rep_a = eval.evaluate(&parent_a, &targets);
+    let rep_b = eval.evaluate(&parent_b, &targets);
+
+    // Verify branch scoring discriminates strong vs weak and avoids false positives on untested branches
+    assert!(
+        score_branch_on_report(BranchKind::TcpGoogle, Some(&strong_google), &rep_a)
+            > score_branch_on_report(BranchKind::TcpGoogle, parent_b.branches.first(), &rep_b)
+    );
+    assert_eq!(
+        score_branch_on_report(
+            BranchKind::UdpDiscordVoice,
+            parent_a.branches.get(2),
+            &rep_a
+        ),
+        0.0
+    );
+    assert_eq!(
+        score_branch_on_report(BranchKind::TcpGeneral80, Some(&strong_google), &rep_a),
+        0.0,
+        "untested branch with no matching targets must score 0.0"
+    );
+
+    let ranked_a = RankedStrategy {
+        genome_hash: parent_a.canonical_hash(),
+        genome: parent_a.clone(),
+        isp_key: "coevo-test".into(),
+        fitness: rep_a.fitness,
+        success_ratio: rep_a.raw_success_ratio,
+        complexity: parent_a.complexity_score(),
+        evaluated_at_unix: 1000,
+        report: rep_a.clone(),
+    };
+    let ranked_b = RankedStrategy {
+        genome_hash: parent_b.canonical_hash(),
+        genome: parent_b.clone(),
+        isp_key: "coevo-test".into(),
+        fitness: rep_b.fitness,
+        success_ratio: rep_b.raw_success_ratio,
+        complexity: parent_b.complexity_score(),
+        evaluated_at_unix: 1000,
+        report: rep_b.clone(),
+    };
+
+    let super_genome = assemble_cooperative_super_genome(&[ranked_a, ranked_b], None)
+        .expect("expected cooperative super-genome from complementary parents");
+    assert!(super_genome.validate(None).is_ok());
+    assert!(super_genome.id.starts_with("coevolved-super-"));
+
+    // Verify branches came from the winning parent for each BranchKind
+    assert_eq!(
+        super_genome
+            .branches
+            .iter()
+            .find(|b| b.branch == BranchKind::TcpGoogle)
+            .map(|b| &b.actions),
+        Some(&strong_google.actions)
+    );
+    assert_eq!(
+        super_genome
+            .branches
+            .iter()
+            .find(|b| b.branch == BranchKind::TcpDiscordMedia)
+            .map(|b| &b.actions),
+        Some(&strong_discord_media.actions)
+    );
+    assert_eq!(
+        super_genome
+            .branches
+            .iter()
+            .find(|b| b.branch == BranchKind::UdpDiscordVoice)
+            .map(|b| b.repeats),
+        Some(strong_voice.repeats)
+    );
+    assert_eq!(
+        super_genome
+            .branches
+            .iter()
+            .find(|b| b.branch == BranchKind::TcpCloudflare)
+            .map(|b| &b.actions),
+        Some(&strong_cloudflare.actions)
+    );
+
+    // Real evaluation of super_genome must strictly beat both parents alone
+    let super_report = eval.evaluate(&super_genome, &targets);
+    assert!(
+        super_report.raw_success_ratio > rep_a.raw_success_ratio
+            && super_report.raw_success_ratio > rep_b.raw_success_ratio,
+        "super success_ratio {} must exceed parent A ({}) and parent B ({})",
+        super_report.raw_success_ratio,
+        rep_a.raw_success_ratio,
+        rep_b.raw_success_ratio
+    );
+    assert!(
+        super_report.fitness > rep_a.fitness && super_report.fitness > rep_b.fitness,
+        "super fitness {} must exceed parent A ({}) and parent B ({})",
+        super_report.fitness,
+        rep_a.fitness,
+        rep_b.fitness
+    );
+
+    // 3. Verify run_evolution_with_seeds wires cooperative coevolution and elevates superior super-genome
+    let store = CacheStore::open(&dir.path().join("coevo.db")).expect("open db");
+    let sum = zerodpi_core::run_evolution_with_seeds(
+        &app_cfg,
+        &targets,
+        &store,
+        &mut eval,
+        "coevo-isp",
+        Some(6),
+        Some(1),
+        Some(1),
+        &[parent_a, parent_b],
+        None,
+        None,
+        None,
+    )
+    .expect("run evolution with cooperative coevolution");
+    assert!(!sum.top5.is_empty());
+    assert!(
+        sum.top5[0].fitness > rep_a.fitness && sum.top5[0].fitness > rep_b.fitness,
+        "evolution winner fitness {} must beat both seed parents ({}, {})",
+        sum.top5[0].fitness,
+        rep_a.fitness,
+        rep_b.fitness
+    );
+}

@@ -19,7 +19,7 @@ use crate::config::{AppConfig, InterfaceMode, TargetSpec};
 use crate::logging::AuditLogger;
 use crate::probe::fingerprint::{DpiFingerprint, DpiType};
 use crate::probe::model::{
-    AggregatedProbeResult, DomainReport, ProbeProtocol, ProbeVerdict, ScanReport,
+    AggregatedProbeResult, DomainReport, DomainStatus, ProbeProtocol, ProbeVerdict, ScanReport,
 };
 use crate::probe::{compute_scan_report, summarize_domain};
 use crate::store::{CacheStore, EvalSource, RankedStrategy};
@@ -1235,6 +1235,385 @@ fn select_diverse_top5(mut pool: Vec<RankedStrategy>) -> Vec<RankedStrategy> {
     chosen
 }
 
+const COEVOLUTION_BRANCH_ORDER: [BranchKind; 7] = [
+    BranchKind::TcpGoogle,
+    BranchKind::TcpDiscordMedia,
+    BranchKind::TcpCloudflare,
+    BranchKind::UdpDiscordVoice,
+    BranchKind::UdpQuic,
+    BranchKind::TcpGeneral443,
+    BranchKind::TcpGeneral80,
+];
+
+fn split_report_host_port(host: &str) -> (&str, Option<u16>) {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((h, port_str)) = rest.split_once("]:") {
+            return (h, port_str.parse::<u16>().ok());
+        }
+        return (trimmed, None);
+    }
+    if let Some((h, port_str)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (h, Some(port));
+    }
+    (trimmed, None)
+}
+
+/// Maps an evaluated [`DomainReport`] to the responsible [`BranchKind`] in ZeroDPI's policy tree.
+pub fn branch_for_domain_report(report: &DomainReport) -> BranchKind {
+    let (host_part, port_opt) = split_report_host_port(&report.host);
+    let host_l = host_part.to_ascii_lowercase();
+    let name_l = report.name.to_ascii_lowercase();
+
+    let has_tcp_probe = report.probes.iter().any(|p| {
+        matches!(
+            p.protocol,
+            ProbeProtocol::Tls12 | ProbeProtocol::Tls13 | ProbeProtocol::Http2Bulk
+        )
+    });
+    let has_discord_udp = report
+        .probes
+        .iter()
+        .any(|p| p.protocol == ProbeProtocol::DiscordUdp);
+    let has_quic = report
+        .probes
+        .iter()
+        .any(|p| p.protocol == ProbeProtocol::Quic);
+
+    if (has_discord_udp && !has_tcp_probe)
+        || (!has_tcp_probe
+            && report.probes.is_empty()
+            && (port_opt == Some(19302)
+                || port_opt.is_some_and(|p| (50000..=65535).contains(&p))
+                || host_l.contains("stun")
+                || name_l.contains("voice")
+                || name_l.contains("discord udp")))
+    {
+        return BranchKind::UdpDiscordVoice;
+    }
+
+    if (has_quic && !has_tcp_probe)
+        || (!has_tcp_probe
+            && report.probes.is_empty()
+            && (host_l.starts_with("quic.")
+                || name_l == "quic"
+                || name_l.contains("quic udp")
+                || name_l.contains("udp quic")))
+    {
+        return BranchKind::UdpQuic;
+    }
+
+    if port_opt == Some(80) {
+        return BranchKind::TcpGeneral80;
+    }
+
+    if host_l.contains("discord.media")
+        || host_l.contains("cdn.discordapp")
+        || host_l.contains("media.discordapp")
+    {
+        return BranchKind::TcpDiscordMedia;
+    }
+
+    if host_l.contains("youtube")
+        || host_l.contains("ytimg")
+        || host_l.contains("googlevideo")
+        || host_l.contains("youtu.be")
+        || host_l.contains("ggpht")
+        || host_l.contains("google.")
+        || host_l.contains("googleapis.com")
+    {
+        return BranchKind::TcpGoogle;
+    }
+
+    if host_l.contains("cloudflare")
+        || host_l.contains("workers.dev")
+        || host_l.contains("pages.dev")
+    {
+        return BranchKind::TcpCloudflare;
+    }
+
+    BranchKind::TcpGeneral443
+}
+
+/// Scores how well an enabled [`BranchPolicy`] performed on targets belonging to `branch`
+/// in the given [`ScanReport`].
+///
+/// Rewards pass rate, anti-16KB bulk completion, high throughput, and low latency,
+/// returning `0.0` when `policy` is absent/disabled, no targets match `branch`,
+/// or no probes pass (avoiding false positives on untested branches).
+pub fn score_branch_on_report(
+    branch: BranchKind,
+    policy: Option<&BranchPolicy>,
+    report: &ScanReport,
+) -> f64 {
+    let Some(bp) = policy.filter(|b| b.enabled) else {
+        return 0.0;
+    };
+    if report.invalid_policy || report.network_down {
+        return 0.0;
+    }
+
+    let mut total_weight = 0.0;
+    let mut weighted_pass = 0.0;
+    let mut weighted_freeze = 0.0;
+    let mut weighted_bulk_ok = 0.0;
+    let mut weighted_lat_ms = 0.0;
+    let mut throughput_sum = 0.0;
+    let mut throughput_weight = 0.0;
+
+    for domain in &report.domains {
+        let relevant_probes: Vec<&AggregatedProbeResult> = match branch {
+            BranchKind::UdpQuic => domain
+                .probes
+                .iter()
+                .filter(|p| {
+                    p.protocol == ProbeProtocol::Quic
+                        && p.verdict != ProbeVerdict::ProtocolUnsupported
+                })
+                .collect(),
+            BranchKind::UdpDiscordVoice => domain
+                .probes
+                .iter()
+                .filter(|p| {
+                    p.protocol == ProbeProtocol::DiscordUdp
+                        && p.verdict != ProbeVerdict::ProtocolUnsupported
+                })
+                .collect(),
+            _ => {
+                if branch_for_domain_report(domain) != branch {
+                    continue;
+                }
+                domain
+                    .probes
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.protocol,
+                            ProbeProtocol::Tls12 | ProbeProtocol::Tls13 | ProbeProtocol::Http2Bulk
+                        ) && p.verdict != ProbeVerdict::ProtocolUnsupported
+                    })
+                    .collect()
+            }
+        };
+
+        let w = domain.weight.max(0.01);
+        if relevant_probes.is_empty() {
+            if branch_for_domain_report(domain) != branch {
+                continue;
+            }
+            total_weight += w;
+            let pass = domain.domain_score.clamp(0.0, 1.0);
+            weighted_pass += w * pass;
+            if domain.status == DomainStatus::Freeze16Kb {
+                weighted_freeze += w;
+            } else if domain.status == DomainStatus::Ok && domain.throughput_mbps.is_some() {
+                weighted_bulk_ok += w;
+            }
+            weighted_lat_ms += w * (domain.median_latency_ms as f64);
+            if let Some(mbps) = domain.throughput_mbps {
+                throughput_sum += w * mbps.max(0.0);
+                throughput_weight += w;
+            }
+        } else {
+            total_weight += w;
+            let mut probe_pass_sum = 0.0;
+            let mut lat_ok_sum = 0.0;
+            let mut lat_ok_count = 0usize;
+            let mut lat_all_sum = 0.0;
+            let mut tput_kbps_sum = 0.0;
+            let mut tput_count = 0usize;
+
+            for p in &relevant_probes {
+                let p_score = if p.verdict.is_ok() {
+                    1.0
+                } else if p.attempts > 0 {
+                    (p.successes as f64 / p.attempts as f64).clamp(0.0, 1.0) * 0.5
+                } else {
+                    0.0
+                };
+                probe_pass_sum += p_score;
+                if p.verdict.is_ok() {
+                    lat_ok_sum += p.median_latency_ms as f64;
+                    lat_ok_count += 1;
+                }
+                lat_all_sum += p.median_latency_ms as f64;
+                if let Some(kbps) = p.median_throughput_kbps {
+                    tput_kbps_sum += f64::from(kbps);
+                    tput_count += 1;
+                }
+            }
+
+            let domain_pass = probe_pass_sum / relevant_probes.len() as f64;
+            weighted_pass += w * domain_pass;
+
+            if relevant_probes
+                .iter()
+                .any(|p| p.verdict == ProbeVerdict::Dpi16KbFreeze)
+            {
+                weighted_freeze += w;
+            }
+            if relevant_probes.iter().any(|p| {
+                p.protocol == ProbeProtocol::Http2Bulk
+                    && p.verdict.is_ok()
+                    && p.median_bytes_read > 16_384
+            }) {
+                weighted_bulk_ok += w;
+            }
+
+            let domain_lat = if lat_ok_count > 0 {
+                lat_ok_sum / lat_ok_count as f64
+            } else {
+                lat_all_sum / relevant_probes.len() as f64
+            };
+            weighted_lat_ms += w * domain_lat;
+
+            if tput_count > 0 {
+                let mbps = (tput_kbps_sum / tput_count as f64) / 1000.0;
+                throughput_sum += w * mbps.max(0.0);
+                throughput_weight += w;
+            } else if let Some(mbps) = domain.throughput_mbps {
+                throughput_sum += w * mbps.max(0.0);
+                throughput_weight += w;
+            }
+        }
+    }
+
+    if total_weight <= 0.0 || weighted_pass <= 0.0 {
+        return 0.0;
+    }
+
+    let pass_rate = (weighted_pass / total_weight).clamp(0.0, 1.0);
+    let freeze_rate = (weighted_freeze / total_weight).clamp(0.0, 1.0);
+    let bulk_ok_rate = (weighted_bulk_ok / total_weight).clamp(0.0, 1.0);
+    let avg_lat_ms = weighted_lat_ms / total_weight;
+    let throughput_bonus = if throughput_weight > 0.0 {
+        let avg_mbps = throughput_sum / throughput_weight;
+        (avg_mbps / 50.0).min(1.0) * 0.10
+    } else {
+        0.0
+    };
+
+    let bulk_ok_bonus = bulk_ok_rate * 0.15;
+    let freeze_penalty = freeze_rate * 0.25;
+    let latency_penalty = (avg_lat_ms / 1000.0) * 0.05;
+    let complexity_penalty = (bp.complexity_units() as f64) * 0.001;
+
+    (pass_rate + bulk_ok_bonus + throughput_bonus
+        - freeze_penalty
+        - latency_penalty
+        - complexity_penalty)
+        .max(1e-4)
+}
+
+/// Cooperatively assembles a super-genome by selecting the highest-scoring enabled
+/// [`BranchPolicy`] per [`BranchKind`] across evaluated parent candidates.
+///
+/// Returns `None` when fewer than 2 distinct parent genotypes contribute winning branches
+/// or when the assembled genotype already exists in `evaluated_candidates`.
+pub fn assemble_cooperative_super_genome(
+    evaluated_candidates: &[RankedStrategy],
+    bin_dir: Option<&Path>,
+) -> Option<StrategyGenome> {
+    let valid_candidates: Vec<&RankedStrategy> = evaluated_candidates
+        .iter()
+        .filter(|c| !c.report.invalid_policy && !c.report.network_down)
+        .collect();
+    if valid_candidates.len() < 2 {
+        return None;
+    }
+
+    let existing_hashes: HashSet<String> = evaluated_candidates
+        .iter()
+        .map(|c| c.genome.canonical_hash())
+        .collect();
+
+    let mut chosen_branches: Vec<BranchPolicy> = Vec::new();
+    let mut contributing_parents: HashSet<String> = HashSet::new();
+
+    for branch in COEVOLUTION_BRANCH_ORDER {
+        let mut best: Option<(f64, usize, f64, String, BranchPolicy)> = None;
+
+        for cand in &valid_candidates {
+            let Some(raw_bp) = cand
+                .genome
+                .branches
+                .iter()
+                .find(|b| b.branch == branch && b.enabled)
+            else {
+                continue;
+            };
+            let mut repaired = raw_bp.clone();
+            repair_branch(&mut repaired);
+            if !repaired.validate(bin_dir).is_empty() {
+                continue;
+            }
+
+            let branch_score = score_branch_on_report(branch, Some(&repaired), &cand.report);
+            if branch_score <= 0.0 {
+                continue;
+            }
+
+            let complexity = repaired.complexity_units();
+            let parent_hash = cand.genome.canonical_hash();
+            let is_better = match &best {
+                None => true,
+                Some((best_score, best_complexity, best_fit, _, _)) => {
+                    if branch_score > *best_score + 1e-9 {
+                        true
+                    } else if (branch_score - *best_score).abs() <= 1e-9 {
+                        complexity < *best_complexity
+                            || (complexity == *best_complexity && cand.fitness > *best_fit + 1e-9)
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if is_better {
+                best = Some((
+                    branch_score,
+                    complexity,
+                    cand.fitness,
+                    parent_hash,
+                    repaired,
+                ));
+            }
+        }
+
+        if let Some((_, _, _, parent_hash, bp)) = best {
+            contributing_parents.insert(parent_hash);
+            chosen_branches.push(bp);
+        }
+    }
+
+    if chosen_branches.len() < 2 || contributing_parents.len() < 2 {
+        return None;
+    }
+
+    chosen_branches.sort_by_key(|b| b.branch);
+    let mut assembled = StrategyGenome {
+        id: String::new(),
+        name: String::new(),
+        branches: chosen_branches,
+    };
+    let hash = assembled.canonical_hash();
+    if existing_hashes.contains(&hash) {
+        return None;
+    }
+
+    let short_hash = &hash[..hash.len().min(8)];
+    assembled.id = format!("coevolved-super-{short_hash}");
+    assembled.name = format!("Coevolved Super ({} branches)", assembled.branches.len());
+
+    if assembled.validate(bin_dir).is_err() {
+        return None;
+    }
+    Some(assembled)
+}
+
 /// Returns `true` only if a cached `ScanReport` covers every target in `targets`
 /// (preventing stale cache hits after `targets.yaml` or probe upgrades).
 pub fn cached_report_covers_targets(report: &ScanReport, targets: &[TargetSpec]) -> bool {
@@ -1430,12 +1809,14 @@ pub fn run_evolution_with_seeds(
     let mut best_seen_live = f64::NEG_INFINITY;
     let mut stagnant_gens = 0usize;
     let mut early_stopped = false;
+    let mut aborted = false;
     let mut global_child_id = 1usize;
     let mut map_elites: HashMap<&'static str, RankedStrategy> = HashMap::new();
 
     for generation in 1..=max_gens {
         if cancel_check.is_some_and(|f| f()) {
             early_stopped = true;
+            aborted = true;
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(EvolutionProgressEvent::Cancelled { generation });
             }
@@ -1516,6 +1897,7 @@ pub fn run_evolution_with_seeds(
                     }
                     if canary_rep.network_down {
                         early_stopped = true;
+                        aborted = true;
                         if let Some(log) = audit {
                             log.warn("evolve", "network_down_detected_aborting");
                         }
@@ -1550,6 +1932,7 @@ pub fn run_evolution_with_seeds(
                     }
                     if report.network_down {
                         early_stopped = true;
+                        aborted = true;
                         if let Some(log) = audit {
                             log.warn("evolve", "network_down_detected_aborting");
                         }
@@ -1598,14 +1981,16 @@ pub fn run_evolution_with_seeds(
             }
         }
 
-        if cancelled {
+        if cancelled || aborted {
             total_cache_hits += gen_hits;
             total_new_evals += gen_new;
             early_stopped = true;
+            aborted = true;
             break;
         }
 
         if ranked.is_empty() {
+            aborted = true;
             break;
         }
 
@@ -1700,6 +2085,12 @@ pub fn run_evolution_with_seeds(
                 next_gen.push(niche_champ.genome.clone());
             }
         }
+        if next_gen.len() < pop_size
+            && let Some(super_genome) = assemble_cooperative_super_genome(&ranked, Some(&bin_dir))
+            && seen.insert(super_genome.canonical_hash())
+        {
+            next_gen.push(super_genome);
+        }
 
         let mut attempts = 0usize;
         while next_gen.len() < pop_size && attempts < pop_size * 6 {
@@ -1736,6 +2127,82 @@ pub fn run_evolution_with_seeds(
             && pool_hashes.insert(item.genome_hash.clone())
         {
             pool.push(item);
+        }
+    }
+    if !aborted && !cancel_check.is_some_and(|f| f()) {
+        let pool_for_coevo: Vec<RankedStrategy> = pool
+            .iter()
+            .filter(|r| cached_report_covers_targets(&r.report, targets))
+            .cloned()
+            .collect();
+        if let Some(super_genome) =
+            assemble_cooperative_super_genome(&pool_for_coevo, Some(&bin_dir))
+        {
+            let super_hash = super_genome.canonical_hash();
+            if !pool_hashes.contains(&super_hash) {
+                let super_ranked = if let Some(cached) = store.get_cached_eval_for_source(
+                    &super_hash,
+                    isp_key,
+                    evo.cache_max_age_hours,
+                    eval_source,
+                )? && cached_report_covers_targets(&cached.report, targets)
+                {
+                    total_cache_hits += 1;
+                    Some(RankedStrategy {
+                        genome: super_genome.clone(),
+                        genome_hash: super_hash.clone(),
+                        isp_key: isp_key.to_string(),
+                        fitness: cached.fitness,
+                        success_ratio: cached.success_ratio,
+                        complexity: super_genome.complexity_score(),
+                        evaluated_at_unix: cached.evaluated_at_unix,
+                        report: cached.report,
+                    })
+                } else {
+                    let report = evaluator.evaluate(&super_genome, targets);
+                    if report.network_down {
+                        early_stopped = true;
+                        if let Some(log) = audit {
+                            log.warn("evolve", "network_down_detected_aborting");
+                        }
+                        None
+                    } else {
+                        total_new_evals += 1;
+                        if !report.invalid_policy {
+                            store.save_evaluation_with_source(
+                                &super_genome,
+                                isp_key,
+                                &report,
+                                eval_source,
+                            )?;
+                        }
+                        Some(RankedStrategy {
+                            genome: super_genome.clone(),
+                            genome_hash: super_hash.clone(),
+                            isp_key: isp_key.to_string(),
+                            fitness: report.fitness,
+                            success_ratio: report.raw_success_ratio,
+                            complexity: super_genome.complexity_score(),
+                            evaluated_at_unix: chrono::Utc::now().timestamp(),
+                            report,
+                        })
+                    }
+                };
+                if let Some(sr) = super_ranked {
+                    if let Some(log) = audit {
+                        let h12: String = sr.genome_hash.chars().take(12).collect();
+                        log.info(
+                            "evolve",
+                            &format!(
+                                "coevolved_super_genome name={} hash={} fitness={:.4} success={:.3}",
+                                sr.genome.name, h12, sr.fitness, sr.success_ratio
+                            ),
+                        );
+                    }
+                    pool_hashes.insert(sr.genome_hash.clone());
+                    pool.push(sr);
+                }
+            }
         }
     }
     let mut top5 = select_diverse_top5(pool);

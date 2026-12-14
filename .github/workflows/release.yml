@@ -31,7 +31,12 @@ jobs:
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
           New-Item -ItemType Directory -Force -Path dist/ZeroDPI | Out-Null
           Copy-Item target/release/zerodpi.exe dist/ZeroDPI/
+          Copy-Item target/release/zerodpi-gui.exe dist/ZeroDPI/
+          Copy-Item target/release/zerodpi-tray.exe dist/ZeroDPI/
           Copy-Item ZeroDPI.bat dist/ZeroDPI/
+          Copy-Item ZeroDPI-GUI.bat dist/ZeroDPI/
+          Copy-Item assets/brand/zerodpi.ico dist/ZeroDPI/
+          Copy-Item -Recurse -Force extensions/browser dist/ZeroDPI/extensions/browser
           Copy-Item README.md dist/ZeroDPI/
           Copy-Item CHANGELOG.md dist/ZeroDPI/
           Copy-Item targets.yaml dist/ZeroDPI/

@@ -9,12 +9,13 @@ members = [
     "crates/zerodpi-edge",
     "crates/zerodpi-router",
     "crates/zerodpi-tray",
+    "crates/zerodpi-gui",
     "crates/zerodpi-linux",
     "crates/zerodpi-mobile",
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 authors = ["ZeroDPI Contributors"]

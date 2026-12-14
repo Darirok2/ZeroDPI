@@ -1158,7 +1158,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "zerodpi-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-dns"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-edge"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-engine"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ring",
@@ -1247,8 +1247,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerodpi-gui"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zerodpi-core",
+ "zerodpi-engine",
+ "zerodpi-tray",
+]
+
+[[package]]
 name = "zerodpi-linux"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1262,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-mobile"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1277,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-router"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1291,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-tgproxy"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "ring",
@@ -1306,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "zerodpi-tray"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",

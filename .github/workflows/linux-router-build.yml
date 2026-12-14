@@ -3,7 +3,6 @@ name: Linux Router Build (NFQUEUE + musl)
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
     paths:
       - 'crates/zerodpi-linux/**'
       - 'crates/zerodpi-engine/**'

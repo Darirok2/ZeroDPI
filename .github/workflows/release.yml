@@ -1,4 +1,4 @@
-name: Release ZeroDPI (Windows)
+name: Release ZeroDPI (Multi-Platform)
 
 on:
   push:
@@ -73,10 +73,69 @@ jobs:
           $zip = "dist/ZeroDPI-$tag-win64-portable.zip"
           Compress-Archive -Path dist/ZeroDPI -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+
+          New-Item -ItemType Directory -Force -Path dist/ZeroDPI-CLI/bin | Out-Null
+          Copy-Item target/release/zerodpi.exe dist/ZeroDPI-CLI/
+          Copy-Item ZeroDPI.bat dist/ZeroDPI-CLI/
+          Copy-Item README.md dist/ZeroDPI-CLI/
+          Copy-Item CHANGELOG.md dist/ZeroDPI-CLI/
+          Copy-Item targets.yaml dist/ZeroDPI-CLI/
+          Copy-Item hub.txt dist/ZeroDPI-CLI/
+          Copy-Item config.example.yaml dist/ZeroDPI-CLI/config.yaml
+          Copy-Item dist/ZeroDPI/bin/WinDivert.dll dist/ZeroDPI-CLI/bin/WinDivert.dll
+          Copy-Item dist/ZeroDPI/bin/WinDivert64.sys dist/ZeroDPI-CLI/bin/WinDivert64.sys
+          $cliZip = "dist/ZeroDPI-$tag-win64-cli-portable.zip"
+          Compress-Archive -Path dist/ZeroDPI-CLI -DestinationPath $cliZip -Force
+          $cliZipHash = (Get-FileHash $cliZip -Algorithm SHA256).Hash.ToLower()
+
           Copy-Item target/release/zerodpi.exe dist/zerodpi.exe -Force
           $exeHash = (Get-FileHash dist/zerodpi.exe -Algorithm SHA256).Hash.ToLower()
+
+          # Check & test custom Tactical Deck Tauri v2 installer
+          cargo fmt --manifest-path installer/src-tauri/Cargo.toml -- --check
+          if ($LASTEXITCODE -ne 0) { throw "installer cargo fmt failed" }
+          cargo clippy --manifest-path installer/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "installer cargo clippy failed" }
+          cargo test --manifest-path installer/src-tauri/Cargo.toml --locked
+          if ($LASTEXITCODE -ne 0) { throw "installer cargo test failed" }
+
+          # Pack dist/ZeroDPI into ZDPAK1 and build standalone Setup EXE
+          New-Item -ItemType Directory -Force -Path installer/payload | Out-Null
+          cargo run --manifest-path installer/src-tauri/Cargo.toml --release --locked --bin packager -- `
+            --input dist/ZeroDPI --output installer/payload/payload.zdpak
+          if ($LASTEXITCODE -ne 0) { throw "installer packager failed" }
+          cargo build --manifest-path installer/src-tauri/Cargo.toml --release --locked --bin zerodpi-setup --features embedded-payload
+          if ($LASTEXITCODE -ne 0) { throw "installer release build failed" }
+          $setupExe = "dist/ZeroDPI-Setup-$tag-win64.exe"
+          Copy-Item installer/src-tauri/target/release/zerodpi-setup.exe $setupExe -Force
+          $setupHash = (Get-FileHash $setupExe -Algorithm SHA256).Hash.ToLower()
+
+          # Smoke-test silent install + silent uninstall
+          $tmpInstall = Join-Path $env:RUNNER_TEMP "zdpi_ci_install"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpInstall
+          $pInstall = Start-Process -FilePath $setupExe -ArgumentList @("--silent-install", $tmpInstall) -Wait -PassThru
+          if ($pInstall.ExitCode -ne 0) { throw "Setup --silent-install exited with $($pInstall.ExitCode)" }
+          foreach ($req in @(
+            "zerodpi.exe",
+            "zerodpi-gui.exe",
+            "zerodpi-tray.exe",
+            "bin\WinDivert.dll",
+            "bin\WinDivert64.sys",
+            "extensions\browser\manifest.json",
+            "ZeroDPI-Uninstall.exe"
+          )) {
+            if (-not (Test-Path (Join-Path $tmpInstall $req))) {
+              throw "Missing $req after silent install"
+            }
+          }
+          $pUninst = Start-Process -FilePath (Join-Path $tmpInstall "ZeroDPI-Uninstall.exe") -ArgumentList @("--silent-uninstall") -Wait -PassThru
+          if ($pUninst.ExitCode -ne 0) { throw "Uninstaller exited with $($pUninst.ExitCode)" }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpInstall
+
           @(
+            "$setupHash  ZeroDPI-Setup-$tag-win64.exe",
             "$hash  ZeroDPI-$tag-win64-portable.zip",
+            "$cliZipHash  ZeroDPI-$tag-win64-cli-portable.zip",
             "$exeHash  zerodpi.exe"
           ) | Set-Content dist/SHA256SUMS.txt -Encoding UTF8
           $ver = $tag.TrimStart('v', 'V')
@@ -111,15 +170,139 @@ jobs:
         with:
           name: ZeroDPI-win64
           path: |
+            dist/ZeroDPI-Setup-*-win64.exe
             dist/ZeroDPI-*-win64-portable.zip
+            dist/ZeroDPI-*-win64-cli-portable.zip
             dist/zerodpi.exe
             dist/SHA256SUMS.txt
             dist/release-manifest.json
             dist/RELEASE_NOTES.md
             dist/RELEASE_TITLE.txt
 
+  build-android:
+    if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust Android target and cargo-ndk
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+      - name: Install Android SDK 35 and NDK
+        run: |
+          NDK_VERSION="27.2.12479018"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+      - name: Run zerodpi-mobile tests
+        run: cargo test -p zerodpi-mobile --locked
+      - name: Build libzerodpi_mobile.so (arm64-v8a)
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p zerodpi-mobile --locked
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Build & package Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle -p android assembleDebug --no-daemon
+          TAG="${GITHUB_REF_NAME:-dev}"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then TAG="dev"; fi
+          mkdir -p dist
+          APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)
+          test -n "$APK_SRC" || { echo "No built APK found"; exit 1; }
+          cp "$APK_SRC" "dist/ZeroDPI-${TAG}-android-arm64.apk"
+          (cd dist && sha256sum "ZeroDPI-${TAG}-android-arm64.apk" > SHA256SUMS-android-arm64.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ZeroDPI-Android-arm64
+          path: |
+            dist/ZeroDPI-*-android-arm64.apk
+            dist/SHA256SUMS-android-arm64.txt
+
+  build-linux-router:
+    if: github.actor == github.repository_owner && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            toolchain: stable
+            needs_build_std: false
+          - target: mipsel-unknown-linux-musl
+            toolchain: nightly
+            needs_build_std: true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install toolchain and cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.toolchain }}" = "nightly" ]; then
+            rustup toolchain install nightly --profile minimal --component rust-src
+          else
+            rustup target add "${{ matrix.target }}"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          cargo install cross --locked || true
+      - name: Build static musl binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          if [ "${{ matrix.needs_build_std }}" = "true" ]; then
+            if command -v cross >/dev/null 2>&1; then
+              cross +nightly build --release -p zerodpi-linux --target "$TARGET" \
+                -Z build-std=core,alloc,std,panic_abort --locked
+            else
+              cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
+                -Z build-std=core,alloc,std,panic_abort --locked
+            fi
+          else
+            if command -v cross >/dev/null 2>&1; then
+              cross build --release -p zerodpi-linux --target "$TARGET" --locked
+            else
+              cargo build --release -p zerodpi-linux --target "$TARGET" --locked
+            fi
+          fi
+      - name: Package router tarball and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then TAG="dev"; fi
+          TARGET="${{ matrix.target }}"
+          PKG="zerodpi-linux-${TAG}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/zerodpi-linux" "dist/${PKG}/zerodpi-linux"
+          chmod +x "dist/${PKG}/zerodpi-linux"
+          cargo run --locked -p zerodpi-linux -- print-nftables --queue-num 200 > "dist/${PKG}/zerodpi.nft"
+          cargo run --locked -p zerodpi-linux -- print-init-script --target openwrt --queue-num 200 > "dist/${PKG}/openwrt-zerodpi.init"
+          cargo run --locked -p zerodpi-linux -- print-init-script --target entware --queue-num 200 > "dist/${PKG}/S99zerodpi"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "SHA256SUMS-${TARGET}.txt")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zerodpi-linux-${{ matrix.target }}
+          path: |
+            dist/zerodpi-linux-*.tar.gz
+            dist/SHA256SUMS-*.txt
+
   publish-release:
-    needs: build-and-test
+    needs: [build-and-test, build-android, build-linux-router]
     if: github.actor == github.repository_owner && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
@@ -129,6 +312,18 @@ jobs:
         with:
           name: ZeroDPI-win64
           path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ZeroDPI-Android-arm64
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zerodpi-linux-aarch64-unknown-linux-musl
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zerodpi-linux-mipsel-unknown-linux-musl
+          path: dist
       - name: Publish GitHub Release
         shell: pwsh
         env:
@@ -136,18 +331,48 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $repo = $env:GITHUB_REPOSITORY
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          foreach ($sf in @(
+            "dist/SHA256SUMS.txt",
+            "dist/SHA256SUMS-android-arm64.txt",
+            "dist/SHA256SUMS-aarch64-unknown-linux-musl.txt",
+            "dist/SHA256SUMS-mipsel-unknown-linux-musl.txt"
+          )) {
+            if (Test-Path $sf) {
+              Get-Content $sf | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $sumLines.Add($_.Trim()) }
+            }
+          }
+          $sumLines | Set-Content dist/SHA256SUMS.txt -Encoding UTF8
+
+          $assets = @(
+            "dist/ZeroDPI-Setup-$tag-win64.exe",
+            "dist/ZeroDPI-$tag-win64-portable.zip",
+            "dist/ZeroDPI-$tag-win64-cli-portable.zip",
+            "dist/zerodpi.exe",
+            "dist/ZeroDPI-$tag-android-arm64.apk",
+            "dist/zerodpi-linux-$tag-aarch64-unknown-linux-musl.tar.gz",
+            "dist/zerodpi-linux-$tag-mipsel-unknown-linux-musl.tar.gz",
+            "dist/SHA256SUMS.txt",
+            "dist/release-manifest.json"
+          )
+          foreach ($a in $assets) {
+            if (-not (Test-Path $a)) {
+              throw "Missing expected release asset: $a"
+            }
+          }
+
+          $releaseTitle = if (Test-Path dist/RELEASE_TITLE.txt) { (Get-Content dist/RELEASE_TITLE.txt -Raw).Trim() } else { "ZeroDPI $tag" }
           gh release view $tag --repo $repo 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag already exists, skipping creation."
+            gh release upload $tag --repo $repo --clobber @assets
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release upload failed with exit code $LASTEXITCODE"
+            }
             exit 0
           }
-          $releaseTitle = if (Test-Path dist/RELEASE_TITLE.txt) { (Get-Content dist/RELEASE_TITLE.txt -Raw).Trim() } else { "ZeroDPI $tag" }
           gh release create $tag `
             --repo $repo `
-            "dist/ZeroDPI-$tag-win64-portable.zip" `
-            "dist/zerodpi.exe" `
-            "dist/SHA256SUMS.txt" `
-            "dist/release-manifest.json" `
+            @assets `
             --title "$releaseTitle" `
             --notes-file dist/RELEASE_NOTES.md `
             --latest

@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Установка ZeroDPI</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="window-frame">
+    <!-- Animated Tactical Radar & Packet-Split HUD Backdrop -->
+    <svg class="bg-tactical" viewBox="0 0 760 520" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <pattern id="tac-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+          <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#132036" stroke-width="0.7" />
+        </pattern>
+        <radialGradient id="glowCyan" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.14" />
+          <stop offset="100%" stop-color="#00E5FF" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient id="glowBlue" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#2563EB" stop-opacity="0.16" />
+          <stop offset="100%" stop-color="#2563EB" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="radar-beam" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#00E5FF" stop-opacity="0" />
+          <stop offset="100%" stop-color="#00E5FF" stop-opacity="0.16" />
+        </linearGradient>
+        <linearGradient id="zdpi-cyan" x1="21" y1="21" x2="107" y2="107" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#A5F3FC" />
+          <stop offset="40%" stop-color="#22D3EE" />
+          <stop offset="100%" stop-color="#0891B2" />
+        </linearGradient>
+        <linearGradient id="zdpi-blue" x1="21" y1="21" x2="107" y2="107" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#60A5FA" />
+          <stop offset="45%" stop-color="#3B82F6" />
+          <stop offset="100%" stop-color="#1D4ED8" />
+        </linearGradient>
+      </defs>
+
+      <rect width="760" height="520" fill="url(#tac-grid)" opacity="0.55" />
+      <circle cx="635" cy="140" r="220" fill="url(#glowCyan)" />
+      <circle cx="150" cy="410" r="190" fill="url(#glowBlue)" />
+
+      <!-- Tactical Radar / Shield Reticle -->
+      <g class="radar-hud">
+        <circle cx="635" cy="140" r="58" class="radar-ring solid" />
+        <circle cx="635" cy="140" r="108" class="radar-ring dashed" />
+        <circle cx="635" cy="140" r="158" class="radar-ring subtle" />
+        <path d="M 465 140 L 560 140 M 710 140 L 755 140 M 635 44 L 635 72 M 635 208 L 635 305" class="radar-cross" />
+        <g class="radar-sweep-arm">
+          <path d="M 635 140 L 635 -18 A 158 158 0 0 1 772 61 Z" fill="url(#radar-beam)" />
+          <line x1="635" y1="140" x2="772" y2="61" class="radar-ray" />
+        </g>
+        <rect x="632" y="137" width="6" height="6" class="radar-center" />
+      </g>
+
+      <!-- Packet-Split Signal Lanes & DPI Filter Barrier -->
+      <g class="packet-lanes">
+        <line x1="24" y1="355" x2="736" y2="355" class="lane-rail" />
+        <line x1="24" y1="385" x2="736" y2="385" class="lane-rail" />
+        <line x1="24" y1="425" x2="736" y2="425" class="lane-rail" />
+        <line x1="490" y1="335" x2="490" y2="445" class="dpi-barrier" />
+        <path d="M 484 355 L 496 355 M 484 385 L 496 385 M 484 425 L 496 425" class="dpi-ticks" />
+
+        <g class="pkt-stream stream-1">
+          <rect x="70" y="352" width="38" height="6" class="pkt-block cyan" />
+          <rect x="120" y="352" width="14" height="6" class="pkt-block blue" />
+          <rect x="520" y="352" width="12" height="6" class="pkt-block cyan" />
+          <rect x="540" y="352" width="22" height="6" class="pkt-block cyan" />
+        </g>
+        <g class="pkt-stream stream-2">
+          <rect x="160" y="382" width="48" height="6" class="pkt-block blue" />
+          <rect x="515" y="382" width="16" height="6" class="pkt-block blue" />
+          <rect x="539" y="382" width="16" height="6" class="pkt-block cyan" />
+          <rect x="563" y="382" width="10" height="6" class="pkt-block blue" />
+        </g>
+        <g class="pkt-stream stream-3">
+          <rect x="95" y="422" width="28" height="6" class="pkt-block cyan" />
+          <rect x="330" y="422" width="34" height="6" class="pkt-block blue" />
+          <rect x="545" y="422" width="26" height="6" class="pkt-block cyan" />
+        </g>
+      </g>
+
+      <!-- Right-Edge Telemetry Ruler -->
+      <path d="M 748 90 H 754 M 750 110 H 754 M 748 130 H 754 M 750 150 H 754 M 748 170 H 754 M 748 340 H 754 M 750 365 H 754 M 748 390 H 754 M 750 415 H 754 M 748 440 H 754" class="edge-ruler" />
+    </svg>
+
+    <!-- Custom Frameless Tactical Titlebar -->
+    <header class="titlebar" id="titlebar">
+      <div class="titlebar-left" data-tauri-drag-region>
+        <svg class="titlebar-logo" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+          <rect width="128" height="128" fill="#0D1422" />
+          <polygon points="21,54 21,37 37,21 44,21 44,34 42.4,34 34,42.4 34,67" fill="url(#zdpi-cyan)" />
+          <polygon points="50,21 107,21 65.25,62.75 56.05,53.55 75.6,34 50,34" fill="url(#zdpi-cyan)" />
+          <polygon points="78,107 21,107 62.75,65.25 71.95,74.45 52.4,94 78,94" fill="url(#zdpi-blue)" />
+          <polygon points="107,74 107,91 91,107 84,107 84,94 85.6,94 94,85.6 94,61" fill="url(#zdpi-blue)" />
+          <rect x="1" y="1" width="126" height="126" stroke="#1E2D45" stroke-width="2" />
+        </svg>
+        <span class="titlebar-name">ZERODPI SETUP</span>
+        <span id="versionTag" class="version-tag mono">v1.0.0</span>
+        <span class="mini-pulse-dot" aria-hidden="true"></span>
+      </div>
+      <div class="window-controls">
+        <button id="minBtn" class="win-btn" type="button" title="Свернуть">—</button>
+        <button id="closeBtn" class="win-btn win-close" type="button" title="Закрыть">✕</button>
+      </div>
+    </header>
+
+    <!-- Tactical Step Indicator -->
+    <div class="stepper">
+      <div class="step-pill mono active" data-step-dot="1">01 // СТАРТ</div>
+      <div class="step-line"></div>
+      <div class="step-pill mono" data-step-dot="2">02 // ПАРАМЕТРЫ</div>
+      <div class="step-line"></div>
+      <div class="step-pill mono" data-step-dot="3">03 // УСТАНОВКА</div>
+      <div class="step-line"></div>
+      <div class="step-pill mono" data-step-dot="4">04 // ГОТОВО</div>
+    </div>
+
+    <div id="errorBox" class="error-toast hidden"></div>
+    <div id="infoBox" class="info-toast hidden"></div>
+
+    <!-- Pages Container -->
+    <main class="stage">
+      <!-- STEP 1: WELCOME -->
+      <section id="step1" class="step-page active">
+        <div class="welcome-hero">
+          <div class="emblem-wrap">
+            <div class="emblem-pulse"></div>
+            <div class="emblem-box">
+              <svg viewBox="0 0 128 128" class="emblem-svg" fill="none" aria-hidden="true">
+                <rect width="128" height="128" fill="#090F1A" />
+                <polygon points="21,54 21,37 37,21 44,21 44,34 42.4,34 34,42.4 34,67" fill="url(#zdpi-cyan)" />
+                <polygon points="50,21 107,21 65.25,62.75 56.05,53.55 75.6,34 50,34" fill="url(#zdpi-cyan)" />
+                <polygon points="78,107 21,107 62.75,65.25 71.95,74.45 52.4,94 78,94" fill="url(#zdpi-blue)" />
+                <polygon points="107,74 107,91 91,107 84,107 84,94 85.6,94 94,85.6 94,61" fill="url(#zdpi-blue)" />
+              </svg>
+            </div>
+          </div>
+
+          <div class="welcome-text">
+            <div class="eyebrow mono">TACTICAL DECK INSTALLER // WIN64</div>
+            <h1>Добро пожаловать в ZeroDPI</h1>
+            <p class="subtitle">
+              Автономный DPI-обход на Rust + WinDivert 2.2 с поддержкой TLS/QUIC, анти-16KB защиты, Telegram WebSocket-прокси и 7-вкладочной панелью управления.
+            </p>
+          </div>
+        </div>
+
+        <div class="feature-row">
+          <div class="feature-card">
+            <span class="feature-tag mono">01 // ENGINE</span>
+            <span class="feature-title">DPI + QUIC + Anti-16KB</span>
+            <span class="feature-desc">Адаптивный десинк без ручного перебора .bat-скриптов и горячая подмена политик</span>
+          </div>
+          <div class="feature-card">
+            <span class="feature-tag mono">02 // GUARD</span>
+            <span class="feature-title">Riot / Bank Safe</span>
+            <span class="feature-desc">Жёсткое исключение банков, Госуслуг и античитов игр по PID и доменам</span>
+          </div>
+          <div class="feature-card">
+            <span class="feature-tag mono">03 // VERIFIED</span>
+            <span class="feature-title">WinDivert 2.2 · SHA-256</span>
+            <span class="feature-desc">Встроенный подписанный драйвер, трей-монитор и расширение для браузера</span>
+          </div>
+        </div>
+
+        <div class="meta-strip">
+          <span>Установка в профиль пользователя · конфиг сохраняется при обновлении</span>
+          <span class="mono meta-badge">ZDPAK1 · SHA-256</span>
+        </div>
+
+        <div class="footer-actions">
+          <button id="customSetupBtn" class="btn btn-secondary" type="button">Настроить путь…</button>
+          <button id="quickInstallBtn" class="btn btn-primary" type="button">Быстрая установка</button>
+        </div>
+      </section>
+
+      <!-- STEP 2: OPTIONS -->
+      <section id="step2" class="step-page">
+        <div class="page-head">
+          <h2>Параметры установки</h2>
+          <p class="subtitle">Файлы устанавливаются в выбранную папку; существующий config.yaml сохраняется.</p>
+        </div>
+
+        <div class="options-card">
+          <label class="path-label" for="installDirInput">Папка установки</label>
+          <div class="path-row">
+            <input id="installDirInput" type="text" class="mono" />
+            <button id="browseDirBtn" class="btn btn-secondary" type="button">Обзор…</button>
+          </div>
+
+          <div class="checks-grid">
+            <label class="check-item">
+              <input id="chkDesktop" type="checkbox" checked />
+              <span>Ярлык на Рабочем столе</span>
+            </label>
+            <label class="check-item">
+              <input id="chkStartMenu" type="checkbox" checked />
+              <span>Добавить в меню «Пуск»</span>
+            </label>
+            <label class="check-item">
+              <input id="chkAutostartTray" type="checkbox" checked />
+              <span>Запускать трей при входе в Windows</span>
+            </label>
+            <label class="check-item">
+              <input id="chkRegister" type="checkbox" checked />
+              <span>Регистрация в «Приложения и возможности»</span>
+            </label>
+          </div>
+
+          <div class="av-row">
+            <span class="av-row-text">Защитник Windows блокирует WinDivert / ZeroDPI? По кнопке добавим папку установки и %ProgramData%\ZeroDPI в исключения (запрос UAC).</span>
+            <div class="av-row-actions">
+              <button id="avExcludeBtn" class="btn btn-secondary btn-compact" type="button">В исключения</button>
+              <button id="avOpenDefenderBtn" class="btn btn-secondary btn-compact" type="button">Защитник…</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="footer-actions">
+          <button id="backToStep1Btn" class="btn btn-secondary" type="button">← Назад</button>
+          <button id="startInstallBtn" class="btn btn-primary" type="button">Установить</button>
+        </div>
+      </section>
+
+      <!-- STEP 3: INSTALLING -->
+      <section id="step3" class="step-page">
+        <div class="page-head">
+          <h2>Установка ZeroDPI</h2>
+          <p id="installDetailText" class="subtitle mono">Подготовка к распаковке…</p>
+        </div>
+
+        <div class="progress-panel">
+          <div class="progress-meta">
+            <span class="mono">СТАТУС РАЗВЁРТЫВАНИЯ</span>
+            <span id="progressPercentText" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressFill" class="progress-fill">
+              <div class="progress-shimmer"></div>
+            </div>
+          </div>
+
+          <ul class="task-list">
+            <li id="taskItem1" class="task-item"><span class="task-dot"></span><span>Проверка целостности SHA-256 пакета ZDPAK1</span></li>
+            <li id="taskItem2" class="task-item"><span class="task-dot"></span><span>Распаковка GUI, трея, CLI, WinDivert и расширения</span></li>
+            <li id="taskItem3" class="task-item"><span class="task-dot"></span><span>Создание ярлыков и модуля удаления</span></li>
+            <li id="taskItem4" class="task-item"><span class="task-dot"></span><span>Регистрация и финализация установки</span></li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- STEP 4: FINISH -->
+      <section id="step4" class="step-page">
+        <div class="finish-center">
+          <div class="success-box">
+            <svg viewBox="0 0 52 52" class="success-svg">
+              <rect x="3" y="3" width="46" height="46" class="success-ring" />
+              <path d="M15 27 L23 35 L37 19" class="success-check" />
+            </svg>
+          </div>
+          <h2>ZeroDPI установлен и готов к работе</h2>
+          <p id="finishedPathText" class="subtitle mono path-pill"></p>
+          <div class="done-pills">
+            <span class="dpill mono">zerodpi-gui.exe · OK</span>
+            <span class="dpill mono">zerodpi-tray.exe · OK</span>
+            <span class="dpill mono">zerodpi.exe · OK</span>
+            <span class="dpill mono">WinDivert 2.2 · SHA-256</span>
+          </div>
+        </div>
+
+        <div class="footer-actions center-actions">
+          <button id="finishCloseBtn" class="btn btn-secondary" type="button">Готово</button>
+          <button id="avExcludeFinishBtn" class="btn btn-secondary" type="button">В исключения Защитника</button>
+          <button id="launchAppBtn" class="btn btn-success" type="button">Запустить ZeroDPI</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -10,6 +10,10 @@ config.yaml
 *.db-shm
 *.log
 *.html
+!installer/ui/index.html
+!extensions/browser/popup.html
+installer/src-tauri/target/
+installer/payload/payload.zdpak
 .DS_Store
 Thumbs.db
 

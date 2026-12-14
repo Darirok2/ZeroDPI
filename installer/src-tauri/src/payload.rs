@@ -1,0 +1,406 @@
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const MAGIC: &[u8; 8] = b"ZDPAK1\0\0";
+pub const MAX_FILE_COUNT: u32 = 512;
+pub const MAX_SINGLE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct UnpackedFileInfo {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+/// Validates a POSIX relative path (`bin/WinDivert.dll`, `zerodpi.exe`) inside a ZDPAK1 archive.
+pub fn validate_relative_path(rel: &str) -> Result<(), String> {
+    if rel.is_empty()
+        || rel.len() > 240
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel.chars().any(char::is_control)
+    {
+        return Err(format!("Недопустимый относительный путь в пакете: {rel}"));
+    }
+
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("Небезопасный сегмент пути в пакете: {rel}"));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` into `dest_dir / rel_path` creating validated subdirectories if needed.
+pub fn atomic_write_relative(dest_dir: &Path, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+    validate_relative_path(rel_path)?;
+    let target = rel_path
+        .split('/')
+        .fold(dest_dir.to_path_buf(), |acc, seg| acc.join(seg));
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Некорректная родительская папка для {rel_path}"))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+
+    let canonical_dest = fs::canonicalize(dest_dir)
+        .map_err(|e| format!("Ошибка доступа к {}: {e}", dest_dir.display()))?;
+    let canonical_parent = fs::canonicalize(parent)
+        .map_err(|e| format!("Ошибка доступа к {}: {e}", parent.display()))?;
+    if !canonical_parent.starts_with(&canonical_dest) {
+        return Err(format!(
+            "Выход за пределы целевой папки запрещён: {rel_path}"
+        ));
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Некорректное имя файла: {rel_path}"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = canonical_parent.join(tmp_name);
+    let canonical_target = canonical_parent.join(file_name);
+
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| {
+            format!(
+                "Не удалось создать временный файл {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Ошибка записи {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Ошибка sync_all {}: {e}", tmp_path.display()))?;
+    }
+
+    let mut attempt = 0;
+    loop {
+        match fs::rename(&tmp_path, &canonical_target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Ошибка сохранения {} (закройте ZeroDPI и повторите): {e}",
+                    canonical_target.display()
+                ));
+            }
+        }
+    }
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("Ошибка чтения {}: {e}", dir.display()))?
+    {
+        let entry = entry.map_err(|e| format!("Ошибка обхода папки: {e}"))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("Ошибка чтения типа файла: {e}"))?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.contains(".tmp.") {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if ft.is_dir() {
+            collect_files_recursive(root, &entry.path(), &rel, out)?;
+        } else if ft.is_file() {
+            validate_relative_path(&rel)?;
+            out.push((rel, entry.path()));
+        }
+    }
+    let _ = root;
+    Ok(())
+}
+
+/// Packs all files under `input_dir` recursively into a compressed SHA-256-verified `ZDPAK1` archive.
+pub fn pack_directory(input_dir: &Path, output_file: &Path) -> Result<usize, String> {
+    if !input_dir.is_dir() {
+        return Err(format!(
+            "Папка с релизом не найдена: {}",
+            input_dir.display()
+        ));
+    }
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect_files_recursive(input_dir, input_dir, "", &mut files)?;
+
+    files.sort_by_key(|a| a.0.to_ascii_lowercase());
+    if files.is_empty() {
+        return Err("В исходной папке нет файлов для упаковки".to_string());
+    }
+    if files.len() > MAX_FILE_COUNT as usize {
+        return Err("Превышен лимит числа файлов в пакете".to_string());
+    }
+
+    let mut archive = Vec::new();
+    archive.extend_from_slice(MAGIC);
+    archive.extend_from_slice(&(files.len() as u32).to_le_bytes());
+
+    for (rel, path) in &files {
+        let raw = fs::read(path).map_err(|e| format!("Ошибка чтения {}: {e}", path.display()))?;
+        if raw.len() as u64 > MAX_SINGLE_FILE_BYTES {
+            return Err(format!("Файл {rel} превышает лимит 128 MiB"));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        let sha: [u8; 32] = hasher.finalize().into();
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder
+            .write_all(&raw)
+            .map_err(|e| format!("Ошибка сжатия {rel}: {e}"))?;
+        let gz = encoder
+            .finish()
+            .map_err(|e| format!("Ошибка финализации сжатия {rel}: {e}"))?;
+
+        let name_bytes = rel.as_bytes();
+        archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        archive.extend_from_slice(name_bytes);
+        archive.extend_from_slice(&sha);
+        archive.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        archive.extend_from_slice(&(gz.len() as u64).to_le_bytes());
+        archive.extend_from_slice(&gz);
+    }
+
+    if let Some(parent) = output_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+        let out_name = output_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "Некорректное имя выходного файла".to_string())?;
+        atomic_write_relative(parent, out_name, &archive)?;
+    } else {
+        fs::write(output_file, &archive)
+            .map_err(|e| format!("Ошибка записи {}: {e}", output_file.display()))?;
+    }
+
+    Ok(files.len())
+}
+
+pub fn peek_file_count(payload: &[u8]) -> Result<u32, String> {
+    if payload.len() < 12 || &payload[0..8] != MAGIC {
+        return Err(
+            "Пакет установки повреждён или имеет неверный формат (ожидается ZDPAK1)".to_string(),
+        );
+    }
+    let count = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+    if count == 0 || count > MAX_FILE_COUNT {
+        return Err("Некорректное количество файлов в пакете установки".to_string());
+    }
+    Ok(count)
+}
+
+/// Unpacks and verifies all files from a `ZDPAK1` payload into `dest_dir`, skipping overwrite
+/// for any existing path listed in `preserve_if_exists` (e.g. `config.yaml`).
+pub fn unpack_and_verify<F>(
+    payload: &[u8],
+    dest_dir: &Path,
+    preserve_if_exists: &[&str],
+    mut on_progress: F,
+) -> Result<Vec<UnpackedFileInfo>, String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let count = peek_file_count(payload)? as usize;
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        format!(
+            "Не удалось создать папку установки {}: {e}",
+            dest_dir.display()
+        )
+    })?;
+    let canonical_dest = fs::canonicalize(dest_dir)
+        .map_err(|e| format!("Ошибка доступа к папке {}: {e}", dest_dir.display()))?;
+
+    let mut cursor = 12usize;
+    let mut unpacked = Vec::with_capacity(count);
+
+    for idx in 0..count {
+        let name_len = read_u16(payload, &mut cursor)? as usize;
+        let name_bytes = read_slice(payload, &mut cursor, name_len)?;
+        let rel = std::str::from_utf8(name_bytes)
+            .map_err(|_| "Некорректная UTF-8 кодировка пути в пакете".to_string())?
+            .to_string();
+        validate_relative_path(&rel)?;
+
+        let expected_sha = read_slice(payload, &mut cursor, 32)?;
+        let raw_size = read_u64(payload, &mut cursor)?;
+        let gz_size = read_u64(payload, &mut cursor)?;
+        if raw_size > MAX_SINGLE_FILE_BYTES || gz_size > MAX_SINGLE_FILE_BYTES {
+            return Err(format!("Файл {rel} превышает безопасный лимит размера"));
+        }
+
+        let gz_bytes = read_slice(payload, &mut cursor, gz_size as usize)?;
+        on_progress(idx, count, &rel);
+
+        let mut decoder = GzDecoder::new(gz_bytes);
+        let mut raw = Vec::with_capacity(raw_size as usize);
+        let mut limited = decoder.by_ref().take(MAX_SINGLE_FILE_BYTES + 1);
+        limited
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Ошибка распаковки {rel}: {e}"))?;
+
+        if raw.len() as u64 != raw_size {
+            return Err(format!(
+                "Размер распакованного файла {rel} не совпадает с заголовком"
+            ));
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        let actual_sha = hasher.finalize();
+        if actual_sha.as_slice() != expected_sha {
+            return Err(format!("Нарушена целостность SHA-256 для файла {rel}"));
+        }
+
+        let target_path = rel
+            .split('/')
+            .fold(canonical_dest.clone(), |acc, seg| acc.join(seg));
+        let should_preserve = preserve_if_exists
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&rel))
+            && target_path.exists();
+
+        if !should_preserve {
+            atomic_write_relative(&canonical_dest, &rel, &raw)?;
+        }
+
+        unpacked.push(UnpackedFileInfo {
+            name: rel,
+            size_bytes: raw_size,
+        });
+    }
+
+    Ok(unpacked)
+}
+
+fn read_u16(buf: &[u8], cursor: &mut usize) -> Result<u16, String> {
+    let slice = read_slice(buf, cursor, 2)?;
+    Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn read_u64(buf: &[u8], cursor: &mut usize) -> Result<u64, String> {
+    let slice = read_slice(buf, cursor, 8)?;
+    Ok(u64::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn read_slice<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], String> {
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| "Переполнение смещения в пакете установки".to_string())?;
+    let slice = buf
+        .get(*cursor..end)
+        .ok_or_else(|| "Неожиданный конец пакета установки".to_string())?;
+    *cursor = end;
+    Ok(slice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("zerodpi_payload_{label}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn roundtrip_nested_pack_unpack_preserve_and_tamper_detection() {
+        let root = temp_dir("roundtrip");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("extensions").join("browser")).unwrap();
+
+        fs::write(src.join("zerodpi.exe"), b"MZ-cli-bytes").unwrap();
+        fs::write(src.join("config.yaml"), b"default-config").unwrap();
+        fs::write(src.join("bin").join("WinDivert.dll"), b"MZ-windivert").unwrap();
+        fs::write(
+            src.join("extensions").join("browser").join("manifest.json"),
+            br#"{"manifest_version":3}"#,
+        )
+        .unwrap();
+
+        let pak_path = root.join("payload.zdpak");
+        let count = pack_directory(&src, &pak_path).unwrap();
+        assert_eq!(count, 4);
+
+        let bytes = fs::read(&pak_path).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("config.yaml"), b"user-custom-config").unwrap();
+
+        let mut seen = Vec::new();
+        let unpacked = unpack_and_verify(&bytes, &dst, &["config.yaml"], |_, _, name| {
+            seen.push(name.to_string())
+        })
+        .unwrap();
+        assert_eq!(unpacked.len(), 4);
+        assert_eq!(fs::read(dst.join("zerodpi.exe")).unwrap(), b"MZ-cli-bytes");
+        assert_eq!(
+            fs::read(dst.join("bin").join("WinDivert.dll")).unwrap(),
+            b"MZ-windivert"
+        );
+        assert_eq!(
+            fs::read(dst.join("extensions").join("browser").join("manifest.json")).unwrap(),
+            br#"{"manifest_version":3}"#
+        );
+        // Existing config.yaml must be preserved on upgrade
+        assert_eq!(
+            fs::read(dst.join("config.yaml")).unwrap(),
+            b"user-custom-config"
+        );
+
+        let mut corrupted = bytes.clone();
+        let last = corrupted.len() - 3;
+        corrupted[last] ^= 0xFF;
+        assert!(unpack_and_verify(&corrupted, &root.join("dst2"), &[], |_, _, _| {}).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_unsafe_paths() {
+        assert!(validate_relative_path("").is_err());
+        assert!(validate_relative_path("../evil.exe").is_err());
+        assert!(validate_relative_path("bin/../evil.exe").is_err());
+        assert!(validate_relative_path("/abs/evil.exe").is_err());
+        assert!(validate_relative_path(r"sub\evil.exe").is_err());
+        assert!(validate_relative_path("C:evil.exe").is_err());
+        assert!(validate_relative_path("bin//WinDivert.dll").is_err());
+        assert!(validate_relative_path("bin/WinDivert.dll").is_ok());
+        assert!(validate_relative_path("extensions/browser/manifest.json").is_ok());
+    }
+}

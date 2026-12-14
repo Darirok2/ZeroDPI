@@ -270,48 +270,57 @@ jobs:
           - target: aarch64-unknown-linux-musl
             toolchain: stable
             needs_build_std: false
-            musl_cross: aarch64-linux-musl-cross
+            musl_prefix: aarch64-linux-musl
             allow_failure: false
           - target: mipsel-unknown-linux-musl
             toolchain: nightly
             needs_build_std: true
-            musl_cross: mipsel-linux-musl-cross
+            musl_prefix: mipsel-linux-musl
             allow_failure: true
     continue-on-error: ${{ matrix.allow_failure }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install Rust toolchain and musl cross compiler
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.toolchain }}" = "nightly" ]; then
-            rustup toolchain install nightly --profile minimal --component rust-src
-          else
-            rustup target add "${{ matrix.target }}"
-          fi
-          CROSS_NAME="${{ matrix.musl_cross }}"
-          curl -fsSL "https://musl.cc/${CROSS_NAME}.tgz" -o "/tmp/${CROSS_NAME}.tgz"
-          sudo mkdir -p /opt
-          sudo tar -xzf "/tmp/${CROSS_NAME}.tgz" -C /opt
-          CROSS_BIN="/opt/${CROSS_NAME}/bin"
-          PREFIX="${CROSS_NAME%-cross}"
-          TARGET_UPPER=$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
-          TARGET_UNDERSCORE=$(echo "${{ matrix.target }}" | tr '-' '_')
-          echo "${CROSS_BIN}" >> "$GITHUB_PATH"
-          echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CROSS_BIN}/${PREFIX}-gcc" >> "$GITHUB_ENV"
-          echo "CC_${TARGET_UNDERSCORE}=${CROSS_BIN}/${PREFIX}-gcc" >> "$GITHUB_ENV"
-          echo "AR_${TARGET_UNDERSCORE}=${CROSS_BIN}/${PREFIX}-ar" >> "$GITHUB_ENV"
-      - name: Build static musl binary
+      - name: Build static musl binary in cross-rs container
         shell: bash
         run: |
           set -euo pipefail
           TARGET="${{ matrix.target }}"
-          if [ "${{ matrix.needs_build_std }}" = "true" ]; then
-            cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
-              -Z build-std=core,alloc,std,panic_unwind
-          else
-            cargo build --release -p zerodpi-linux --target "$TARGET" --locked
-          fi
+          TOOLCHAIN="${{ matrix.toolchain }}"
+          NEEDS_BUILD_STD="${{ matrix.needs_build_std }}"
+          PREFIX="${{ matrix.musl_prefix }}"
+          TARGET_UPPER=$(echo "${TARGET}" | tr '[:lower:]-' '[:upper:]_')
+          TARGET_UNDERSCORE=$(echo "${TARGET}" | tr '-' '_')
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" -w /work \
+            -e TARGET="$TARGET" \
+            -e TOOLCHAIN="$TOOLCHAIN" \
+            -e NEEDS_BUILD_STD="$NEEDS_BUILD_STD" \
+            -e PREFIX="$PREFIX" \
+            -e TARGET_UPPER="$TARGET_UPPER" \
+            -e TARGET_UNDERSCORE="$TARGET_UNDERSCORE" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "ghcr.io/cross-rs/${TARGET}:main" \
+            bash -c '
+              set -euo pipefail
+              export RUSTUP_HOME=/tmp/.rustup CARGO_HOME=/tmp/.cargo
+              export PATH="$CARGO_HOME/bin:/usr/local/bin:$PATH"
+              curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$TOOLCHAIN"
+              if [ "$NEEDS_BUILD_STD" = "true" ]; then
+                rustup component add rust-src
+              else
+                rustup target add "$TARGET"
+              fi
+              export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${PREFIX}-gcc"
+              export "CC_${TARGET_UNDERSCORE}=${PREFIX}-gcc"
+              export "AR_${TARGET_UNDERSCORE}=${PREFIX}-ar"
+              if [ "$NEEDS_BUILD_STD" = "true" ]; then
+                cargo build --release -p zerodpi-linux --target "$TARGET" -Z build-std=core,alloc,std,panic_unwind
+              else
+                cargo build --release -p zerodpi-linux --target "$TARGET" --locked
+              fi
+              chown -R "${HOST_UID}:${HOST_GID}" target
+            '
       - name: Package router tarball and SHA256SUMS
         shell: bash
         run: |

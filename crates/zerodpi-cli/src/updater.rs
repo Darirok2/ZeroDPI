@@ -991,32 +991,14 @@ fn extract_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<()> {
     let _ = fs::remove_dir_all(&extract_dir);
     fs::create_dir_all(&extract_dir)?;
 
-    // PowerShell 5.1 Expand-Archive requires an explicit `.zip` file extension.
-    let (zip_for_expand, temp_zip_cleanup): (PathBuf, Option<PathBuf>) = if zip_path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-    {
-        (zip_path.to_path_buf(), None)
-    } else {
-        let tmp_zip = parent.join(format!("zerodpi-extract-{}.zip", std::process::id()));
-        fs::copy(zip_path, &tmp_zip).with_context(|| {
-            format!(
-                "failed to prepare .zip staging copy {} -> {}",
-                zip_path.display(),
-                tmp_zip.display()
-            )
-        })?;
-        (tmp_zip.clone(), Some(tmp_zip))
-    };
-
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Expand-Archive -LiteralPath $env:ZDPI_ZIP_PATH -DestinationPath $env:ZDPI_OUT_DIR -Force",
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ZDPI_ZIP_PATH, $env:ZDPI_OUT_DIR)",
     ])
-    .env("ZDPI_ZIP_PATH", &zip_for_expand)
+    .env("ZDPI_ZIP_PATH", zip_path)
     .env("ZDPI_OUT_DIR", &extract_dir);
     #[cfg(windows)]
     {
@@ -1024,16 +1006,12 @@ fn extract_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<()> {
         cmd.creation_flags(0x0800_0000);
     }
 
-    let status_res = cmd
+    let status = cmd
         .status()
-        .context("failed to run PowerShell Expand-Archive");
-    if let Some(tmp_zip) = temp_zip_cleanup {
-        let _ = fs::remove_file(tmp_zip);
-    }
-    let status = status_res?;
+        .context("failed to run PowerShell ZipFile extraction")?;
     if !status.success() {
         let _ = fs::remove_dir_all(&extract_dir);
-        bail!("Expand-Archive failed with status {status}");
+        bail!("ZipFile::ExtractToDirectory failed with status {status}");
     }
 
     let found = find_file_recursive(&extract_dir, "zerodpi.exe");
@@ -1307,9 +1285,9 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Compress-Archive -Path $env:ZDPI_SRC -DestinationPath $env:ZDPI_DST -Force",
+                "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:ZDPI_SRC, $env:ZDPI_DST)",
             ])
-            .env("ZDPI_SRC", src_dir.join("*"))
+            .env("ZDPI_SRC", &src_dir)
             .env("ZDPI_DST", &archive_zip)
             .status()
             .unwrap();

@@ -4,7 +4,7 @@
 
 ZeroDPI автоматически подбирает и эволюционирует рабочую стратегию под вашего провайдера (ASN), защищает игры, античиты и банковские сервисы, включает встроенный `tg-ws-proxy` для Telegram, синхронизирует настройки с Android и роутером по QR-коду и работает как через современный **Desktop GUI**, так и в **CLI / Трей / Android / OpenWrt**.
 
-> Сайт проекта, живая база стратегий и Live-Радар блокировок: **[zerodpi.space](https://zerodpi.space)** · Telegram-бот: **[@ZeroDPIStatusBot](https://t.me/ZeroDPIStatusBot)**
+> Сайт проекта, живая база стратегий и Live-Радар блокировок: **[zerodpi.space](https://zerodpi.space)** · Telegram-бот: **[@ZeroDPIStatusAgent](https://t.me/ZeroDPIStatusAgent)**
 
 ---
 

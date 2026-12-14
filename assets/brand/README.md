@@ -34,6 +34,6 @@
 | :--- | :--- | :--- |
 | `zerodpi-{16,24,32,48,64,128,256,512,1024}.png` | `16px` – `1024px` | Прозрачные углы (`rx`), для GUI, инсталляторов, расширений и маркетплейсов |
 | `zerodpi-mark-512.png` | `512×512` | Прозрачный знак без фона (шапки, баннеры, документация) |
-| `telegram-avatar-512.png` | `512×512` | Аватар для `@ZeroDPIStatusBot` и Telegram-канала |
+| `telegram-avatar-512.png` | `512×512` | Аватар для `@ZeroDPIStatusAgent` и Telegram-канала |
 | `apple-touch-icon-180.png` | `180×180` | Иконка для iOS / Safari на рабочий стол |
 | `android-chrome-192.png` | `192×192` | PWA / Android Chrome иконка сайта |

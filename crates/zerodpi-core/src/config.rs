@@ -200,7 +200,7 @@ pub struct SafetyConfig {
     pub blocked_game_processes: Vec<String>,
     #[serde(default = "default_true")]
     pub process_bypass: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub discord_any_udp_port: bool,
     #[serde(default = "default_true")]
     pub live_reflex: bool,
@@ -221,9 +221,14 @@ impl Default for SafetyConfig {
                 "RiotClientUx.exe".to_string(),
                 "vgc.exe".to_string(),
                 "vgtray.exe".to_string(),
+                "cs2.exe".to_string(),
+                "dota2.exe".to_string(),
+                "EasyAntiCheat_EOS.exe".to_string(),
+                "BEService.exe".to_string(),
+                "FACEITClient.exe".to_string(),
             ],
             process_bypass: true,
-            discord_any_udp_port: true,
+            discord_any_udp_port: false,
             live_reflex: true,
         }
     }
@@ -305,9 +310,9 @@ fn default_cache_max_age_hours() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum IspLookupMode {
-    #[default]
     Auto,
     Ipinfo,
+    #[default]
     Manual,
 }
 
@@ -328,7 +333,7 @@ impl Default for StorageConfig {
         Self {
             cache_db_path: default_cache_db_path(),
             offline_asn: false,
-            isp_lookup: IspLookupMode::Auto,
+            isp_lookup: IspLookupMode::Manual,
             manual_isp_tag: None,
         }
     }
@@ -359,7 +364,7 @@ impl Default for HubConfig {
 }
 
 fn default_auto_report() -> bool {
-    true
+    false
 }
 
 fn default_check_updates() -> bool {
@@ -1036,6 +1041,7 @@ pub fn read_zapret_hostlist(path: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn test_extract_zapret_dir_from_image_path() {
         assert_eq!(
@@ -1077,9 +1083,11 @@ mod tests {
     #[test]
     fn test_hub_auto_report_default_and_toggle() {
         let cfg = AppConfig::default();
-        assert!(cfg.hub.auto_report);
+        assert!(!cfg.hub.auto_report);
         assert!(cfg.hub.check_updates);
         assert!(!cfg.storage.offline_asn);
+        assert_eq!(cfg.storage.isp_lookup, IspLookupMode::Manual);
+        assert!(!cfg.safety.discord_any_udp_port);
 
         let tmp =
             std::env::temp_dir().join(format!("zerodpi_cfg_toggle_{}.yaml", std::process::id()));
@@ -1088,35 +1096,43 @@ mod tests {
             "zapret_dir: \"auto\"\nsafety:\n  game_filter_locked_port: 12\n",
         )
         .unwrap();
-        set_hub_auto_report(&tmp, false).expect("disable auto_report");
-        let reloaded = AppConfig::load(&tmp).expect("reload disabled");
-        assert!(!reloaded.hub.auto_report);
+        set_hub_auto_report(&tmp, true).expect("enable auto_report");
+        let reloaded = AppConfig::load(&tmp).expect("reload enabled");
+        assert!(reloaded.hub.auto_report);
         assert_eq!(reloaded.safety.game_filter_locked_port, 12);
 
-        set_hub_auto_report(&tmp, true).expect("enable auto_report");
-        let reloaded2 = AppConfig::load(&tmp).expect("reload enabled");
-        assert!(reloaded2.hub.auto_report);
+        set_hub_auto_report(&tmp, false).expect("disable auto_report");
+        let reloaded2 = AppConfig::load(&tmp).expect("reload disabled");
+        assert!(!reloaded2.hub.auto_report);
 
         let _ = fs::remove_file(&tmp);
     }
 
     #[test]
     fn test_app_paths_layout_and_atomic_targets_save() {
-        let paths = AppPaths::from_config_path(Path::new(r"C:\ZeroDPI\config.yaml"));
-        assert_eq!(paths.config_yaml, PathBuf::from(r"C:\ZeroDPI\config.yaml"));
-        assert_eq!(
-            paths.targets_yaml,
-            PathBuf::from(r"C:\ZeroDPI\targets.yaml")
-        );
-        assert_eq!(
-            paths.active_policy_json,
-            PathBuf::from(r"C:\ZeroDPI\data\active_policy.json")
-        );
-        assert_eq!(paths.cache_db, PathBuf::from(r"C:\ZeroDPI\data\cache.db"));
-        assert_eq!(paths.backups_dir, PathBuf::from(r"C:\ZeroDPI\backups"));
-        assert_eq!(paths.logs_dir, PathBuf::from(r"C:\ZeroDPI\logs"));
+        #[cfg(windows)]
+        {
+            let paths = AppPaths::from_config_path(Path::new(r"C:\ZeroDPI\config.yaml"));
+            assert_eq!(paths.config_yaml, PathBuf::from(r"C:\ZeroDPI\config.yaml"));
+            assert_eq!(
+                paths.targets_yaml,
+                PathBuf::from(r"C:\ZeroDPI\targets.yaml")
+            );
+            assert_eq!(
+                paths.active_policy_json,
+                PathBuf::from(r"C:\ZeroDPI\data\active_policy.json")
+            );
+            assert_eq!(paths.cache_db, PathBuf::from(r"C:\ZeroDPI\data\cache.db"));
+            assert_eq!(paths.backups_dir, PathBuf::from(r"C:\ZeroDPI\backups"));
+            assert_eq!(paths.logs_dir, PathBuf::from(r"C:\ZeroDPI\logs"));
+        }
 
         let tmp_dir = tempfile::tempdir().unwrap();
+        let paths_tmp = AppPaths::from_config_path(&tmp_dir.path().join("config.yaml"));
+        assert_eq!(
+            paths_tmp.cache_db,
+            tmp_dir.path().join("data").join("cache.db")
+        );
         let t_path = tmp_dir.path().join("targets.yaml");
         let t_cfg = TargetsConfig::default();
         t_cfg.save_yaml_atomic(&t_path).unwrap();

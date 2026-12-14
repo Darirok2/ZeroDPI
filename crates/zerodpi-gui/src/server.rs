@@ -28,7 +28,7 @@ use zerodpi_tray::local_bridge::{
     constant_time_xor_eq, generate_bearer_token, validate_loopback_addr,
 };
 
-use crate::ui::{FAVICON_ICO, FAVICON_SVG, INDEX_HTML};
+use crate::ui::{APP_JS, FAVICON_ICO, FAVICON_SVG, INDEX_HTML};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -90,6 +90,8 @@ struct GuiState {
     zapret_dir: PathBuf,
     pipe_name: Option<String>,
     auth_token: String,
+    csrf_token: String,
+    exchange_code: Mutex<Option<String>>,
     probe: Mutex<ProbeState>,
 }
 
@@ -110,10 +112,14 @@ impl GuiServer {
             .with_context(|| format!("failed to bind zerodpi-gui on {}", config.bind_addr))?;
         let local_addr = listener.local_addr()?;
         validate_loopback_addr(local_addr)?;
+        let csrf_token = generate_bearer_token()?;
+        let exchange_code = generate_bearer_token()?;
         let state = Arc::new(GuiState {
             zapret_dir: config.zapret_dir,
             pipe_name: config.pipe_name,
             auth_token: config.auth_token,
+            csrf_token,
+            exchange_code: Mutex::new(Some(exchange_code)),
             probe: Mutex::new(ProbeState::default()),
         });
         Ok(Self {
@@ -128,10 +134,18 @@ impl GuiServer {
     }
 
     pub fn auth_url(&self) -> String {
-        format!(
-            "http://{}/?token={}",
-            self.local_addr, self.state.auth_token
-        )
+        let code = self
+            .state
+            .exchange_code
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        if code.is_empty() {
+            format!("http://{}/", self.local_addr)
+        } else {
+            format!("http://{}/auth?code={code}", self.local_addr)
+        }
     }
 
     pub async fn run_until_shutdown(self, mut shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
@@ -314,6 +328,19 @@ fn extract_api_token(headers: &HashMap<String, String>) -> Option<&str> {
     None
 }
 
+fn extract_cookie<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    let raw = headers.get("cookie")?;
+    for part in raw.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if k.trim() == name {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
 async fn write_http_response(
     stream: &mut TcpStream,
     code: u16,
@@ -323,7 +350,7 @@ async fn write_http_response(
     is_html: bool,
 ) -> Result<()> {
     let csp = if is_html {
-        "Content-Security-Policy: default-src 'self' 'unsafe-inline'; img-src 'self' data:;\r\n"
+        "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\n"
     } else {
         ""
     };
@@ -332,6 +359,7 @@ async fn write_http_response(
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          {csp}Connection: close\r\n\r\n",
@@ -339,6 +367,22 @@ async fn write_http_response(
     );
     stream.write_all(hdr.as_bytes()).await?;
     stream.write_all(body).await?;
+    Ok(())
+}
+
+async fn write_auth_cookie_redirect(stream: &mut TcpStream, session_token: &str) -> Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 302 Found\r\n\
+         Location: /\r\n\
+         Set-Cookie: zdpi_gui_session={session_token}; HttpOnly; SameSite=Strict; Path=/\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes()).await?;
     Ok(())
 }
 
@@ -384,6 +428,8 @@ async fn write_err(stream: &mut TcpStream, code: u16, msg: &str) -> Result<()> {
 #[derive(Deserialize)]
 struct ServiceActionReq {
     action: String,
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Deserialize)]
@@ -449,27 +495,58 @@ async fn dispatch_request(
             write_http_response(stream, 200, "OK", "image/x-icon", FAVICON_ICO, false).await?;
             return Ok(());
         }
-        ("GET", "/") | ("GET", "/index.html") => {
-            let supplied = query_param(&req.query, "token").unwrap_or("");
-            if !constant_time_xor_eq(state.auth_token.as_bytes(), supplied.as_bytes()) {
-                write_err(stream, 403, "missing or invalid GUI session token").await?;
+        ("GET", "/auth") => {
+            let supplied = query_param(&req.query, "code").unwrap_or("");
+            let matched = {
+                let mut guard = state.exchange_code.lock().unwrap();
+                let ok = guard
+                    .as_deref()
+                    .is_some_and(|exp| constant_time_xor_eq(exp.as_bytes(), supplied.as_bytes()));
+                if ok {
+                    *guard = None;
+                }
+                ok
+            };
+            if !matched {
+                write_err(stream, 403, "missing or invalid GUI exchange code").await?;
                 return Ok(());
             }
-            let injected = INDEX_HTML.replacen(
-                "<head>",
-                &format!(
-                    "<head>\n<meta name=\"zdpi-token\" content=\"{}\">",
-                    state.auth_token
-                ),
-                1,
-            );
+            write_auth_cookie_redirect(stream, &state.auth_token).await?;
+            return Ok(());
+        }
+        ("GET", "/") | ("GET", "/index.html") => {
+            let cookie_tok = extract_cookie(&req.headers, "zdpi_gui_session").unwrap_or("");
+            if !constant_time_xor_eq(state.auth_token.as_bytes(), cookie_tok.as_bytes()) {
+                write_err(stream, 403, "missing or invalid GUI session cookie").await?;
+                return Ok(());
+            }
             write_http_response(
                 stream,
                 200,
                 "OK",
                 "text/html; charset=utf-8",
-                injected.as_bytes(),
+                INDEX_HTML.as_bytes(),
                 true,
+            )
+            .await?;
+            return Ok(());
+        }
+        ("GET", "/app.js") => {
+            let cookie_ok = extract_cookie(&req.headers, "zdpi_gui_session")
+                .is_some_and(|c| constant_time_xor_eq(state.auth_token.as_bytes(), c.as_bytes()));
+            let hdr_ok = extract_api_token(&req.headers)
+                .is_some_and(|t| constant_time_xor_eq(state.auth_token.as_bytes(), t.as_bytes()));
+            if !cookie_ok && !hdr_ok {
+                write_err(stream, 403, "missing or invalid GUI session").await?;
+                return Ok(());
+            }
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                APP_JS.as_bytes(),
+                false,
             )
             .await?;
             return Ok(());
@@ -478,14 +555,38 @@ async fn dispatch_request(
     }
 
     if req.path.starts_with("/api/") {
-        let supplied = extract_api_token(&req.headers).unwrap_or("");
-        if !constant_time_xor_eq(state.auth_token.as_bytes(), supplied.as_bytes()) {
-            write_err(stream, 401, "unauthorized API request").await?;
-            return Ok(());
+        let hdr_ok = extract_api_token(&req.headers)
+            .is_some_and(|t| constant_time_xor_eq(state.auth_token.as_bytes(), t.as_bytes()));
+        let cookie_ok = extract_cookie(&req.headers, "zdpi_gui_session")
+            .is_some_and(|c| constant_time_xor_eq(state.auth_token.as_bytes(), c.as_bytes()));
+        if !hdr_ok {
+            if !cookie_ok {
+                write_err(stream, 401, "unauthorized API request").await?;
+                return Ok(());
+            }
+            if req.method != "GET" {
+                let csrf = req
+                    .headers
+                    .get("x-zerodpi-csrf")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if !constant_time_xor_eq(state.csrf_token.as_bytes(), csrf.as_bytes()) {
+                    write_err(stream, 403, "missing or invalid CSRF token").await?;
+                    return Ok(());
+                }
+            }
         }
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/csrf") => {
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({ "ok": true, "csrf_token": state.csrf_token }),
+            )
+            .await?;
+        }
         ("GET", "/api/status") => {
             let service = query_service_snapshot(state.pipe_name.as_deref());
             let seeds = builtin_fallback_seeds(&[])
@@ -534,8 +635,22 @@ async fn dispatch_request(
             let parsed: ServiceActionReq = serde_json::from_slice(&req.body)?;
             let exe = resolve_cli_exe(&state.zapret_dir);
             let args: Vec<&str> = match parsed.action.as_str() {
-                "stop" => vec!["uninstall-service"],
-                "rollback" => vec!["rollback", "--dry-run"],
+                "stop" => vec!["stop-service"],
+                "rollback_preview" => vec!["rollback", "--dry-run"],
+                "rollback" => {
+                    if !parsed.confirm {
+                        write_err(stream, 400, "rollback requires explicit confirm=true").await?;
+                        return Ok(());
+                    }
+                    vec!["rollback", "--remove-zerodpi"]
+                }
+                "uninstall" => {
+                    if !parsed.confirm {
+                        write_err(stream, 400, "uninstall requires explicit confirm=true").await?;
+                        return Ok(());
+                    }
+                    vec!["uninstall-service"]
+                }
                 "start" => {
                     let strat = builtin_fallback_seeds(&[])
                         .into_iter()

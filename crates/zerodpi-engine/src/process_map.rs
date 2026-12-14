@@ -102,7 +102,7 @@ impl Default for ProcessPolicyConfig {
                 "discordcanary.exe".into(),
                 "vesktop.exe".into(),
             ],
-            discord_wide_udp: true,
+            discord_wide_udp: false,
         }
     }
 }
@@ -797,6 +797,7 @@ mod tests {
     #[test]
     fn test_exe_matching_case_insensitive_and_exclude_priority() {
         let mut cfg = ProcessPolicyConfig::default();
+        assert!(!cfg.discord_wide_udp);
         // Even if someone puts a game into bypass_processes or discord_processes, exclude wins.
         cfg.bypass_processes.push("VGC.EXE".into());
         cfg.discord_processes.push("cs2.exe".into());

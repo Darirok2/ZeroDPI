@@ -4,7 +4,10 @@
 //! 1. Official ZeroDPI Hub (`GET {hub_base_url}/api/release/latest`) returning `ReleaseManifest`
 //! 2. Fallback to lightweight HTTPS `HEAD /Darirok2/ZeroDPI/releases/latest` on `github.com`
 //!
-//! `self-update --apply` enforces Ed25519 manifest signature (unless `--github-fallback`),
+//! `self-update --apply` enforces Ed25519 manifest signature signed by a pinned Hub key.
+//! With `--github-fallback`, an unsigned manifest is accepted ONLY directly from
+//! `https://github.com/Darirok2/ZeroDPI/` (never via third-party mirrors). Third-party mirrors
+//! are used purely as byte transport after manifest + SHA-256 verification.
 //! verifies SHA-256 of the downloaded payload, pauses the `ZeroDPI` service via `ServicePauseGuard`,
 //! swaps the binary atomically with `.bak` rollback if the `--version` smoke check fails,
 //! and restarts the service on guard drop.
@@ -257,38 +260,60 @@ async fn fetch_github_manifest_via_mirrors(op_timeout: Duration) -> Result<Relea
             http_get_with_redirects(&url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await
             && let Ok(mut m) = serde_json::from_slice::<ReleaseManifest>(&body)
             && parse_semver(&normalized_manifest_version(&m)).is_some()
+            && verify_manifest_trust(&m, false).unwrap_or(false)
         {
             m.source = "github-mirror".to_string();
             return Ok(m);
         }
     }
 
-    let sums_origin = format!("{GITHUB_REPO_RELEASES_BASE}/latest/download/SHA256SUMS.txt");
-    for url in build_github_mirror_urls(&sums_origin) {
-        if let Ok((200, _, body)) =
-            http_get_with_redirects(&url, op_timeout, op_timeout, MAX_MANIFEST_BYTES).await
+    bail!("GitHub and all signed GitHub release mirrors failed")
+}
+
+fn verify_manifest_trust(manifest: &ReleaseManifest, allow_github_fallback: bool) -> Result<bool> {
+    let has_sig = manifest
+        .sig_ed25519_hex
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if manifest.source == "hub" || has_sig {
+        let pubkey = match manifest
+            .pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            let sums_text = String::from_utf8_lossy(&body);
-            if let Some(sha256) = parse_sha256sums_entry(&sums_text, "zerodpi.exe") {
-                return Ok(ReleaseManifest {
-                    version: String::new(),
-                    tag: "latest".to_string(),
-                    download_url: format!(
-                        "{GITHUB_REPO_RELEASES_BASE}/latest/download/zerodpi.exe"
-                    ),
-                    sha256,
-                    sha256sums_url: Some(sums_origin),
-                    server_download_url: None,
-                    mirror_urls: Vec::new(),
-                    sig_ed25519_hex: None,
-                    pubkey_hex: None,
-                    source: "github-mirror".to_string(),
-                });
+            Some(pk) => {
+                if !is_trusted_hub_pubkey(pk) {
+                    bail!("release manifest pubkey_hex '{pk}' is not a pinned official Hub key");
+                }
+                pk
             }
-        }
+            None => OFFICIAL_HUB_PUBKEY_HEX,
+        };
+        verify_release_manifest_signature(manifest, pubkey)?;
+        return Ok(true);
     }
 
-    bail!("GitHub and all GitHub release mirrors failed")
+    if allow_github_fallback {
+        let is_official_github_origin = manifest.source == "github"
+            && manifest
+                .download_url
+                .starts_with("https://github.com/Darirok2/ZeroDPI/")
+            && manifest
+                .sha256sums_url
+                .as_deref()
+                .is_none_or(|u| u.starts_with("https://github.com/Darirok2/ZeroDPI/"));
+        if is_official_github_origin {
+            return Ok(false);
+        }
+        bail!(
+            "refusing unsigned release manifest from untrusted/mirror source '{}' even with --github-fallback",
+            manifest.source
+        );
+    }
+
+    bail!("refusing unsigned release manifest without --github-fallback")
 }
 
 async fn fetch_github_release_manifest(op_timeout: Duration) -> Result<ReleaseManifest> {
@@ -690,6 +715,10 @@ pub async fn run_self_update(
     if manifest.sha256.trim().is_empty()
         && let Some(ref sums_url) = manifest.sha256sums_url
     {
+        if manifest.source != "hub" && !sums_url.starts_with("https://github.com/Darirok2/ZeroDPI/")
+        {
+            bail!("refusing sha256sums_url from non-official origin: {sums_url}");
+        }
         let (st, _, body) =
             http_get_with_redirects(sums_url, timeout_dur, timeout_dur, MAX_MANIFEST_BYTES).await?;
         if st == 200 {
@@ -701,54 +730,12 @@ pub async fn run_self_update(
         }
     }
 
-    let sig_verified = if manifest.source == "hub" {
-        let pubkey = match manifest
-            .pubkey_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(pk) => {
-                if !is_trusted_hub_pubkey(pk) {
-                    bail!("release manifest pubkey_hex '{pk}' is not a pinned official Hub key");
-                }
-                pk
-            }
-            None => OFFICIAL_HUB_PUBKEY_HEX,
-        };
-        verify_release_manifest_signature(&manifest, pubkey)?;
-        true
-    } else if manifest
-        .sig_ed25519_hex
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        let pubkey = match manifest
-            .pubkey_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(pk) => {
-                if !is_trusted_hub_pubkey(pk) {
-                    bail!("release manifest pubkey_hex '{pk}' is not a pinned official Hub key");
-                }
-                pk
-            }
-            None => OFFICIAL_HUB_PUBKEY_HEX,
-        };
-        verify_release_manifest_signature(&manifest, pubkey)?;
-        true
-    } else if allow_github_fallback {
-        if !json {
-            println!(
-                "[WARN] Манифест GitHub fallback не содержит Ed25519 подписи Hub — проверка только по SHA-256."
-            );
-        }
-        false
-    } else {
-        bail!("refusing unsigned release manifest without --github-fallback");
-    };
+    let sig_verified = verify_manifest_trust(&manifest, allow_github_fallback)?;
+    if !sig_verified && !json {
+        println!(
+            "[WARN] Манифест GitHub fallback не содержит Ed25519 подписи Hub — проверка только по SHA-256 с github.com."
+        );
+    }
 
     let clean_latest = normalized_manifest_version(&manifest);
     if !is_newer_version(&current, &clean_latest) {
@@ -1335,5 +1322,40 @@ mod tests {
         assert_eq!(label, "hub-server");
         assert!(url.contains(&addr_ok.to_string()));
         assert_eq!(fs::read(&dest).unwrap(), good_payload);
+    }
+
+    #[test]
+    fn rejects_unsigned_github_mirror_even_with_github_fallback() {
+        let mirror_unsigned = ReleaseManifest {
+            version: "0.5.0".to_string(),
+            tag: "v0.5.0".to_string(),
+            download_url:
+                "https://github.com/Darirok2/ZeroDPI/releases/download/v0.5.0/zerodpi.exe"
+                    .to_string(),
+            sha256: "a".repeat(64),
+            sha256sums_url: Some(
+                "https://github.com/Darirok2/ZeroDPI/releases/latest/download/SHA256SUMS.txt"
+                    .to_string(),
+            ),
+            server_download_url: None,
+            mirror_urls: Vec::new(),
+            sig_ed25519_hex: None,
+            pubkey_hex: None,
+            source: "github-mirror".to_string(),
+        };
+        assert!(verify_manifest_trust(&mirror_unsigned, true).is_err());
+
+        let direct_unsigned = ReleaseManifest {
+            source: "github".to_string(),
+            ..mirror_unsigned.clone()
+        };
+        assert!(verify_manifest_trust(&direct_unsigned, false).is_err());
+        assert!(!verify_manifest_trust(&direct_unsigned, true).unwrap());
+
+        let evil_origin_unsigned = ReleaseManifest {
+            download_url: "https://evil.example/zerodpi.exe".to_string(),
+            ..direct_unsigned
+        };
+        assert!(verify_manifest_trust(&evil_origin_unsigned, true).is_err());
     }
 }

@@ -500,7 +500,7 @@ async fn loopback_failover_e2e_socks5_and_http_connect() {
 
     let cfg = EdgeProxyConfig {
         listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        lan_mode: true,
+        lan_mode: false,
         lan_allow_private_only: true,
         lan_auth: None,
         relay_hosts,
@@ -578,6 +578,33 @@ async fn loopback_failover_e2e_socks5_and_http_connect() {
 
     let _ = shutdown_tx.send(true);
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_mode_and_non_loopback_require_auth() {
+    let lan_no_auth = EdgeProxyConfig {
+        listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        lan_mode: true,
+        lan_auth: None,
+        ..Default::default()
+    };
+    assert!(EdgeProxyServer::bind(lan_no_auth).await.is_err());
+
+    let lan_empty_user = EdgeProxyConfig {
+        listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        lan_mode: true,
+        lan_auth: Some(("".into(), "secret".into())),
+        ..Default::default()
+    };
+    assert!(EdgeProxyServer::bind(lan_empty_user).await.is_err());
+
+    let unspec_no_auth = EdgeProxyConfig {
+        listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        lan_mode: false,
+        lan_auth: None,
+        ..Default::default()
+    };
+    assert!(EdgeProxyServer::bind(unspec_no_auth).await.is_err());
 }
 
 #[tokio::test]

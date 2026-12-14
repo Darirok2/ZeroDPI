@@ -1220,7 +1220,8 @@ fn handle_outbound_udp(
     process_role: Option<ProcessRole>,
 ) -> PacketAction {
     let is_std_discord = is_discord_voice_port(parsed.dst_port);
-    let is_discord_process_port = process_role == Some(ProcessRole::Discord)
+    let is_discord_process_port = policy.process_policy.discord_wide_udp
+        && process_role == Some(ProcessRole::Discord)
         && parsed.dst_port >= 1024
         && !is_riot_game_udp_port(parsed.dst_port)
         && !matches!(parsed.dst_port, 1900 | 5353);

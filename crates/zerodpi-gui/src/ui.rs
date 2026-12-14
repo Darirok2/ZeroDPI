@@ -189,13 +189,13 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
       </div>
     </div>
     <nav class="top-nav">
-      <button class="nav-pill active" id="navHome" type="button" onclick="openTab('home')"><span class="nav-idx">01</span>ПУЛЬТ</button>
-      <button class="nav-pill" id="navProbe" type="button" onclick="openTab('probe')"><span class="nav-idx">02</span>ПОДБОР</button>
-      <button class="nav-pill" id="navRoutes" type="button" onclick="openTab('routes')"><span class="nav-idx">03</span>МАРШРУТЫ</button>
-      <button class="nav-pill" id="navTgws" type="button" onclick="openTab('tgws')"><span class="nav-idx">04</span>TG-WS</button>
-      <button class="nav-pill" id="navDiag" type="button" onclick="openTab('diag')"><span class="nav-idx">05</span>ДИАГНОСТИКА</button>
-      <button class="nav-pill" id="navQr" type="button" onclick="openTab('qr')"><span class="nav-idx">06</span>QR</button>
-      <button class="nav-pill" id="navSettings" type="button" onclick="openTab('settings')">⚙ НАСТРОЙКИ</button>
+      <button class="nav-pill active" id="navHome" type="button" data-tab="home"><span class="nav-idx">01</span>ПУЛЬТ</button>
+      <button class="nav-pill" id="navProbe" type="button" data-tab="probe"><span class="nav-idx">02</span>ПОДБОР</button>
+      <button class="nav-pill" id="navRoutes" type="button" data-tab="routes"><span class="nav-idx">03</span>МАРШРУТЫ</button>
+      <button class="nav-pill" id="navTgws" type="button" data-tab="tgws"><span class="nav-idx">04</span>TG-WS</button>
+      <button class="nav-pill" id="navDiag" type="button" data-tab="diag"><span class="nav-idx">05</span>ДИАГНОСТИКА</button>
+      <button class="nav-pill" id="navQr" type="button" data-tab="qr"><span class="nav-idx">06</span>QR</button>
+      <button class="nav-pill" id="navSettings" type="button" data-tab="settings">⚙ НАСТРОЙКИ</button>
     </nav>
   </header>
 
@@ -206,8 +206,8 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <div style="font-size:16px;font-weight:700;" id="sideServiceTitle">Проверка службы...</div>
         <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:3px;" id="sideStrategy">—</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:11px;">
-          <button class="btn btn-stop" type="button" onclick="serviceAction('stop')">Остановить</button>
-          <button class="btn btn-cta" type="button" onclick="openTab('probe')">Подбор</button>
+          <button class="btn btn-stop" id="btnStopService" type="button" data-action="stop">Остановить</button>
+          <button class="btn btn-cta" type="button" data-tab="probe">Подбор</button>
         </div>
       </div>
 
@@ -241,8 +241,8 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
               <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px;">Local DoH · Банк/Гос LOCK · Турбо-защита игр · откат при деградации</div>
             </div>
             <div style="display:flex;gap:8px;">
-              <button class="btn" type="button" onclick="reloadService()">↻ Сбросить списки</button>
-              <button class="btn btn-cta" type="button" onclick="serviceAction('start')">Запустить / Применить</button>
+              <button class="btn" id="btnReloadLists" type="button">↻ Сбросить списки</button>
+              <button class="btn btn-cta" type="button" data-action="start">Запустить / Применить</button>
             </div>
           </div>
           <div class="matrix">
@@ -272,11 +272,11 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="bot-2col">
             <div class="lane-row" style="margin:0;">
               <div><div class="lane-name">Telegram WS-Proxy</div><div class="lane-sub">127.0.0.1:1080 · обход без VPN</div></div>
-              <button class="btn btn-cy" type="button" onclick="openTab('tgws')">Открыть TG-WS</button>
+              <button class="btn btn-cy" type="button" data-tab="tgws">Открыть TG-WS</button>
             </div>
             <div class="lane-row" style="margin:0;">
               <div><div class="lane-name">Синхронизация QR</div><div class="lane-sub">zdpi-sync1 · секреты скрыты</div></div>
-              <button class="btn" type="button" onclick="openTab('qr')">Открыть QR</button>
+              <button class="btn" type="button" data-tab="qr">Открыть QR</button>
             </div>
           </div>
         </section>
@@ -288,11 +288,11 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>01 // АВТОПОДБОР СТРАТЕГИЙ</span><span class="dim">БЕЗ ОЦЕНКИ ВРЕМЕНИ</span></div>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
             <div class="mode-sw">
-              <button class="mode-opt active" id="probeModeQuick" type="button" onclick="setProbeMode('quick')">БЫСТРЫЙ</button>
-              <button class="mode-opt" id="probeModeFull" type="button" onclick="setProbeMode('full')">ПОЛНЫЙ</button>
+              <button class="mode-opt active" id="probeModeQuick" type="button" data-probe-mode="quick">БЫСТРЫЙ</button>
+              <button class="mode-opt" id="probeModeFull" type="button" data-probe-mode="full">ПОЛНЫЙ</button>
             </div>
             <div style="font-family:var(--mono);font-size:11px;color:var(--muted);flex:1;" id="probeSummary">Готово к запуску автоподбора на вашей линии</div>
-            <button class="btn btn-cta" type="button" onclick="startProbe()">Запустить автоподбор</button>
+            <button class="btn btn-cta" id="btnStartProbe" type="button">Запустить автоподбор</button>
           </div>
           <div class="prog-bar"><div class="prog-fill" id="probeProgFill" style="width:0%;"></div></div>
           <div class="log-box" id="probeLog" style="min-height:90px;max-height:140px;">Нажмите «Запустить автоподбор» (режим: Быстрый или Полный).</div>
@@ -306,8 +306,8 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <section class="block">
           <div class="sec-head"><span>03 // ХАБ И ОТКАТ</span><span class="dim">ZERODPI.SPACE</span></div>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
-            <button class="btn btn-cy" type="button" onclick="openTab('diag')">Проверить линию</button>
-            <button class="btn btn-warn" type="button" onclick="serviceAction('rollback')">Откатить профиль (Rollback)</button>
+            <button class="btn btn-cy" type="button" data-tab="diag">Проверить линию</button>
+            <button class="btn btn-warn" type="button" data-action="rollback_preview">Проверить откат (Dry-Run)</button>
           </div>
         </section>
       </div>
@@ -332,7 +332,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
               <option value="split">TLS SPLIT (обход DPI)</option>
               <option value="direct">DIRECT (исключение)</option>
             </select>
-            <button class="btn btn-cta" type="button" onclick="addRoute()">+ Добавить</button>
+            <button class="btn btn-cta" id="btnAddRoute" type="button">+ Добавить</button>
           </div>
           <div class="lane-list" id="routesList"></div>
         </section>
@@ -341,7 +341,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>03 // ЭКСПОРТ МАРШРУТОВ ДЛЯ NEEDS_TUNNEL</span><span class="dim">SING-BOX</span></div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
             <span style="font-size:12px;color:var(--muted);">Формирует JSON-правила раздельного туннелирования только для IP-блокировок</span>
-            <button class="btn btn-cy" type="button" onclick="exportSingbox()">Экспорт sing-box</button>
+            <button class="btn btn-cy" id="btnExportSingbox" type="button">Экспорт sing-box</button>
           </div>
           <pre class="code-line" id="singboxOut" style="display:none;max-height:140px;overflow:auto;"></pre>
         </section>
@@ -359,8 +359,8 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
               <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;">SOCKS5 + MTProto WS через WSS на DC1–DC5 без стороннего VPN</div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn" type="button" onclick="copyText('tg://socks?server=127.0.0.1&port=1080')">Копировать tg://socks</button>
-              <button class="btn btn-cta" type="button" onclick="startTgws()">Запустить WS-Proxy</button>
+              <button class="btn" id="btnCopyTgSocks" type="button" data-copy="tg://socks?server=127.0.0.1&amp;port=1080">Копировать tg://socks</button>
+              <button class="btn btn-cta" id="btnStartTgws" type="button">Запустить WS-Proxy</button>
             </div>
           </div>
         </section>
@@ -383,14 +383,14 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>01 // ДИАГНОСТИКА КОНФЛИКТОВ И ЛИНИИ</span><span class="dim">ZERODPI DOCTOR</span></div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
             <div style="font-size:13px;color:var(--muted);">Проверяет права, конфликты `winws`/`GoodbyeDPI`/`WinDivert`, защиту игр Riot и связь с `zerodpi.space`.</div>
-            <button class="btn btn-cta" type="button" onclick="runDiag()">Запустить Doctor</button>
+            <button class="btn btn-cta" id="btnRunDiag" type="button">Запустить Doctor</button>
           </div>
         </section>
 
         <section class="block">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding-bottom:5px;border-bottom:1px solid var(--grid);">
             <span style="font-family:var(--mono);font-size:10.5px;font-weight:600;color:var(--accent);">02 // ЖУРНАЛ И РЕЗУЛЬТАТ ПРОВЕРКИ</span>
-            <button class="btn" type="button" style="height:26px;padding:0 10px;font-size:10px;" onclick="loadDiagLogs()">↻ Обновить</button>
+            <button class="btn" id="btnRefreshDiagLogs" type="button" style="height:26px;padding:0 10px;font-size:10px;">↻ Обновить</button>
           </div>
           <div class="log-box" id="diagLog">Загрузка логов...</div>
         </section>
@@ -407,8 +407,8 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
               <div style="font-size:12.5px;color:var(--muted);margin-top:4px;">Отсканируйте QR во вкладке «Синхр.» на телефоне — стратегия и 4 полосы перенесутся без приватных ключей.</div>
               <div class="code-line" id="qrCodeText">—</div>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <button class="btn btn-cta" type="button" onclick="copyQrCode()">Копировать код</button>
-                <button class="btn" type="button" onclick="loadQr()">Обновить QR</button>
+                <button class="btn btn-cta" id="btnCopyQr" type="button">Копировать код</button>
+                <button class="btn" id="btnReloadQr" type="button">Обновить QR</button>
                 <span class="chip c-ok" style="padding:7px 10px;">СЕКРЕТЫ СКРЫТЫ</span>
               </div>
             </div>
@@ -430,17 +430,17 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>01 // ТЕЛЕМЕТРИЯ И ОБНОВЛЕНИЯ</span><span class="dim">CONFIG.YAML</span></div>
           <div class="lane-list">
             <div class="lane-row">
-              <div><strong>Анонимная телеметрия (ASN + успех)</strong><div class="lane-sub">Помогает обновлять Live-Радар на zerodpi.space</div></div>
+              <div><strong>Анонимная телеметрия (ASN + успех)</strong><div class="lane-sub">Opt-in: по умолчанию выключена; при включении отправляет обезличенный отчёт на zerodpi.space</div></div>
               <div class="t-sw">
-                <button class="sw-opt" id="setAutoReportOn" type="button" onclick="setSetting('auto_report', true)">ВКЛ</button>
-                <button class="sw-opt" id="setAutoReportOff" type="button" onclick="setSetting('auto_report', false)">ВЫКЛ</button>
+                <button class="sw-opt" id="setAutoReportOn" type="button" data-setting="auto_report" data-val="true">ВКЛ</button>
+                <button class="sw-opt" id="setAutoReportOff" type="button" data-setting="auto_report" data-val="false">ВЫКЛ</button>
               </div>
             </div>
             <div class="lane-row">
               <div><strong>Проверка обновлений при запуске</strong><div class="lane-sub">Первичный источник: zerodpi.space, резерв: GitHub Releases</div></div>
               <div class="t-sw">
-                <button class="sw-opt" id="setCheckUpdOn" type="button" onclick="setSetting('check_updates', true)">ВКЛ</button>
-                <button class="sw-opt" id="setCheckUpdOff" type="button" onclick="setSetting('check_updates', false)">ВЫКЛ</button>
+                <button class="sw-opt" id="setCheckUpdOn" type="button" data-setting="check_updates" data-val="true">ВКЛ</button>
+                <button class="sw-opt" id="setCheckUpdOff" type="button" data-setting="check_updates" data-val="false">ВЫКЛ</button>
               </div>
             </div>
           </div>
@@ -450,12 +450,16 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <section class="block">
             <div class="sec-head"><span>02 // ПРОВЕРКА ОБНОВЛЕНИЙ</span><span class="dim">ZERODPI.SPACE</span></div>
             <div class="lane-row" style="margin-bottom:10px;"><span>Текущая версия</span><strong style="font-family:var(--mono);color:#4ADE80;" id="setVersion">v0.5.0</strong></div>
-            <button class="btn btn-cta" style="width:100%;" type="button" onclick="checkUpdates()">Проверить обновления сейчас</button>
+            <button class="btn btn-cta" id="btnCheckUpdates" style="width:100%;" type="button">Проверить обновления сейчас</button>
             <div class="code-line" id="updResult" style="display:none;"></div>
           </section>
           <section class="block">
             <div class="sec-head"><span>03 // РЕЗЕРВНОЕ ВОССТАНОВЛЕНИЕ</span><span class="dim">ZAPRET BACKUP</span></div>
-            <button class="btn btn-warn" style="width:100%;" type="button" onclick="serviceAction('rollback')">Откатить изменения и вернуть zapret</button>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <button class="btn" style="width:100%;" type="button" data-action="rollback_preview">Проверить откат (Dry-Run)</button>
+              <button class="btn btn-warn" style="width:100%;" type="button" data-action="rollback" data-confirm="Удалить службу ZeroDPI и откатить изменения к исходному zapret?">Откатить и вернуть zapret</button>
+              <button class="btn btn-stop" style="width:100%;" type="button" data-action="uninstall" data-confirm="Удалить службу ZeroDPI из системы?">Удалить службу ZeroDPI</button>
+            </div>
           </section>
         </div>
       </div>
@@ -464,35 +468,65 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
 </div>
 
 <div class="toast" id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
+"#####;
 
-<script>
-const TOKEN = (document.querySelector('meta[name="zdpi-token"]') || {}).content || '';
+pub const APP_JS: &str = r#####"(function () {
+'use strict';
+
+let csrfToken = '';
 let probeMode = 'quick';
 let currentQrCode = '';
 let probeTimer = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
 
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
-  setTimeout(() => { el.style.display = 'none'; }, 2800);
+  setTimeout(function () { el.style.display = 'none'; }, 2800);
 }
 
-async function api(path, opts = {}) {
-  const headers = Object.assign({ 'X-ZeroDPI-Token': TOKEN }, opts.headers || {});
-  if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
+async function ensureCsrf() {
+  if (csrfToken) return csrfToken;
+  const res = await fetch('/api/csrf', { credentials: 'same-origin' });
+  const data = await res.json().catch(function () { return {}; });
+  if (!res.ok || !data.csrf_token) {
+    throw new Error(data.error || 'Не удалось получить CSRF-токен');
+  }
+  csrfToken = data.csrf_token;
+  return csrfToken;
+}
+
+async function api(path, opts) {
+  opts = opts || {};
+  const method = (opts.method || 'GET').toUpperCase();
+  const headers = Object.assign({}, opts.headers || {});
+  if (method !== 'GET') {
+    headers['X-ZeroDPI-CSRF'] = await ensureCsrf();
+  }
+  if (opts.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, { headers: headers }));
   const text = await res.text();
   let json = {};
-  try { json = JSON.parse(text); } catch {}
+  try { json = JSON.parse(text); } catch (_) {}
   if (!res.ok) throw new Error(json.error || text || ('HTTP ' + res.status));
   return json;
 }
 
 function openTab(name) {
-  const map = { home:'tabHome', probe:'tabProbe', routes:'tabRoutes', tgws:'tabTgws', diag:'tabDiag', qr:'tabQr', settings:'tabSettings' };
-  const nav = { home:'navHome', probe:'navProbe', routes:'navRoutes', tgws:'navTgws', diag:'navDiag', qr:'navQr', settings:'navSettings' };
-  Object.keys(map).forEach(k => {
+  const map = { home: 'tabHome', probe: 'tabProbe', routes: 'tabRoutes', tgws: 'tabTgws', diag: 'tabDiag', qr: 'tabQr', settings: 'tabSettings' };
+  const nav = { home: 'navHome', probe: 'navProbe', routes: 'navRoutes', tgws: 'navTgws', diag: 'navDiag', qr: 'navQr', settings: 'navSettings' };
+  Object.keys(map).forEach(function (k) {
     document.getElementById(map[k]).style.display = k === name ? 'flex' : 'none';
     document.getElementById(nav[k]).classList.toggle('active', k === name);
   });
@@ -504,7 +538,7 @@ function openTab(name) {
 }
 
 async function copyText(v) {
-  try { await navigator.clipboard.writeText(v); toast('Скопировано'); } catch { toast('Не удалось скопировать'); }
+  try { await navigator.clipboard.writeText(v); toast('Скопировано'); } catch (_) { toast('Не удалось скопировать'); }
 }
 
 async function loadStatus() {
@@ -529,23 +563,34 @@ async function loadStatus() {
     document.getElementById('topMeta').textContent = 'v' + (s.version || '0.5.0') + ' · Ed25519';
 
     const candsEl = document.getElementById('probeCandidates');
-    candsEl.innerHTML = (s.builtin_strategies || []).map((c, idx) => `
-      <div class="strip ${c.name === strat ? 'applied' : ''}">
-        <div class="rk-num">#${idx + 1}</div>
-        <div><div style="font-size:14px;font-weight:700;">${c.name}</div><div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">branches: ${c.branches} · builtin</div></div>
-        <div style="display:flex;justify-content:flex-end;">
-          <button class="btn ${c.name === strat ? 'btn-cy' : ''}" type="button" onclick="applyStrategy('${c.name}')">${c.name === strat ? 'ПРИМЕНЁН' : 'Применить'}</button>
+    candsEl.innerHTML = (s.builtin_strategies || []).map(function (c, idx) {
+      const applied = c.name === strat;
+      return `
+        <div class="strip ${applied ? 'applied' : ''}">
+          <div class="rk-num">#${idx + 1}</div>
+          <div><div style="font-size:14px;font-weight:700;">${esc(c.name)}</div><div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">branches: ${Number(c.branches) || 0} · builtin</div></div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(c.name)}">${applied ? 'ПРИМЕНЁН' : 'Применить'}</button>
+          </div>
         </div>
-      </div>
-    `).join('');
+      `;
+    }).join('');
   } catch (e) {
     toast(e.message);
   }
 }
 
-async function serviceAction(action) {
+async function serviceAction(action, confirmPrompt) {
+  let confirmed = false;
+  if (confirmPrompt) {
+    if (!window.confirm(confirmPrompt)) return;
+    confirmed = true;
+  }
   try {
-    const r = await api('/api/service/action', { method: 'POST', body: JSON.stringify({ action }) });
+    const r = await api('/api/service/action', {
+      method: 'POST',
+      body: JSON.stringify({ action: action, confirm: confirmed })
+    });
     toast(r.message || 'Команда выполнена');
     loadStatus();
   } catch (e) { toast(e.message); }
@@ -587,12 +632,12 @@ async function pollProbe() {
       document.getElementById('probeSummary').textContent = p.success ? 'Подбор завершён' : 'Подбор завершился с ошибкой';
       loadStatus();
     }
-  } catch {}
+  } catch (_) {}
 }
 
 async function applyStrategy(id) {
   try {
-    const r = await api('/api/strategy/apply', { method: 'POST', body: JSON.stringify({ id }) });
+    const r = await api('/api/strategy/apply', { method: 'POST', body: JSON.stringify({ id: id }) });
     toast(r.message || 'Применено');
     loadStatus();
   } catch (e) { toast(e.message); }
@@ -604,10 +649,12 @@ async function loadRoutes() {
     document.getElementById('cntDirect').textContent = String((r.direct || []).length);
     document.getElementById('cntSplit').textContent = String((r.split || []).length);
     const items = []
-      .concat((r.split || []).map(d => ({ d, lane: 'TLS SPLIT', cls: 'c-cy' })))
-      .concat((r.direct || []).map(d => ({ d, lane: 'DIRECT', cls: 'c-ok' })));
+      .concat((r.split || []).map(function (d) { return { d: d, lane: 'TLS SPLIT', cls: 'c-cy' }; }))
+      .concat((r.direct || []).map(function (d) { return { d: d, lane: 'DIRECT', cls: 'c-ok' }; }));
     document.getElementById('routesList').innerHTML = items.length
-      ? items.slice(0, 12).map(x => `<div class="lane-row"><span style="font-family:var(--mono);font-weight:700;">${x.d}</span><span class="chip ${x.cls}">${x.lane}</span></div>`).join('')
+      ? items.slice(0, 12).map(function (x) {
+          return `<div class="lane-row"><span style="font-family:var(--mono);font-weight:700;">${esc(x.d)}</span><span class="chip ${x.cls}">${x.lane}</span></div>`;
+        }).join('')
       : '<div class="lane-row"><span style="color:var(--muted);">Пользовательские правила пока пусты</span><span class="chip c-ok">AUTO</span></div>';
   } catch (e) { toast(e.message); }
 }
@@ -617,7 +664,7 @@ async function addRoute() {
   const lane = document.getElementById('routeLaneIn').value;
   if (!domain) return;
   try {
-    await api('/api/routes/add', { method: 'POST', body: JSON.stringify({ domain, lane }) });
+    await api('/api/routes/add', { method: 'POST', body: JSON.stringify({ domain: domain, lane: lane }) });
     document.getElementById('routeDomainIn').value = '';
     toast('Правило добавлено');
     loadRoutes();
@@ -639,7 +686,7 @@ async function loadTgws() {
     const chip = document.getElementById('tgwsChip');
     chip.className = 'chip ' + (r.listening ? 'c-ok' : 'c-am');
     chip.textContent = r.listening ? 'ВКЛЮЧЁН' : 'ОФФЛАЙН';
-  } catch {}
+  } catch (_) {}
 }
 
 async function startTgws() {
@@ -675,10 +722,6 @@ async function loadQr() {
   } catch (e) { toast(e.message); }
 }
 
-function copyQrCode() {
-  if (currentQrCode) copyText(currentQrCode);
-}
-
 async function loadSettings() {
   try {
     const s = await api('/api/settings');
@@ -687,7 +730,7 @@ async function loadSettings() {
     document.getElementById('setCheckUpdOn').className = 'sw-opt' + (s.check_updates ? ' on' : '');
     document.getElementById('setCheckUpdOff').className = 'sw-opt' + (!s.check_updates ? ' off-active' : '');
     document.getElementById('setVersion').textContent = 'v' + (s.version || '0.5.0');
-  } catch {}
+  } catch (_) {}
 }
 
 async function setSetting(field, val) {
@@ -710,9 +753,46 @@ async function checkUpdates() {
   } catch (e) { toast(e.message); }
 }
 
-loadStatus();
+document.addEventListener('click', function (ev) {
+  const tabBtn = ev.target.closest('[data-tab]');
+  if (tabBtn) { openTab(tabBtn.getAttribute('data-tab')); return; }
+
+  const actBtn = ev.target.closest('[data-action]');
+  if (actBtn) {
+    serviceAction(actBtn.getAttribute('data-action'), actBtn.getAttribute('data-confirm'));
+    return;
+  }
+
+  const modeBtn = ev.target.closest('[data-probe-mode]');
+  if (modeBtn) { setProbeMode(modeBtn.getAttribute('data-probe-mode')); return; }
+
+  const copyBtn = ev.target.closest('[data-copy]');
+  if (copyBtn) { copyText(copyBtn.getAttribute('data-copy')); return; }
+
+  const setBtn = ev.target.closest('[data-setting]');
+  if (setBtn) {
+    setSetting(setBtn.getAttribute('data-setting'), setBtn.getAttribute('data-val') === 'true');
+    return;
+  }
+
+  const applyBtn = ev.target.closest('[data-apply]');
+  if (applyBtn) { applyStrategy(applyBtn.getAttribute('data-apply')); return; }
+});
+
+document.getElementById('btnReloadLists').addEventListener('click', reloadService);
+document.getElementById('btnStartProbe').addEventListener('click', startProbe);
+document.getElementById('btnAddRoute').addEventListener('click', addRoute);
+document.getElementById('btnExportSingbox').addEventListener('click', exportSingbox);
+document.getElementById('btnStartTgws').addEventListener('click', startTgws);
+document.getElementById('btnRunDiag').addEventListener('click', runDiag);
+document.getElementById('btnRefreshDiagLogs').addEventListener('click', loadDiagLogs);
+document.getElementById('btnCopyQr').addEventListener('click', function () {
+  if (currentQrCode) copyText(currentQrCode);
+});
+document.getElementById('btnReloadQr').addEventListener('click', loadQr);
+document.getElementById('btnCheckUpdates').addEventListener('click', checkUpdates);
+
+ensureCsrf().then(loadStatus).catch(function (e) { toast(e.message); });
 setInterval(loadStatus, 4000);
-</script>
-</body>
-</html>
+})();
 "#####;

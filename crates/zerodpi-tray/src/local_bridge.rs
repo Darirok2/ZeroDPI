@@ -55,16 +55,179 @@ pub fn generate_bearer_token() -> Result<String> {
     Ok(hex)
 }
 
-/// Persists the Bearer token to `path`, creating parent directories if needed.
+/// Persists the Bearer token to `path` atomically with strict owner-only permissions.
 pub fn save_token_file(path: &Path, token: &str) -> Result<()> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create token dir {}", parent.display()))?;
     }
-    fs::write(path, format!("{token}\n"))
-        .with_context(|| format!("failed to write token file {}", path.display()))?;
+
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("token"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp token file {}", tmp_path.display()))?;
+        file.write_all(format!("{token}\n").as_bytes())
+            .with_context(|| format!("failed to write temp token file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temp token file {}", tmp_path.display()))?;
+    }
+
+    if let Err(err) = apply_owner_only_file_permissions(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp_path, path).with_context(|| {
+                format!("failed to persist token file {}: {err}", path.display())
+            })?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("failed to rename token file to {}", path.display()));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to set 0600 on {}", path.display()))
+}
+
+#[cfg(windows)]
+fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Security::{ACL, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR};
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            string_sd_revision: u32,
+            sd: *mut PSECURITY_DESCRIPTOR,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            sid_owner: *mut c_void,
+            sid_group: *mut c_void,
+            dacl: *const ACL,
+            sacl: *const ACL,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    struct LocalSdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for LocalSdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    // Protected DACL: Owner Full Control + SYSTEM Full Control + Builtin Admins Full Control (no Users/Everyone).
+    let sddl = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        bail!(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let _sd_guard = LocalSdGuard(sd);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    let got =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    if got == 0 || dacl_present == 0 || dacl.is_null() {
+        bail!("GetSecurityDescriptorDacl failed");
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null(),
+        )
+    };
+    if rc != 0 {
+        bail!("SetNamedSecurityInfoW({}) failed: {rc}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn apply_owner_only_file_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 

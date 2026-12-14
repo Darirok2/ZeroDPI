@@ -298,6 +298,8 @@ enum Commands {
         #[arg(long)]
         remove_zerodpi: bool,
     },
+    /// Stop the separate `ZeroDPI` Windows service without uninstalling it
+    StopService,
     /// Stop and remove the separate `ZeroDPI` Windows service
     UninstallService {
         #[arg(long, default_value = "backups")]
@@ -667,6 +669,7 @@ async fn main() -> Result<()> {
         Commands::Doctor { .. } => "doctor",
         Commands::ExportTunnel { .. } => "export-tunnel",
         Commands::Rollback { .. } => "rollback",
+        Commands::StopService => "stop-service",
         Commands::UninstallService { .. } => "uninstall-service",
         Commands::RunPolicy { .. } => "run-policy",
         Commands::Watch { .. } => "watch",
@@ -1077,6 +1080,17 @@ async fn main() -> Result<()> {
                 m.bat_files.len(),
                 m.list_files.len()
             );
+        }
+        Commands::StopService => {
+            if !is_elevated_admin() {
+                bail!("`stop-service` requires elevated Administrator privileges");
+            }
+            stop_service(ZERODPI_SERVICE_NAME, Duration::from_secs(15))?;
+            audit.info(
+                "stop_service",
+                "stopped ZeroDPI service without uninstalling",
+            );
+            println!("Separate `{ZERODPI_SERVICE_NAME}` service stopped.");
         }
         Commands::UninstallService {
             backups_dir,

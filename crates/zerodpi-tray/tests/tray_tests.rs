@@ -477,3 +477,96 @@ fn test_browser_extension_manifest_and_files_valid() {
     assert!(popup_js.contains("/reload"));
     assert!(popup_js.contains("chrome.storage.local"));
 }
+
+#[test]
+fn test_save_token_file_atomic_and_owner_only_permissions() {
+    let tmp = TempDir::new("token_acl");
+    let tok_path = tmp.path().join("bridge.token");
+    zerodpi_tray::local_bridge::save_token_file(&tok_path, "secret-token-1").unwrap();
+    assert_eq!(fs::read_to_string(&tok_path).unwrap(), "secret-token-1\n");
+
+    // Overwrite atomically
+    zerodpi_tray::local_bridge::save_token_file(&tok_path, "secret-token-2").unwrap();
+    assert_eq!(fs::read_to_string(&tok_path).unwrap(), "secret-token-2\n");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, GetAce, GetSecurityDescriptorDacl, IsWellKnownSid,
+            PSECURITY_DESCRIPTOR, WinAuthenticatedUserSid, WinBuiltinUsersSid, WinWorldSid,
+        };
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn GetNamedSecurityInfoW(
+                object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                sid_owner: *mut *mut c_void,
+                sid_group: *mut *mut c_void,
+                dacl: *mut *mut ACL,
+                sacl: *mut *mut ACL,
+                sd: *mut PSECURITY_DESCRIPTOR,
+            ) -> u32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        let wide: Vec<u16> = tok_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                1,
+                0x0000_0004,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut present = 0;
+        let mut defaulted = 0;
+        let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+        assert_ne!(ok, 0);
+        assert_ne!(present, 0);
+        let ace_count = unsafe { (*dacl).AceCount };
+        for idx in 0..ace_count {
+            let mut ace_ptr: *mut c_void = null_mut();
+            let got = unsafe { GetAce(dacl, idx as u32, &mut ace_ptr) };
+            assert_ne!(got, 0);
+            let hdr = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            if hdr.AceType == 0 {
+                let allowed = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+                let sid_ptr = (&allowed.SidStart as *const u32) as *mut c_void;
+                unsafe {
+                    assert_eq!(IsWellKnownSid(sid_ptr, WinWorldSid), 0);
+                    assert_eq!(IsWellKnownSid(sid_ptr, WinBuiltinUsersSid), 0);
+                    assert_eq!(IsWellKnownSid(sid_ptr, WinAuthenticatedUserSid), 0);
+                }
+            }
+        }
+        unsafe {
+            let _ = LocalFree(sd);
+        }
+    }
+}

@@ -52,4 +52,6 @@ pub enum EdgeError {
     NotEligible(String),
     #[error("rejected non-LAN client IP: {0}")]
     NonLanRejected(String),
+    #[error("invalid proxy configuration: {0}")]
+    InvalidConfig(String),
 }

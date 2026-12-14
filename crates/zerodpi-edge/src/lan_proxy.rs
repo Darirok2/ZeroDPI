@@ -87,6 +87,22 @@ impl EdgeProxyConfig {
             ..Default::default()
         }
     }
+
+    /// Enforces H6: LAN mode or non-loopback bind MUST specify non-empty `lan_auth` credentials.
+    pub fn validate(&self) -> Result<(), EdgeError> {
+        if self.lan_mode || !self.listen_addr.ip().is_loopback() {
+            let valid_auth = self
+                .lan_auth
+                .as_ref()
+                .is_some_and(|(u, p)| !u.trim().is_empty() && !p.trim().is_empty());
+            if !valid_auth {
+                return Err(EdgeError::InvalidConfig(
+                    "LAN or non-loopback proxy requires non-empty lan_auth credentials".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Live atomic counters for [`EdgeProxyServer`].
@@ -146,8 +162,9 @@ pub struct EdgeProxyServer {
 }
 
 impl EdgeProxyServer {
-    /// Binds a TCP listener at `config.listen_addr`.
+    /// Binds a TCP listener at `config.listen_addr` after validating security invariants.
     pub async fn bind(config: EdgeProxyConfig) -> Result<Self, EdgeError> {
+        config.validate()?;
         let listener = TcpListener::bind(config.listen_addr).await?;
         Ok(Self::from_listener(listener, config))
     }

@@ -29,11 +29,17 @@ safety:
   game_filter_locked_port: 12
   auto_apply: false
   process_bypass: true
-  discord_any_udp_port: true
+  # По умолчанию выключено для защиты пинга игр на нестандартных UDP-портах (включайте вручную при проблемах со звонками Discord).
+  discord_any_udp_port: false
   live_reflex: true
   blocked_game_processes:
     - "VALORANT-Win64-Shipping.exe"
     - "RiotClientServices.exe"
+    - "cs2.exe"
+    - "dota2.exe"
+    - "EasyAntiCheat_EOS.exe"
+    - "BEService.exe"
+    - "FACEITClient.exe"
 
 evolution:
   population_size: 24
@@ -49,12 +55,13 @@ evolution:
 storage:
   cache_db_path: "data/cache.db"
   offline_asn: false
+  # Определение ASN по умолчанию отключено (manual), чтобы не делать лишние внешние запросы без вашего согласия.
+  isp_lookup: "manual"
 
 hub:
-  # Автоматически отправлять обезличенную диагностику и найденные рабочие стратегии
-  # на официальный ZeroDPI Hub после сканирования/эволюции (отключается здесь,
-  # пунктом [9] в меню или флагом --no-hub-report).
-  auto_report: true
+  # Opt-in: по умолчанию отключено (ничего не отправляется без явного согласия в мастере/GUI или флага).
+  # При включении отправляет только обезличенные метрики и рабочую стратегию на zerodpi.space.
+  auto_report: false
   # Проверять наличие новых релизов на GitHub при запуске интерактивного меню
   # (только чтение тега версии, ничего не скачивает и не устанавливает автоматически).
   check_updates: true

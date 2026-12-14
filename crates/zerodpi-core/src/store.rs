@@ -185,16 +185,90 @@ unsafe impl Send for WinSqliteApi {}
 #[cfg(not(windows))]
 unsafe impl Sync for WinSqliteApi {}
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+#[cfg(unix)]
 impl WinSqliteApi {
     fn load() -> Result<Self> {
-        bail!(
-            "SQLite dynamic loader requires Windows winsqlite3.dll or Linux/Android runtime storage"
-        )
+        const RTLD_NOW: c_int = 2;
+        let candidates: [&[u8]; 3] = [
+            b"libsqlite3.so.0\0",
+            b"libsqlite3.so\0",
+            b"libsqlite3.dylib\0",
+        ];
+        let mut module: *mut c_void = null_mut();
+        for cand in candidates {
+            module = unsafe { dlopen(cand.as_ptr().cast(), RTLD_NOW) };
+            if !module.is_null() {
+                break;
+            }
+        }
+        if module.is_null() {
+            bail!(
+                "dlopen(libsqlite3.so.0 / libsqlite3.so) failed; install libsqlite3 on Unix hosts"
+            );
+        }
+
+        unsafe fn sym<T>(module: *mut c_void, name: &[u8]) -> Result<T> {
+            let p = unsafe { dlsym(module, name.as_ptr().cast()) };
+            if p.is_null() {
+                bail!(
+                    "missing libsqlite3 symbol {:?}",
+                    CStr::from_bytes_with_nul(name)
+                );
+            }
+            Ok(unsafe { std::mem::transmute_copy(&p) })
+        }
+
+        unsafe {
+            Ok(Self {
+                module,
+                libversion: sym(module, b"sqlite3_libversion\0")?,
+                open_v2: sym(module, b"sqlite3_open_v2\0")?,
+                close_v2: sym(module, b"sqlite3_close_v2\0")?,
+                exec: sym(module, b"sqlite3_exec\0")?,
+                free: sym(module, b"sqlite3_free\0")?,
+                errmsg: sym(module, b"sqlite3_errmsg\0")?,
+                prepare_v2: sym(module, b"sqlite3_prepare_v2\0")?,
+                bind_text: sym(module, b"sqlite3_bind_text\0")?,
+                bind_int64: sym(module, b"sqlite3_bind_int64\0")?,
+                bind_double: sym(module, b"sqlite3_bind_double\0")?,
+                step: sym(module, b"sqlite3_step\0")?,
+                column_text: sym(module, b"sqlite3_column_text\0")?,
+                column_bytes: sym(module, b"sqlite3_column_bytes\0")?,
+                column_int64: sym(module, b"sqlite3_column_int64\0")?,
+                column_double: sym(module, b"sqlite3_column_double\0")?,
+                finalize: sym(module, b"sqlite3_finalize\0")?,
+            })
+        }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+impl Drop for WinSqliteApi {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                let _ = dlclose(self.module);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+impl WinSqliteApi {
+    fn load() -> Result<Self> {
+        bail!("SQLite dynamic loader requires Windows winsqlite3.dll or Unix libsqlite3 runtime")
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 impl Drop for WinSqliteApi {
     fn drop(&mut self) {}
 }

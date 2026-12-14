@@ -467,7 +467,9 @@ pub fn build_socket_tracker_filter(_if_idx: Option<u32>) -> String {
     "!loopback and (socket.Protocol == 6 or socket.Protocol == 17)".to_string()
 }
 
+#[cfg(windows)]
 type FnWinDivertOpen = unsafe extern "system" fn(*const c_char, u32, i16, u64) -> isize;
+#[cfg(windows)]
 type FnWinDivertRecvEx = unsafe extern "system" fn(
     isize,
     *mut c_void,
@@ -478,6 +480,7 @@ type FnWinDivertRecvEx = unsafe extern "system" fn(
     *mut u32,
     *mut c_void,
 ) -> i32;
+#[cfg(windows)]
 type FnWinDivertSendEx = unsafe extern "system" fn(
     isize,
     *const c_void,
@@ -488,9 +491,13 @@ type FnWinDivertSendEx = unsafe extern "system" fn(
     u32,
     *mut c_void,
 ) -> i32;
+#[cfg(windows)]
 type FnWinDivertClose = unsafe extern "system" fn(isize) -> i32;
+#[cfg(windows)]
 type FnWinDivertShutdown = unsafe extern "system" fn(isize, u32) -> i32;
+#[cfg(windows)]
 type FnWinDivertSetParam = unsafe extern "system" fn(isize, u32, u64) -> i32;
+#[cfg(windows)]
 type FnWinDivertHelperCompileFilter = unsafe extern "system" fn(
     *const c_char,
     u32,
@@ -499,6 +506,7 @@ type FnWinDivertHelperCompileFilter = unsafe extern "system" fn(
     *mut *const c_char,
     *mut u32,
 ) -> i32;
+#[cfg(windows)]
 type FnWinDivertHelperEvalFilter =
     unsafe extern "system" fn(*const c_char, *const c_void, u32, *const WinDivertAddress) -> i32;
 

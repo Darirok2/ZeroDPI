@@ -17,10 +17,11 @@ use zerodpi_engine::packet::{
 use zerodpi_engine::parser::tls::parse_tls_client_hello;
 use zerodpi_engine::policy::{CompiledPolicy, LocalPolicyCache, PolicyHotSwap};
 use zerodpi_engine::process_map::{ProcessPolicyConfig, ProcessRole, ProcessSocketMap};
+#[cfg(windows)]
+use zerodpi_engine::windivert::WinDivertApi;
 use zerodpi_engine::windivert::{
     SocketEventData, WINDIVERT_EVENT_SOCKET_CONNECT, WINDIVERT_LAYER_SOCKET, WinDivertAddress,
-    WinDivertApi, build_safe_filter, build_safe_filter_with_process_mode,
-    build_socket_tracker_filter,
+    build_safe_filter, build_safe_filter_with_process_mode, build_socket_tracker_filter,
 };
 use zerodpi_engine::{
     BranchKind, BranchPolicy, DesyncAction, FoolingMode, IpIdMode, SplitPos, StrategyGenome,
@@ -150,19 +151,22 @@ fn test_real_windivert_dll_compiles_safe_ifidx_filter() {
     let f_all = build_safe_filter(None, true);
     assert!(f_all.contains("!loopback"));
 
-    let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
-        return;
-    };
-    let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
-    if !dll_path.exists() {
-        return;
-    }
-    let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
-    api.compile_filter_dry_run(&f_phys)
-        .expect("compile ifIdx=22 filter");
+    #[cfg(windows)]
+    {
+        let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
+            return;
+        };
+        let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
+        if !dll_path.exists() {
+            return;
+        }
+        let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
+        api.compile_filter_dry_run(&f_phys)
+            .expect("compile ifIdx=22 filter");
 
-    api.compile_filter_dry_run(&f_all)
-        .expect("compile discord-voice filter");
+        api.compile_filter_dry_run(&f_all)
+            .expect("compile discord-voice filter");
+    }
 }
 
 #[test]
@@ -1432,7 +1436,11 @@ fn test_process_excluded_game_bypasses_tls_and_udp_desync() {
         "youtube.com",
     );
 
-    let pmap = ProcessSocketMap::new(ProcessPolicyConfig::default());
+    let mut pcfg = ProcessPolicyConfig::default();
+    assert!(!pcfg.discord_wide_udp);
+    pcfg.discord_wide_udp = true;
+    let policy = policy.with_process_policy(pcfg.clone());
+    let pmap = ProcessSocketMap::new(pcfg);
     let game_role = pmap.insert_test_binding(
         IPPROTO_TCP,
         false,
@@ -1548,7 +1556,11 @@ fn test_discord_process_arbitrary_udp_port_desync_and_guards() {
         "discord.com",
     );
 
-    let pmap = ProcessSocketMap::new(ProcessPolicyConfig::default());
+    let mut pcfg = ProcessPolicyConfig::default();
+    assert!(!pcfg.discord_wide_udp);
+    pcfg.discord_wide_udp = true;
+    let policy = policy.with_process_policy(pcfg.clone());
+    let pmap = ProcessSocketMap::new(pcfg);
     let discord_role =
         pmap.insert_test_binding(IPPROTO_UDP, false, [0u8; 16], 52000, 5001, "Discord.exe");
     assert_eq!(discord_role, ProcessRole::Discord);
@@ -1649,48 +1661,51 @@ fn test_real_windivert_dll_process_filters_and_socket_eval_filter() {
     assert!(f_wide.contains("!loopback"));
     assert!(f_sock.contains("socket.Protocol == 6"));
 
-    let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
-        return;
-    };
-    let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
-    if !dll_path.exists() {
-        return;
-    }
-    let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
-    api.compile_filter_dry_run(&f_wide)
-        .expect("compile wide-UDP process filter");
-    api.compile_filter_dry_run_layer(&f_sock, WINDIVERT_LAYER_SOCKET)
-        .expect("compile socket tracker filter");
+    #[cfg(windows)]
+    {
+        let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
+            return;
+        };
+        let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
+        if !dll_path.exists() {
+            return;
+        }
+        let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
+        api.compile_filter_dry_run(&f_wide)
+            .expect("compile wide-UDP process filter");
+        api.compile_filter_dry_run_layer(&f_sock, WINDIVERT_LAYER_SOCKET)
+            .expect("compile socket tracker filter");
 
-    let mut local_v4 = [0u8; 16];
-    local_v4[..4].copy_from_slice(&[192, 168, 1, 25]);
-    let mut remote_v4 = [0u8; 16];
-    remote_v4[..4].copy_from_slice(&[162, 159, 130, 234]);
-    let ev = SocketEventData {
-        event: WINDIVERT_EVENT_SOCKET_CONNECT,
-        endpoint_id: 99,
-        parent_endpoint_id: 0,
-        pid: 4242,
-        is_ipv6: false,
-        proto: IPPROTO_UDP,
-        local_addr: local_v4,
-        remote_addr: remote_v4,
-        local_port: 54321,
-        remote_port: 50001,
-    };
-    let addr = WinDivertAddress::from_socket_event(&ev);
-    assert!(
-        api.eval_filter(&f_sock, &[], &addr)
-            .expect("eval socket tracker filter")
-    );
-    assert!(
-        api.eval_filter(
-            "socket.ProcessId == 4242 and socket.LocalPort == 54321 and socket.LocalAddr == 192.168.1.25 and socket.Protocol == 17",
-            &[],
-            &addr,
-        )
-        .expect("eval socket ABI fields against real WinDivert.dll")
-    );
+        let mut local_v4 = [0u8; 16];
+        local_v4[..4].copy_from_slice(&[192, 168, 1, 25]);
+        let mut remote_v4 = [0u8; 16];
+        remote_v4[..4].copy_from_slice(&[162, 159, 130, 234]);
+        let ev = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CONNECT,
+            endpoint_id: 99,
+            parent_endpoint_id: 0,
+            pid: 4242,
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: local_v4,
+            remote_addr: remote_v4,
+            local_port: 54321,
+            remote_port: 50001,
+        };
+        let addr = WinDivertAddress::from_socket_event(&ev);
+        assert!(
+            api.eval_filter(&f_sock, &[], &addr)
+                .expect("eval socket tracker filter")
+        );
+        assert!(
+            api.eval_filter(
+                "socket.ProcessId == 4242 and socket.LocalPort == 54321 and socket.LocalAddr == 192.168.1.25 and socket.Protocol == 17",
+                &[],
+                &addr,
+            )
+            .expect("eval socket ABI fields against real WinDivert.dll")
+        );
+    }
 }
 
 fn build_synack_with_wscale(

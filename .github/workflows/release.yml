@@ -135,13 +135,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release view $tag 2>$null
+          $repo = $env:GITHUB_REPOSITORY
+          gh release view $tag --repo $repo 2>$null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag already exists, skipping creation."
             exit 0
           }
           $releaseTitle = if (Test-Path dist/RELEASE_TITLE.txt) { (Get-Content dist/RELEASE_TITLE.txt -Raw).Trim() } else { "ZeroDPI $tag" }
           gh release create $tag `
+            --repo $repo `
             "dist/ZeroDPI-$tag-win64-portable.zip" `
             "dist/zerodpi.exe" `
             "dist/SHA256SUMS.txt" `
@@ -149,6 +151,9 @@ jobs:
             --title "$releaseTitle" `
             --notes-file dist/RELEASE_NOTES.md `
             --latest
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
       - name: Mirror release to ZeroDPI Hub (if HUB_ADMIN_TOKEN configured)
         if: env.HUB_ADMIN_TOKEN != ''
         shell: pwsh

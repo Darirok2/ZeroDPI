@@ -6,7 +6,9 @@
 //! games/anti-cheats and wide UDP bypass for Discord.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::mem::{offset_of, size_of};
+#[cfg(windows)]
 use std::ptr::null_mut;
 use std::sync::RwLock;
 

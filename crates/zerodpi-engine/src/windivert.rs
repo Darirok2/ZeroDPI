@@ -1,14 +1,19 @@
 //! Dynamic WinDivert 2.2.2 FFI loader, kernel filter builder (`ifIdx`-isolated),
 //! and batched `WinDivertRecvEx` / `WinDivertSendEx` packet loop with 0-ms `PolicyHotSwap`.
 
+#[cfg(windows)]
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::{self, File};
 use std::io::Read;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::{Arc, RwLock};
+#[cfg(windows)]
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -126,14 +131,20 @@ pub fn verify_windivert_integrity(dll_path: &Path) -> Result<PathBuf> {
     Ok(canon_dll)
 }
 
+#[cfg(windows)]
 use crate::conntrack::ConntrackTable;
+#[cfg(windows)]
 use crate::desync::{
     DesyncStats, LiveDesyncCounters, PacketAction, process_packet_with_process,
     process_packet_with_reflex,
 };
+#[cfg(any(windows, test))]
 use crate::packet::{IPPROTO_TCP, IPPROTO_UDP};
+#[cfg(windows)]
 use crate::policy::{LocalPolicyCache, PolicyHotSwap};
+#[cfg(windows)]
 use crate::process_map::{ProcessRole, ProcessSocketMap};
+#[cfg(windows)]
 use crate::reflex::LiveReflexTable;
 
 pub const WINDIVERT_LAYER_NETWORK: u32 = 0;
@@ -1093,6 +1104,7 @@ impl Drop for SocketTrackerSession {
 
 /// Zero-allocation extraction of `(proto, is_ipv6, src_ip_bytes, src_port)` for outbound
 /// IPv4/IPv6 TCP/UDP packets.
+#[cfg(any(windows, test))]
 fn extract_outbound_endpoint(buf: &[u8]) -> Option<(u8, bool, &[u8], u16)> {
     let first = *buf.first()?;
     match first >> 4 {
@@ -1136,6 +1148,7 @@ fn extract_outbound_endpoint(buf: &[u8]) -> Option<(u8, bool, &[u8], u16)> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn packet_wire_len(buf: &[u8]) -> Option<usize> {
     let first = *buf.first()?;
     match first >> 4 {

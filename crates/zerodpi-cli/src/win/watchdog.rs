@@ -5,9 +5,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +26,8 @@ const ERROR_INVALID_PARAMETER: i32 = 87;
 use super::scm::{ServiceApi, Win32ServiceApi, start_service};
 
 static CTRL_CANCELLED: AtomicBool = AtomicBool::new(false);
+static CTRL_HANDLER_REFS: AtomicUsize = AtomicUsize::new(0);
+static SENTINEL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
     CTRL_CANCELLED.store(true, Ordering::SeqCst);
@@ -34,8 +36,24 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
 
 pub fn install_ctrl_handler() {
     CTRL_CANCELLED.store(false, Ordering::SeqCst);
-    unsafe {
-        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    if CTRL_HANDLER_REFS.fetch_add(1, Ordering::SeqCst) == 0 {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+    }
+}
+
+fn uninstall_ctrl_handler() {
+    if CTRL_HANDLER_REFS
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+            Some(v.saturating_sub(1))
+        })
+        .unwrap_or(0)
+        == 1
+    {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
+        }
     }
 }
 
@@ -176,8 +194,10 @@ impl ServicePauseGuard {
             .collect();
 
         let pid = std::process::id();
-        let sentinel_path = custom_sentinel
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("zerodpi_wd_{pid}.sentinel")));
+        let seq = SENTINEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sentinel_path = custom_sentinel.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("zerodpi_wd_{pid}_{seq}.sentinel"))
+        });
         let _ = fs::remove_file(&sentinel_path);
 
         let mut stopped: Vec<String> = Vec::new();
@@ -185,16 +205,23 @@ impl ServicePauseGuard {
             let child = if spawn_watchdog {
                 let joined = active.join(",");
                 let exe = std::env::current_exe().context("resolve current_exe for watchdog")?;
-                let c = Command::new(exe)
-                    .arg("__watchdog")
+                let mut cmd = Command::new(exe);
+                cmd.arg("__watchdog")
                     .arg("--parent-pid")
                     .arg(pid.to_string())
                     .arg("--service")
                     .arg(&joined)
                     .arg("--sentinel")
                     .arg(&sentinel_path)
-                    .spawn()
-                    .ok();
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let c = cmd.spawn().ok();
                 if let Some(log) = audit {
                     log.info(
                         "watchdog",
@@ -260,6 +287,11 @@ impl Drop for ServicePauseGuard {
                 let _ = fs::write(&self.sentinel_path, "CLEAN");
             }
         }
+        if let Some(mut child) = self._watchdog.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        uninstall_ctrl_handler();
         let _ = WAIT_OBJECT_0;
     }
 }

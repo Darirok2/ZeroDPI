@@ -8,9 +8,18 @@ data class MobileStats(
     val mode: String = "mode_a_standalone_proxy",
     val connectionsTotal: Long = 0L,
     val tgWsConnections: Long = 0L,
+    val mtprotoTunneled: Long = 0L,
     val splitHellosSent: Long = 0L,
     val bytesTx: Long = 0L,
     val bytesRx: Long = 0L,
+    val mtprotoLink: String? = null,
+    val lastError: String? = null,
+)
+
+data class MobileDomainResult(
+    val host: String,
+    val passed: Boolean,
+    val latencyMs: Long? = null,
 )
 
 data class MobileProbeCandidate(
@@ -18,10 +27,12 @@ data class MobileProbeCandidate(
     val name: String,
     val splitChunkLen: Int,
     val fakeTtl: Int? = null,
+    val desyncKind: String = "tls_record_split",
     val passed: Int = 0,
     val total: Int = 0,
     val successRatio: Double = 0.0,
     val avgLatencyMs: Long = 0L,
+    val domainResults: List<MobileDomainResult> = emptyList(),
 )
 
 data class TelegramDcStatus(
@@ -38,6 +49,7 @@ data class MobileProbeReport(
     val bestCandidateId: String?,
     val candidates: List<MobileProbeCandidate>,
     val telegramDcs: List<TelegramDcStatus>,
+    val bestDomainResults: List<MobileDomainResult> = emptyList(),
     val error: String? = null,
 )
 
@@ -75,11 +87,21 @@ object NativeBridge {
 
     external fun nativeAutoProbeJson(reqJson: String): String
 
+    external fun nativeValidateVpnUriJson(uri: String): String
+
+    external fun nativeParseSubscriptionBodyJson(body: String): String
+
     fun version(): String =
         if (!isLoaded) "unavailable" else runCatching { nativeVersion() }.getOrDefault("unavailable")
 
     fun validateConfig(cfgJson: String): JSONObject =
         invokeJson { nativeValidateConfigJson(cfgJson) }
+
+    fun validateVpnUri(uri: String): JSONObject =
+        invokeJson { nativeValidateVpnUriJson(uri) }
+
+    fun parseSubscriptionBodyJson(body: String): JSONObject =
+        invokeJson { nativeParseSubscriptionBodyJson(body) }
 
     fun start(cfgJson: String): JSONObject =
         invokeJson { nativeStartJson(cfgJson) }
@@ -92,14 +114,27 @@ object NativeBridge {
         if (!obj.optBoolean("ok", false)) {
             return MobileStats()
         }
+        val mtLink = if (obj.isNull("mtproto_link")) {
+            null
+        } else {
+            obj.optString("mtproto_link", "").takeIf { it.isNotBlank() && it != "null" }
+        }
+        val lastErr = if (obj.isNull("last_error")) {
+            null
+        } else {
+            obj.optString("last_error", "").takeIf { it.isNotBlank() && it != "null" }
+        }
         return MobileStats(
             running = obj.optBoolean("running", false),
             mode = obj.optString("mode", "mode_a_standalone_proxy"),
             connectionsTotal = obj.optLong("connections_total", 0L),
             tgWsConnections = obj.optLong("tg_ws_connections", 0L),
+            mtprotoTunneled = obj.optLong("mtproto_tunneled", 0L),
             splitHellosSent = obj.optLong("split_hellos_sent", 0L),
             bytesTx = obj.optLong("bytes_tx", 0L),
             bytesRx = obj.optLong("bytes_rx", 0L),
+            mtprotoLink = mtLink,
+            lastError = lastErr,
         )
     }
 
@@ -144,12 +179,14 @@ object NativeBridge {
                 bestCandidateId = null,
                 candidates = defaultFallbackCandidates(mode),
                 telegramDcs = defaultFallbackDcs(),
+                bestDomainResults = emptyList(),
                 error = obj.optString("error", "Auto-probe unavailable"),
             )
         }
         val best = obj.optString("best_candidate_id", "").takeIf { it.isNotBlank() && it != "null" }
         val candidates = parseCandidateArray(obj.optJSONArray("candidates"))
         val dcs = parseDcArray(obj.optJSONArray("telegram_dcs"))
+        val bestDomains = parseDomainResultArray(obj.optJSONArray("best_domain_results"))
         return MobileProbeReport(
             ok = true,
             mode = obj.optString("mode", mode),
@@ -157,6 +194,7 @@ object NativeBridge {
             bestCandidateId = best,
             candidates = candidates,
             telegramDcs = dcs,
+            bestDomainResults = bestDomains,
         )
     }
 
@@ -168,6 +206,9 @@ object NativeBridge {
         strategyShareCode: String? = null,
         splitChunkLen: Int = 2,
         fakeTtl: Int? = null,
+        desyncKind: String? = null,
+        needsTunnel: List<String> = emptyList(),
+        personalVpnUri: String? = null,
         disallowedPackages: List<String> = ZeroDpiVpnService.DEFAULT_DISALLOWED_ANDROID_PACKAGES,
     ): String {
         val root = JSONObject()
@@ -189,8 +230,36 @@ object NativeBridge {
         } else {
             root.put("fake_ttl", JSONObject.NULL)
         }
+        if (!desyncKind.isNullOrBlank()) {
+            root.put("desync_kind", desyncKind.trim())
+        } else {
+            root.put("desync_kind", JSONObject.NULL)
+        }
+        root.put("needs_tunnel", JSONArray(needsTunnel))
+        if (!personalVpnUri.isNullOrBlank()) {
+            root.put("personal_vpn_uri", personalVpnUri.trim())
+        } else {
+            root.put("personal_vpn_uri", JSONObject.NULL)
+        }
         root.put("disallowed_packages", JSONArray(disallowedPackages))
         return root.toString()
+    }
+
+    private fun parseDomainResultArray(arr: JSONArray?): List<MobileDomainResult> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val lat = if (item.isNull("latency_ms")) null else item.optLong("latency_ms", 0L).takeIf { it > 0L }
+                add(
+                    MobileDomainResult(
+                        host = item.optString("host", ""),
+                        passed = item.optBoolean("passed", false),
+                        latencyMs = lat,
+                    )
+                )
+            }
+        }
     }
 
     private fun parseCandidateArray(arr: JSONArray?): List<MobileProbeCandidate> {
@@ -205,10 +274,12 @@ object NativeBridge {
                         name = item.optString("name", "Strategy"),
                         splitChunkLen = item.optInt("split_chunk_len", 2),
                         fakeTtl = rawTtl,
+                        desyncKind = item.optString("desync_kind", "tls_record_split"),
                         passed = item.optInt("passed", 0),
                         total = item.optInt("total", 0),
                         successRatio = item.optDouble("success_ratio", 0.0),
                         avgLatencyMs = item.optLong("avg_latency_ms", 0L),
+                        domainResults = parseDomainResultArray(item.optJSONArray("domain_results")),
                     )
                 )
             }
@@ -235,17 +306,17 @@ object NativeBridge {
 
     private fun defaultFallbackCandidates(mode: String): List<MobileProbeCandidate> {
         val base = mutableListOf(
-            MobileProbeCandidate("tls-split2-autottl", "TLS Split-2 + AutoTTL", 2, 5),
-            MobileProbeCandidate("tls-record-split", "TLS Record Split", 5, null),
-            MobileProbeCandidate("multisplit-4", "MultiSplit-4", 4, null),
-            MobileProbeCandidate("tls-split1-sni", "TLS Split-1 (SNI-Edge)", 1, null),
-            MobileProbeCandidate("tls-split3-ttl6", "TLS Split-3 + TTL-6", 3, 6),
+            MobileProbeCandidate("tls-rec-sni-mid", "TLS Record Split (SNI-Mid)", 0, null, "tls_record_split"),
+            MobileProbeCandidate("tls-rec-2-sni", "TLS Record Split-2 + SNI", 2, null, "tls_record_split"),
+            MobileProbeCandidate("tls-rec-3-multi", "TLS Record 3-Frag (SNI)", 2, null, "tls_record_multi"),
+            MobileProbeCandidate("tcp-split1-sni", "TCP Split-1 (SNI-Edge)", 1, null, "tcp_split"),
+            MobileProbeCandidate("tcp-split2", "TCP MultiSplit-2", 2, null, "tcp_split"),
         )
         if (mode == "full") {
-            base.add(MobileProbeCandidate("tls-split2-ttl4", "TLS Split-2 + TTL-4", 2, 4))
-            base.add(MobileProbeCandidate("tls-split8-ttl8", "TLS Split-8 + TTL-8", 8, 8))
-            base.add(MobileProbeCandidate("tls-split16-sni", "TLS Split-16 (SNI)", 16, null))
-            base.add(MobileProbeCandidate("direct-baseline", "Direct Baseline (No Split)", 0, null))
+            base.add(MobileProbeCandidate("tls-rec-5-sni", "TLS Record Split-5 + SNI", 5, null, "tls_record_split"))
+            base.add(MobileProbeCandidate("tcp-split4", "TCP MultiSplit-4", 4, null, "tcp_split"))
+            base.add(MobileProbeCandidate("tcp-split8", "TCP MultiSplit-8", 8, null, "tcp_split"))
+            base.add(MobileProbeCandidate("direct-baseline", "Direct Baseline (No Split)", 0, null, "direct"))
         }
         return base
     }

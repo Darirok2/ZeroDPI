@@ -5,10 +5,13 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use zerodpi_engine::StrategyGenome;
+use zerodpi_engine::{BranchKind, SplitPos, StrategyGenome};
 
 /// Canonical URI/share-code prefix for Stage 8 QR-Sync bundles.
 pub const SYNC_CODE_PREFIX: &str = "zdpi-sync1:";
+
+/// Compact QR share-code prefix (<260 bytes, fits scannable QR v6–v10).
+pub const COMPACT_QR_PREFIX: &str = "zdpi-qr1:";
 
 /// Current schema version for `SyncBundleV1`.
 const SYNC_BUNDLE_VERSION: u8 = 1;
@@ -88,6 +91,150 @@ impl SyncBundleV1 {
             redacted: false,
         })
     }
+}
+
+/// Compact mobile-friendly QR payload (`zdpi-qr1:...`) free of secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactQrPayload {
+    pub v: u8,
+    pub n: String,
+    pub s: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t: Option<u8>,
+    pub tg: bool,
+    pub p: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub d: Vec<String>,
+}
+
+fn primary_split_and_ttl(genome: &StrategyGenome) -> (usize, Option<u8>) {
+    let preferred = [
+        BranchKind::TcpGeneral443,
+        BranchKind::TcpGoogle,
+        BranchKind::TcpCloudflare,
+    ];
+    let branch = preferred
+        .iter()
+        .find_map(|bk| {
+            genome
+                .branches
+                .iter()
+                .find(|b| b.enabled && b.branch == *bk)
+        })
+        .or_else(|| genome.branches.iter().find(|b| b.enabled))
+        .or_else(|| genome.branches.first());
+
+    let Some(b) = branch else {
+        return (2, None);
+    };
+    let split = b
+        .split_pos
+        .iter()
+        .find_map(|p| match p {
+            SplitPos::Abs(v) if *v > 0 => Some((*v as usize).min(1500)),
+            _ => None,
+        })
+        .unwrap_or(2);
+    let ttl = b.ttl.filter(|&v| v > 0);
+    (split, ttl)
+}
+
+fn parse_port_from_listen(addr: &str) -> u16 {
+    addr.trim()
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(1080)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.trim().chars().take(max_chars).collect()
+}
+
+/// Encodes a compact, scannable `zdpi-qr1:<b64url>` payload with an 8-byte SHA-256 tag.
+/// Personal VPN URIs and auth tokens are never included.
+pub fn encode_compact_qr_code(
+    genome: &StrategyGenome,
+    tg_proxy: &SyncTgProxyConfig,
+    needs_tunnel: &[String],
+) -> Result<String> {
+    genome
+        .validate(None)
+        .map_err(|errs| anyhow!("invalid strategy genome: {}", errs.join("; ")))?;
+
+    let (split_len, ttl) = primary_split_and_ttl(genome);
+    let mut name = truncate_chars(&genome.name, 40);
+    if name.is_empty() {
+        name = "ZeroDPI".to_string();
+    }
+    let domains: Vec<String> = clean_needs_tunnel(needs_tunnel.to_vec())
+        .into_iter()
+        .take(10)
+        .collect();
+    let relay = tg_proxy
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 80));
+
+    let payload = CompactQrPayload {
+        v: SYNC_BUNDLE_VERSION,
+        n: name,
+        s: split_len,
+        t: ttl,
+        tg: tg_proxy.enabled,
+        p: parse_port_from_listen(&tg_proxy.listen_addr),
+        r: relay,
+        d: domains,
+    };
+
+    let json = serde_json::to_vec(&payload).context("failed to serialize compact QR payload")?;
+    let digest = sha256(&json);
+    let mut frame = Vec::with_capacity(8 + json.len());
+    frame.extend_from_slice(&digest[..8]);
+    frame.extend_from_slice(&json);
+
+    Ok(format!("{COMPACT_QR_PREFIX}{}", base64url_encode(&frame)))
+}
+
+/// Decodes and integrity-checks a compact `zdpi-qr1:<b64url>` code.
+pub fn decode_compact_qr_code(code: &str) -> Result<CompactQrPayload> {
+    let trimmed = code.trim();
+    let encoded = trimmed
+        .strip_prefix(COMPACT_QR_PREFIX)
+        .ok_or_else(|| anyhow!("compact QR code must start with '{COMPACT_QR_PREFIX}'"))?;
+    if encoded.is_empty() {
+        bail!("compact QR code payload is empty");
+    }
+    if encoded.len() > MAX_SYNC_PAYLOAD_BYTES * 2 {
+        bail!("compact QR code exceeds maximum length");
+    }
+
+    let frame = base64url_decode_strict(encoded)?;
+    if frame.len() <= 8 {
+        bail!("compact QR frame too short");
+    }
+    let (tag, json_bytes) = frame.split_at(8);
+    let expected = sha256(json_bytes);
+    if !constant_time_eq(tag, &expected[..8]) {
+        bail!("compact QR integrity check failed (SHA-256 mismatch)");
+    }
+
+    let payload: CompactQrPayload =
+        serde_json::from_slice(json_bytes).context("invalid compact QR JSON")?;
+    if payload.v != SYNC_BUNDLE_VERSION {
+        bail!("unsupported compact QR version: {}", payload.v);
+    }
+    if payload.n.trim().is_empty() {
+        bail!("compact QR strategy name must not be empty");
+    }
+    if payload.s > 1500 {
+        bail!("compact QR split length exceeds 1500");
+    }
+    Ok(payload)
 }
 
 fn clean_needs_tunnel(entries: Vec<String>) -> Vec<String> {
@@ -459,5 +606,51 @@ mod tests {
         tail_chars[last] = if tail_chars[last] == 'A' { 'B' } else { 'A' };
         let tampered_tail: String = tail_chars.into_iter().collect();
         assert!(decode_sync_code(&tampered_tail).is_err());
+    }
+
+    #[test]
+    fn test_compact_qr_roundtrip_size_and_tamper() {
+        let genome = sample_genome();
+        let tg = SyncTgProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:1080".to_string(),
+            relay_url: None,
+            split_client_hello: true,
+        };
+        let code = encode_compact_qr_code(
+            &genome,
+            &tg,
+            &["instagram.com".to_string(), "rutracker.org".to_string()],
+        )
+        .expect("encode compact QR");
+
+        assert!(code.starts_with(COMPACT_QR_PREFIX));
+        assert!(
+            code.len() < 260,
+            "compact QR should stay under 260 chars, got {}",
+            code.len()
+        );
+        let qr = crate::encode_qr(code.as_bytes(), crate::QrEcLevel::M)
+            .expect("fits QR Level M cleanly");
+        assert!(
+            qr.version <= 10,
+            "expected scannable QR version <= 10, got v{}",
+            qr.version
+        );
+
+        let decoded = decode_compact_qr_code(&code).expect("decode compact QR");
+        assert_eq!(decoded.v, 1);
+        assert_eq!(decoded.n, "Z905 Test Strategy");
+        assert_eq!(decoded.s, 2);
+        assert!(decoded.tg);
+        assert_eq!(decoded.p, 1080);
+        assert_eq!(decoded.d, vec!["instagram.com", "rutracker.org"]);
+
+        let mut tampered: Vec<char> = code.chars().collect();
+        let idx = COMPACT_QR_PREFIX.len() + 5;
+        tampered[idx] = if tampered[idx] == 'A' { 'B' } else { 'A' };
+        let err = decode_compact_qr_code(&tampered.into_iter().collect::<String>())
+            .expect_err("tampered compact QR must fail");
+        assert!(err.to_string().contains("SHA-256"));
     }
 }

@@ -22,10 +22,13 @@ pub use routing::{
     TELEGRAM_IP_CIDRS, WHITELIST_VPN_WARNING, build_hybrid_policy_from_scan,
     is_private_or_loopback_ip, is_telegram_dc_ip, is_telegram_target,
 };
-pub use singbox_export::export_singbox_hybrid_json;
+pub use singbox_export::{
+    build_profile_outbound, export_singbox_hybrid_json, try_build_profile_outbound,
+};
 pub use vpn_uri::{
-    PersonalVpnProfile, ShadowsocksConfig, UpstreamProxyConfig, UpstreamProxyKind, VlessConfig,
-    WireGuardConfig,
+    Hysteria2Config, PersonalVpnProfile, ResolvedSubscription, ShadowsocksConfig, SubscriptionNode,
+    TrojanConfig, UpstreamProxyConfig, UpstreamProxyKind, VlessConfig, VpnSubscriptionConfig,
+    WireGuardConfig, parse_subscription_body, resolve_subscription_url,
 };
 
 /// Errors produced by the ZeroDPI hybrid router, URI parsers, and proxy server.

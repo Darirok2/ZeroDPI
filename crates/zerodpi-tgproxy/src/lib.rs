@@ -6,6 +6,7 @@
 //! splitting and optional custom relay support.
 
 pub mod dc_map;
+pub mod mtproto;
 pub mod probe;
 pub mod socks5;
 pub mod tls_split;
@@ -13,6 +14,11 @@ pub mod ws_client;
 
 pub use dc_map::{
     DEFAULT_WS_PATH, DEFAULT_WS_PORT, DcRoute, is_telegram_ip, resolve_telegram_dc, ws_host_for_dc,
+};
+pub use mtproto::{
+    Aes256Ctr, ClientMtprotoState, DEFAULT_LOCAL_MTPROTO_SECRET_HEX, bridge_mtproto_ws,
+    build_tg_mtproto_links, build_upstream_obfuscated2, handshake_client_mtproto,
+    parse_mtproto_secret,
 };
 pub use probe::{DcProbeResult, DcStatus, check_all_telegram_dcs, probe_single_dc};
 pub use socks5::{

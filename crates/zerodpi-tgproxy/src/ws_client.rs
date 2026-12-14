@@ -26,6 +26,7 @@ use crate::tls_split::SplittingStream;
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FRAG_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CLIENT_READ_BUF_BYTES: usize = 16 * 1024;
 
 pub(crate) const OPCODE_CONTINUATION: u8 = 0x00;
@@ -258,6 +259,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         let request = format!(
             "GET {path} HTTP/1.1\r\n\
              Host: {host}\r\n\
+             Origin: https://web.telegram.org\r\n\
+             User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {ws_key}\r\n\
@@ -363,7 +366,7 @@ pub async fn connect_telegram_ws(
         ),
     };
 
-    connect_ws_tls(
+    match connect_ws_tls(
         &connect_host,
         connect_port,
         &host_header,
@@ -373,6 +376,24 @@ pub async fn connect_telegram_ws(
         config.timeout_ms,
     )
     .await
+    {
+        Ok(ws) => Ok(ws),
+        Err(first_err) if config.relay_url.is_none() && route.ws_host.contains("-1.") => {
+            let fallback_host = format!("kws{}.web.telegram.org", route.dc);
+            connect_ws_tls(
+                &fallback_host,
+                connect_port,
+                &fallback_host,
+                &path,
+                config.split_client_hello,
+                config.split_chunk_len,
+                config.timeout_ms,
+            )
+            .await
+            .map_err(|_| first_err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Connects to `connect_host:connect_port` over TCP + optional `ClientHello`
@@ -423,83 +444,148 @@ where
     let (ws_inner, mut ws_read_buf, rng) = ws.into_parts();
     let (mut ws_r, mut ws_w) = tokio::io::split(ws_inner);
 
-    let mut client_buf = vec![0u8; CLIENT_READ_BUF_BYTES];
-    let mut frag_buf: Option<Vec<u8>> = None;
-    let mut bytes_tx: u64 = 0;
-    let mut bytes_rx: u64 = 0;
-
-    loop {
-        while let Some(frame) = try_decode_frame(&mut ws_read_buf)? {
-            match frame.opcode {
-                OPCODE_BINARY | OPCODE_TEXT => {
-                    if frame.fin {
-                        if let Some(mut acc) = frag_buf.take() {
-                            acc.extend_from_slice(&frame.payload);
-                            client_w.write_all(&acc).await?;
-                            bytes_rx += acc.len() as u64;
-                        } else if !frame.payload.is_empty() {
-                            client_w.write_all(&frame.payload).await?;
-                            bytes_rx += frame.payload.len() as u64;
-                        }
-                    } else {
-                        frag_buf = Some(frame.payload);
-                    }
-                }
-                OPCODE_CONTINUATION => {
-                    let Some(acc) = frag_buf.as_mut() else {
-                        return Err(WsError::Protocol(
-                            "unexpected continuation frame without initial fragment".into(),
-                        ));
-                    };
-                    acc.extend_from_slice(&frame.payload);
-                    if frame.fin {
-                        let full = frag_buf.take().unwrap_or_default();
-                        if !full.is_empty() {
-                            client_w.write_all(&full).await?;
-                            bytes_rx += full.len() as u64;
-                        }
-                    }
-                }
-                OPCODE_PING => {
-                    write_masked_frame(&mut ws_w, OPCODE_PONG, &frame.payload, &rng).await?;
-                }
-                OPCODE_PONG => {}
-                OPCODE_CLOSE => {
-                    let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
-                    let _ = ws_w.shutdown().await;
-                    let _ = client_w.shutdown().await;
-                    return Ok((bytes_tx, bytes_rx));
-                }
-                other => {
-                    return Err(WsError::Protocol(format!(
-                        "unsupported WebSocket opcode: 0x{other:02x}"
-                    )));
-                }
-            }
-        }
-
-        tokio::select! {
-            res = client_r.read(&mut client_buf) => {
-                let n = res?;
-                if n == 0 {
-                    let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
-                    let _ = ws_w.shutdown().await;
-                    let _ = client_w.shutdown().await;
-                    break;
-                }
-                write_masked_frame(&mut ws_w, OPCODE_BINARY, &client_buf[..n], &rng).await?;
-                bytes_tx += n as u64;
-            }
-            res = ws_r.read_buf(&mut ws_read_buf) => {
-                let n = res?;
-                if n == 0 {
-                    let _ = client_w.shutdown().await;
-                    break;
-                }
-            }
-        }
+    enum CtrlMsg {
+        Pong(Vec<u8>),
+        Close,
     }
 
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<CtrlMsg>(16);
+    let (eof_tx, mut eof_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let ws_to_client = async {
+        let mut frag_buf: Option<Vec<u8>> = None;
+        let mut bytes_rx: u64 = 0;
+        let mut client_eof = false;
+
+        loop {
+            while let Some(frame) = try_decode_frame(&mut ws_read_buf)? {
+                match frame.opcode {
+                    OPCODE_BINARY | OPCODE_TEXT => {
+                        if frame.fin {
+                            if let Some(mut acc) = frag_buf.take() {
+                                if acc.len().saturating_add(frame.payload.len())
+                                    > MAX_FRAG_BUF_BYTES
+                                {
+                                    return Err(WsError::Protocol(format!(
+                                        "fragmented WebSocket message exceeds {MAX_FRAG_BUF_BYTES} byte limit"
+                                    )));
+                                }
+                                acc.extend_from_slice(&frame.payload);
+                                client_w.write_all(&acc).await?;
+                                bytes_rx += acc.len() as u64;
+                            } else if !frame.payload.is_empty() {
+                                client_w.write_all(&frame.payload).await?;
+                                bytes_rx += frame.payload.len() as u64;
+                            }
+                        } else {
+                            if frame.payload.len() > MAX_FRAG_BUF_BYTES {
+                                return Err(WsError::Protocol(format!(
+                                    "fragmented WebSocket message exceeds {MAX_FRAG_BUF_BYTES} byte limit"
+                                )));
+                            }
+                            frag_buf = Some(frame.payload);
+                        }
+                    }
+                    OPCODE_CONTINUATION => {
+                        let Some(acc) = frag_buf.as_mut() else {
+                            return Err(WsError::Protocol(
+                                "unexpected continuation frame without initial fragment".into(),
+                            ));
+                        };
+                        if acc.len().saturating_add(frame.payload.len()) > MAX_FRAG_BUF_BYTES {
+                            return Err(WsError::Protocol(format!(
+                                "fragmented WebSocket message exceeds {MAX_FRAG_BUF_BYTES} byte limit"
+                            )));
+                        }
+                        acc.extend_from_slice(&frame.payload);
+                        if frame.fin {
+                            let full = frag_buf.take().unwrap_or_default();
+                            if !full.is_empty() {
+                                client_w.write_all(&full).await?;
+                                bytes_rx += full.len() as u64;
+                            }
+                        }
+                    }
+                    OPCODE_PING => {
+                        let _ = ctrl_tx.send(CtrlMsg::Pong(frame.payload)).await;
+                    }
+                    OPCODE_PONG => {}
+                    OPCODE_CLOSE => {
+                        let _ = ctrl_tx.send(CtrlMsg::Close).await;
+                        let _ = client_w.shutdown().await;
+                        return Ok::<u64, WsError>(bytes_rx);
+                    }
+                    other => {
+                        return Err(WsError::Protocol(format!(
+                            "unsupported WebSocket opcode: 0x{other:02x}"
+                        )));
+                    }
+                }
+            }
+
+            if client_eof {
+                match tokio::time::timeout(Duration::from_secs(2), ws_r.read_buf(&mut ws_read_buf))
+                    .await
+                {
+                    Ok(Ok(0)) | Err(_) => {
+                        let _ = client_w.shutdown().await;
+                        return Ok::<u64, WsError>(bytes_rx);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => return Err(WsError::Io(err)),
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut eof_rx => {
+                        client_eof = true;
+                    }
+                    res = ws_r.read_buf(&mut ws_read_buf) => {
+                        let n = res?;
+                        if n == 0 {
+                            let _ = ctrl_tx.send(CtrlMsg::Close).await;
+                            let _ = client_w.shutdown().await;
+                            return Ok::<u64, WsError>(bytes_rx);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let client_to_ws = async {
+        let mut client_buf = vec![0u8; CLIENT_READ_BUF_BYTES];
+        let mut bytes_tx: u64 = 0;
+
+        loop {
+            tokio::select! {
+                ctrl = ctrl_rx.recv() => {
+                    match ctrl {
+                        Some(CtrlMsg::Pong(data)) => {
+                            write_masked_frame(&mut ws_w, OPCODE_PONG, &data, &rng).await?;
+                        }
+                        Some(CtrlMsg::Close) | None => {
+                            let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
+                            let _ = ws_w.shutdown().await;
+                            return Ok::<u64, WsError>(bytes_tx);
+                        }
+                    }
+                }
+                res = client_r.read(&mut client_buf) => {
+                    let n = res?;
+                    if n == 0 {
+                        let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
+                        let _ = ws_w.shutdown().await;
+                        let _ = eof_tx.send(());
+                        return Ok::<u64, WsError>(bytes_tx);
+                    }
+                    write_masked_frame(&mut ws_w, OPCODE_BINARY, &client_buf[..n], &rng).await?;
+                    bytes_tx += n as u64;
+                }
+            }
+        }
+    };
+
+    let (bytes_rx, bytes_tx) = tokio::try_join!(ws_to_client, client_to_ws)?;
     Ok((bytes_tx, bytes_rx))
 }
 

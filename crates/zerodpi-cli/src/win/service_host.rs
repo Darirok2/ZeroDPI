@@ -21,19 +21,21 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
     StartServiceCtrlDispatcherW,
 };
-use zerodpi_core::{AppConfig, AuditLogger};
+use zerodpi_core::{AppConfig, AuditLogger, atomic_write};
 use zerodpi_engine::policy::{CompiledPolicy, PolicyHotSwap};
 use zerodpi_engine::process_map::{ProcessPolicyConfig, ProcessSocketMap, normalize_exe_name};
 use zerodpi_engine::windivert::{
     EngineSession, SocketTrackerSession, WinDivertApi, build_safe_filter,
     build_safe_filter_with_process_mode, build_socket_tracker_filter, detect_physical_if_index,
 };
-use zerodpi_engine::{LiveDesyncCounters, LiveReflexTable, StrategyGenome};
+use zerodpi_engine::{
+    LiveDesyncCounters, LiveReflexTable, StrategyGenome, is_hard_protected_domain,
+};
 
 use super::acl::{PathAclGuard, Win32AclGuard};
 use super::ipc_pipe::{
     CONTROL_PIPE_NAME, CpuPercentSampler, IpcPipeServer, IpcRequest, IpcResponse, LiveServiceStats,
-    PipeSecurityMode, current_process_memory_mb,
+    PipeSecurityMode, STATUS_PIPE_NAME, current_process_memory_mb,
 };
 use super::process::detect_active_games;
 use super::turbo_guard::{GameTurboController, GameTurboTransition, build_game_turbo_genome};
@@ -533,10 +535,80 @@ fn run_engine_for_service(
         );
     }
 
+    fn normalize_user_domain_ipc(raw: &str) -> Result<String> {
+        let mut s = raw.trim().to_ascii_lowercase();
+        for pfx in ["https://", "http://"] {
+            if let Some(rest) = s.strip_prefix(pfx) {
+                s = rest.to_string();
+            }
+        }
+        if let Some((host, _)) = s.split_once('/') {
+            s = host.to_string();
+        }
+        if let Some((host, _)) = s.split_once(':') {
+            s = host.to_string();
+        }
+        let clean = s.trim_matches('.').to_string();
+        if clean.is_empty()
+            || clean.len() > 253
+            || clean.contains(char::is_whitespace)
+            || !clean.contains('.')
+            || !clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            bail!("invalid domain name: '{raw}'");
+        }
+        Ok(clean)
+    }
+
+    fn update_service_user_list_file(
+        lists_dir: &Path,
+        filename: &str,
+        domain: &str,
+        add: bool,
+        is_scm_service: bool,
+    ) -> Result<bool> {
+        fs::create_dir_all(lists_dir)?;
+        let path = lists_dir.join(filename);
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let changed = if add {
+            if lines.iter().any(|l| l.eq_ignore_ascii_case(domain)) {
+                false
+            } else {
+                lines.push(domain.to_string());
+                true
+            }
+        } else {
+            let before = lines.len();
+            lines.retain(|l| !l.eq_ignore_ascii_case(domain));
+            lines.len() != before
+        };
+        if !changed {
+            return Ok(false);
+        }
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        atomic_write(&path, out.as_bytes())?;
+        if is_scm_service {
+            let _ = Win32AclGuard.apply_admin_only_dacl(&path, false);
+        }
+        Ok(true)
+    }
+
     let started_at = Instant::now();
     let cpu_sampler = Arc::new(CpuPercentSampler::new());
+    let list_edit_lock = Arc::new(Mutex::new(()));
     let ipc_stop = Arc::new(AtomicBool::new(false));
-    let ipc_handler = {
+    let ipc_handler: super::ipc_pipe::IpcRequestHandler = {
         let hot_swap = Arc::clone(&hot_swap);
         let turbo_controller = Arc::clone(&turbo_controller);
         let live_counters = Arc::clone(&live_counters);
@@ -546,6 +618,7 @@ fn run_engine_for_service(
         let audit = audit.cloned();
         let cpu_sampler = Arc::clone(&cpu_sampler);
         let engine_stop = Arc::clone(&stop);
+        let list_edit_lock = Arc::clone(&list_edit_lock);
 
         Arc::new(move |req: IpcRequest| match req {
             IpcRequest::Ping => IpcResponse::Pong {
@@ -616,14 +689,127 @@ fn run_engine_for_service(
                     }
                 }
             }
+            IpcRequest::AddUserDomain { domain, exclude } => {
+                let clean = match normalize_user_domain_ipc(&domain) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("{err:#}"),
+                        };
+                    }
+                };
+                if !exclude && is_hard_protected_domain(&clean) {
+                    return IpcResponse::Error {
+                        message: format!(
+                            "Домен '{clean}' защищён Bank/Gov/Riot LOCK — добавление в обход запрещено."
+                        ),
+                    };
+                }
+                let _lock = list_edit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let zapret_dir = bin_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| bin_dir.clone());
+                let lists_dir = zapret_dir.join("lists");
+                let filename = if exclude {
+                    "list-exclude-user.txt"
+                } else {
+                    "list-general-user.txt"
+                };
+                let changed = match update_service_user_list_file(
+                    &lists_dir,
+                    filename,
+                    &clean,
+                    true,
+                    is_scm_service,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("failed updating {filename}: {err:#}"),
+                        };
+                    }
+                };
+                match reload_policy_from_disk(
+                    &policy_path,
+                    &config_path,
+                    &bin_dir,
+                    is_scm_service,
+                    &hot_swap,
+                    Some(&turbo_controller),
+                ) {
+                    Ok((_, _, generation)) => IpcResponse::DomainUpdated {
+                        domain: clean,
+                        exclude,
+                        changed,
+                        generation,
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("domain saved but reload failed: {err:#}"),
+                    },
+                }
+            }
+            IpcRequest::RemoveUserDomain { domain, exclude } => {
+                let clean = match normalize_user_domain_ipc(&domain) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("{err:#}"),
+                        };
+                    }
+                };
+                let _lock = list_edit_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let zapret_dir = bin_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| bin_dir.clone());
+                let lists_dir = zapret_dir.join("lists");
+                let filename = if exclude {
+                    "list-exclude-user.txt"
+                } else {
+                    "list-general-user.txt"
+                };
+                let changed = match update_service_user_list_file(
+                    &lists_dir,
+                    filename,
+                    &clean,
+                    false,
+                    is_scm_service,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: format!("failed updating {filename}: {err:#}"),
+                        };
+                    }
+                };
+                match reload_policy_from_disk(
+                    &policy_path,
+                    &config_path,
+                    &bin_dir,
+                    is_scm_service,
+                    &hot_swap,
+                    Some(&turbo_controller),
+                ) {
+                    Ok((_, _, generation)) => IpcResponse::DomainUpdated {
+                        domain: clean,
+                        exclude,
+                        changed,
+                        generation,
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!("domain removed but reload failed: {err:#}"),
+                    },
+                }
+            }
         })
     };
 
     let mut ipc_server = match IpcPipeServer::spawn(
         CONTROL_PIPE_NAME,
         PipeSecurityMode::AdminOnly,
-        ipc_stop,
-        ipc_handler,
+        Arc::clone(&ipc_stop),
+        Arc::clone(&ipc_handler),
     ) {
         Ok(srv) => {
             if let Some(log) = audit {
@@ -636,6 +822,29 @@ fn run_engine_for_service(
                 log.warn(
                     "ipc_pipe",
                     &format!("ipc_pipe_unavailable pipe={CONTROL_PIPE_NAME} err={err:#}"),
+                );
+            }
+            None
+        }
+    };
+
+    let mut status_ipc_server = match IpcPipeServer::spawn(
+        STATUS_PIPE_NAME,
+        PipeSecurityMode::AuthenticatedLocal,
+        ipc_stop,
+        ipc_handler,
+    ) {
+        Ok(srv) => {
+            if let Some(log) = audit {
+                log.info("ipc_pipe", &format!("listening pipe={STATUS_PIPE_NAME}"));
+            }
+            Some(srv)
+        }
+        Err(err) => {
+            if let Some(log) = audit {
+                log.warn(
+                    "ipc_pipe",
+                    &format!("status_ipc_pipe_unavailable pipe={STATUS_PIPE_NAME} err={err:#}"),
                 );
             }
             None
@@ -695,6 +904,9 @@ fn run_engine_for_service(
     );
     stop.store(true, Ordering::SeqCst);
     let _ = turbo_handle.join();
+    if let Some(srv) = status_ipc_server.as_mut() {
+        srv.shutdown_and_join();
+    }
     if let Some(srv) = ipc_server.as_mut() {
         srv.shutdown_and_join();
     }

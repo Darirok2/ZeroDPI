@@ -265,10 +265,11 @@ fn test_multisplit_seqovl_and_multidisorder_reverse_order() {
             let p0 = ParsedPacket::parse(&pkts[0]).unwrap();
             let p1 = ParsedPacket::parse(&pkts[1]).unwrap();
             let p2 = ParsedPacket::parse(&pkts[2]).unwrap();
-            // Multidisorder emits highest sequence first, down to base seq 5000 last
+            // Multidisorder emits highest sequence first, down to base seq 5000 (shifted by seqovl=4) last
             assert!(p0.seq > p1.seq);
             assert!(p1.seq > p2.seq);
-            assert_eq!(p2.seq, 5000);
+            assert_eq!(p2.seq, 5000 - 4);
+            assert_eq!(p2.payload(&pkts[2]).len(), 1 + 4);
         }
         other => panic!("expected Replace, got {other:?}"),
     }

@@ -15,8 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::ipc_client::{
-    IpcRequest, IpcResponse, append_domain_and_reload, query_service_snapshot, send_ipc_request,
+    IpcRequest, IpcResponse, append_domain_and_reload, normalize_user_domain,
+    query_service_snapshot, send_ipc_request,
 };
+use zerodpi_engine::is_hard_protected_domain;
 
 pub const DEFAULT_BRIDGE_ADDR: &str = "127.0.0.1:18499";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -139,9 +141,35 @@ fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
     const SDDL_REVISION_1: u32 = 1;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: i32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: i32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             string_sd: *const u16,
             string_sd_revision: u32,
@@ -161,6 +189,8 @@ fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
@@ -175,8 +205,56 @@ fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
         }
     }
 
-    // Protected DACL: Owner Full Control + SYSTEM Full Control + Builtin Admins Full Control (no Users/Everyone).
-    let sddl = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+    fn current_user_sid_string() -> Option<String> {
+        unsafe {
+            let mut token: *mut c_void = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            );
+            let _ = CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let tu = &*(buf.as_ptr().cast::<TokenUser>());
+            if tu.user.sid.is_null() {
+                return None;
+            }
+            let mut raw_str: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(tu.user.sid, &mut raw_str) == 0 || raw_str.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *raw_str.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(raw_str, len));
+            let _ = LocalFree(raw_str.cast::<c_void>());
+            Some(s)
+        }
+    }
+
+    // Protected DACL: Owner + Current User SID + SYSTEM + Builtin Admins Full Control (no Users/Everyone).
+    let sddl = if let Some(sid) = current_user_sid_string() {
+        format!("D:P(A;;FA;;;OW)(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)")
+    } else {
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)".to_string()
+    };
     let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let ok = unsafe {
@@ -443,12 +521,28 @@ fn is_allowed_cors_origin(origin: &str) -> bool {
     if origin.contains(['\r', '\n']) {
         return false;
     }
-    origin.starts_with("chrome-extension://")
-        || origin.starts_with("extension://")
-        || origin.starts_with("moz-extension://")
-        || origin.starts_with("safari-extension://")
-        || origin.starts_with("http://127.0.0.1")
-        || origin.starts_with("http://localhost")
+    let lower = origin.trim().to_ascii_lowercase();
+    if lower.starts_with("chrome-extension://")
+        || lower.starts_with("extension://")
+        || lower.starts_with("moz-extension://")
+        || lower.starts_with("safari-extension://")
+    {
+        return true;
+    }
+    let rest = if let Some(r) = lower.strip_prefix("http://127.0.0.1") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://localhost") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(port) = rest.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 async fn write_response(
@@ -747,6 +841,36 @@ async fn handle_add_domain(
     let zapret_dir = state.zapret_dir.clone();
     let pipe = state.pipe_name.clone();
     let domain = parsed.domain;
+    if list_filename == "list-general-user.txt" {
+        match normalize_user_domain(&domain) {
+            Ok(norm) if is_hard_protected_domain(&norm) => {
+                let payload = ErrorBody {
+                    ok: false,
+                    error: "Банк/Гос LOCK: защищённый домен нельзя направлять в обход DPI"
+                        .to_string(),
+                };
+                let _ = tokio::time::timeout(
+                    IO_TIMEOUT,
+                    write_json(stream, 403, "Forbidden", req, &[], &payload),
+                )
+                .await;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let payload = ErrorBody {
+                    ok: false,
+                    error: format!("{err:#}"),
+                };
+                let _ = tokio::time::timeout(
+                    IO_TIMEOUT,
+                    write_json(stream, 400, "Bad Request", req, &[], &payload),
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
     let res = tokio::task::spawn_blocking(move || {
         append_domain_and_reload(&zapret_dir, list_filename, &domain, pipe.as_deref())
     })

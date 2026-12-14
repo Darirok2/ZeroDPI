@@ -255,6 +255,7 @@ fun <T> SegmentedControl(
     labelOf: (T) -> String,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    enabledOf: (T) -> Boolean = { true },
 ) {
     Row(
         modifier = modifier
@@ -266,6 +267,7 @@ fun <T> SegmentedControl(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         items.forEach { item ->
+            val enabled = enabledOf(item)
             val active = item == selected
             Box(
                 modifier = Modifier
@@ -273,7 +275,7 @@ fun <T> SegmentedControl(
                     .height(30.dp)
                     .clip(RoundedCornerShape(2.dp))
                     .background(if (active) ZeroDpiColors.Cta else Color.Transparent)
-                    .clickable { onSelect(item) },
+                    .clickable(enabled = enabled) { onSelect(item) },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -281,7 +283,11 @@ fun <T> SegmentedControl(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (active) Color.White else ZeroDpiColors.Muted,
+                    color = when {
+                        active -> Color.White
+                        !enabled -> ZeroDpiColors.Muted.copy(alpha = 0.45f)
+                        else -> ZeroDpiColors.Muted
+                    },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

@@ -225,7 +225,16 @@ pub async fn run_dns_proxy_with_transport(
                 }
             }
             recv_res = socket.recv_from(&mut recv_buf) => {
-                let (len, peer) = recv_res?;
+                let (len, peer) = match recv_res {
+                    Ok(v) => v,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ConnectionReset
+                            || e.raw_os_error() == Some(10054) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 let packet = recv_buf[..len].to_vec();
                 let socket_c = Arc::clone(&socket);
                 let config_c = Arc::clone(&config);

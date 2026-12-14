@@ -16,7 +16,11 @@
   - Гибридный автопилот-роутер `Direct / DPI / Личный VPN` (`Z-902`), локальный DoH (`Z-809`), разделение причин `needs_tunnel` vs `DnsError` / `MtuBlackhole` / `BrokenIpv6` / `WhitelistSuspected` (`Z-823`).
   - Синхронизация проверенных Ed25519-стратегий с `zerodpi.space` с обязательной локальной проверкой перед `ArcSwap` hot-swap (`Z-901`) и быстрым автооткатом при деградации (`Z-824`).
   - Безопасное самообновление (`Z-811`): Ed25519-подпись Hub для зеркал, `--github-fallback` принимает неподписанный SHA-256 только напрямую с `github.com/Darirok2/ZeroDPI`.
-- **Безопасные настройки по умолчанию и бренд:** opt-in телеметрия (`auto_report: false`, `isp_lookup: manual`), `discord_any_udp_port: false` для максимальной защиты пинга игр, единый векторный логотип `assets/brand/` (SVG, PNG, ICO), интеграция с **ZeroDPI-Hub v2.0.0** (`zerodpi.space`), упаковка GUI, трея, иконок и расширения браузера в `release.yml`.
+- **Безопасные настройки по умолчанию и бренд:** обезличенная телеметрия включена по умолчанию в `config.example.yaml` (`auto_report: true`, `isp_lookup: "auto"`, отключается в UI/конфиге без передачи приватных и пользовательских доменов), `discord_any_udp_port: false` для максимальной защиты пинга игр, единый векторный логотип `assets/brand/` (SVG, PNG, ICO), интеграция с **ZeroDPI-Hub v2.0.0** (`zerodpi.space`), упаковка GUI, трея, иконок и расширения браузера в `release.yml`.
+- **Предрелизное усиление и HTTPS-подписки VPN:**
+  - Полная поддержка HTTPS-подписок VPN (`https://...`, base64/plaintext/sing-box JSON, `Trojan`, `Hysteria2`, `VLESS`, `SS`, `SOCKS5`, `WireGuard`) с защитой от SSRF, выбором узла и автообновлением в Desktop GUI и Android.
+  - Исправлен жизненный цикл трея Windows (`WM_CLOSE` / `TaskbarCreated` / owner-only `tray-bridge.token` SID ACL), non-admin автозапуск трея из elevated GUI, строгий Exact-Port CORS, idle-shutdown таймаут, non-blocking `spawn_blocking` IPC и гонка `probe_gen` отмены подбора.
+  - Усилен Windows Setup (`--no-elevate`, wait-for-stop службы, очистка иконок браузерного расширения при удалении), Android (`exclude_package` + `hijack-dns` в Happ, сериализованный runtime `ZeroDpiProxyService`), полнодуплексный `MTProto WS` + `SYN+ACK` ISN tracking, `zerodpi-linux` prerouting ACK/RSTshield и `ZeroDPI-Hub` (`SIGTERM`, 24h prune, `--config` без токена в `ps`, `/download/cli-portable` и метаданные ассетов).
 
 ## [0.4.2] — 2026-12-11
 ### Исправлено

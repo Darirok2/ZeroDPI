@@ -15,7 +15,7 @@ pub const WHITELIST_VPN_WARNING: &str = "Подозрение на белые с
 /// Domestic top-level domains always routed `Direct`.
 pub const DIRECT_DOMESTIC_TLDS: &[&str] = &["ru", "su", "xn--p1ai"];
 
-/// Telegram domains routed to `TgWsProxy` when configured.
+/// Telegram web/download domains (kept on `DpiBypass` / `PersonalVpn` rather than MTProto `TgWsProxy`).
 pub const TELEGRAM_DOMAINS: &[&str] = &[
     "telegram.org",
     "t.me",
@@ -75,7 +75,7 @@ impl RouterPolicyConfig {
     ///
     /// 1. `Direct`: loopback/RFC1918/link-local IPs, `.ru`/`.su`/`.xn--p1ai` (`.рф`),
     ///    `zerodpi_engine::is_hard_protected_domain`, and `extra_direct_suffixes`.
-    /// 2. `TgWsProxy`: Telegram hosts and DC IPs when `tg_ws_socks_addr` is configured.
+    /// 2. `TgWsProxy`: known Telegram DC IPs (`TELEGRAM_IP_CIDRS`) when `tg_ws_socks_addr` is configured.
     /// 3. `PersonalVpn`: confirmed `vpn_hosts` (exact or subdomain suffix match).
     /// 4. `DpiBypass`: all remaining hosts (routed directly through the host ZeroDPI engine).
     pub fn classify_host(&self, host: &str, port: u16) -> RouteClassification {
@@ -131,7 +131,8 @@ impl RouterPolicyConfig {
             }
         }
 
-        // Priority 2: TgWsProxy (Telegram domains + known DC IPs when tg_ws_socks_addr is set).
+        // Priority 2: TgWsProxy (Telegram DC IPs when tg_ws_socks_addr is configured;
+        // web domains such as telegram.org/t.me/kws*.web.telegram.org stay on DpiBypass/PersonalVpn).
         if self.tg_ws_socks_addr.is_some() && is_telegram_target(&normalized) {
             return RouteClassification {
                 decision: RouteDecision::TgWsProxy,
@@ -325,15 +326,16 @@ pub(crate) fn domain_matches_suffix(host: &str, suffix: &str) -> bool {
             && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
 }
 
-/// Returns `true` if `host` is a Telegram domain or a known Telegram DC IP.
+/// Returns `true` if `host` is a known Telegram MTProto data-center IP (`TELEGRAM_IP_CIDRS`).
+///
+/// Web domains (`telegram.org`, `web.telegram.org`, `t.me`, etc.) intentionally stay on
+/// `DpiBypass` / `PersonalVpn` so `kws*.web.telegram.org` never routes back into `tg-ws`.
 pub fn is_telegram_target(host: &str) -> bool {
     let normalized = normalize_host(host);
     if let Ok(ip) = normalized.parse::<IpAddr>() {
         return is_telegram_dc_ip(ip);
     }
-    TELEGRAM_DOMAINS
-        .iter()
-        .any(|d| domain_matches_suffix(&normalized, d))
+    false
 }
 
 /// Returns `true` if `ip` belongs to known Telegram MTProto data-center ranges.

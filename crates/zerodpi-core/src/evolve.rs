@@ -301,9 +301,8 @@ fn eval_tcp_tls_verdict(bp: Option<&BranchPolicy>, host: &str) -> ProbeVerdict {
         b.fooling.iter().any(|f| *f != FoolingMode::None) || b.ttl.is_some() || b.autottl.is_some();
 
     if host.contains("youtube") || host.contains("googlevideo") {
-        // Simulates harder TSPU on YouTube TLS 1.3: requires split + (fooling or TlsRecordSplit or Multidisorder+seqovl)
-        let strong = b.actions.contains(&DesyncAction::TlsRecordSplit)
-            || b.actions.contains(&DesyncAction::Hostfakesplit)
+        // Simulates harder TSPU on YouTube TLS 1.3: requires split + (fooling or Multidisorder+seqovl)
+        let strong = b.actions.contains(&DesyncAction::Hostfakesplit)
             || (has_split && has_fooling)
             || (b.actions.contains(&DesyncAction::Multidisorder) && b.seqovl.unwrap_or(0) > 0);
         if strong {
@@ -329,7 +328,7 @@ fn eval_h2_bulk_verdict(bp: Option<&BranchPolicy>, bulk_64kb: bool, host: &str) 
     if !bulk_64kb {
         return ProbeVerdict::Ok;
     }
-    // Against 16KB freeze: Wssize / YoutubeWs / StreamThrottleBypass / InboundRstShield / Hostfakesplit+Fake / TlsRecordSplit / Multisplit+seqovl
+    // Against 16KB freeze: Wssize / YoutubeWs / StreamThrottleBypass / InboundRstShield / Hostfakesplit+Fake / Multisplit+seqovl
     let defeats_16kb = b.actions.iter().any(|a| {
         matches!(
             a,
@@ -337,7 +336,6 @@ fn eval_h2_bulk_verdict(bp: Option<&BranchPolicy>, bulk_64kb: bool, host: &str) 
                 | DesyncAction::YoutubeWs { .. }
                 | DesyncAction::StreamThrottleBypass { .. }
                 | DesyncAction::InboundRstShield
-                | DesyncAction::TlsRecordSplit
                 | DesyncAction::Hostfakesplit
         )
     }) || (b.actions.contains(&DesyncAction::Fake)
@@ -532,7 +530,7 @@ fn synthesize_fingerprint_seeds(base: &StrategyGenome, fp: &DpiFingerprint) -> V
         for b in &mut split_only.branches {
             if is_tcp_desync_branch(b.branch) {
                 b.enabled = true;
-                b.actions = vec![DesyncAction::Multisplit, DesyncAction::TlsRecordSplit];
+                b.actions = vec![DesyncAction::Multisplit];
                 if fp.resets_on_16kb {
                     b.actions.push(DesyncAction::InboundRstShield);
                     b.actions.push(DesyncAction::Wssize {
@@ -629,11 +627,14 @@ fn synthesize_fingerprint_seeds(base: &StrategyGenome, fp: &DpiFingerprint) -> V
 fn synthesize_native_presets(base: &StrategyGenome) -> Vec<StrategyGenome> {
     let mut v1 = base.clone();
     v1.id = "zerodpi-native-shield".into();
-    v1.name = "ZeroDPI (TlsRec+Wssize+RstShield)".into();
+    v1.name = "ZeroDPI (Multisplit+Wssize+RstShield)".into();
     for b in &mut v1.branches {
         if b.branch == BranchKind::TcpGoogle || b.branch == BranchKind::TcpGeneral443 {
-            if !b.actions.contains(&DesyncAction::TlsRecordSplit) {
-                b.actions.push(DesyncAction::TlsRecordSplit);
+            if !b.actions.contains(&DesyncAction::Multisplit)
+                && !b.actions.contains(&DesyncAction::Multidisorder)
+                && !b.actions.contains(&DesyncAction::Hostfakesplit)
+            {
+                b.actions.push(DesyncAction::Multisplit);
             }
             if !b.actions.contains(&DesyncAction::InboundRstShield) {
                 b.actions.push(DesyncAction::InboundRstShield);
@@ -775,7 +776,28 @@ fn mutate_branch(
     rng: &mut Rng64,
     fingerprint: Option<&DpiFingerprint>,
 ) {
-    if bp.branch == BranchKind::UdpQuic || bp.branch == BranchKind::UdpDiscordVoice {
+    if bp.branch == BranchKind::UdpDiscordVoice {
+        bp.ttl = None;
+        bp.autottl = None;
+        match rng.gen_range(2) {
+            0 => bp.repeats = [3, 4, 6, 8, 11][rng.gen_range(5)],
+            _ => {
+                let voice_bins: Vec<&String> = payloads
+                    .iter()
+                    .filter(|p| {
+                        (*p == "ACTIVE_DISCORD_UDP.bin" || p.starts_with("stun"))
+                            && bin_exists(bin_dir, p)
+                    })
+                    .collect();
+                if !voice_bins.is_empty() {
+                    bp.fake_payload = Some(voice_bins[rng.gen_range(voice_bins.len())].clone());
+                }
+            }
+        }
+        return;
+    }
+
+    if bp.branch == BranchKind::UdpQuic {
         match rng.gen_range(3) {
             0 => bp.repeats = [3, 4, 6, 8, 11][rng.gen_range(5)],
             1 => {
@@ -810,10 +832,10 @@ fn mutate_branch(
                 if f.client_split_passes {
                     let split_choices = [
                         vec![DesyncAction::Multisplit],
-                        vec![DesyncAction::Multisplit, DesyncAction::TlsRecordSplit],
-                        vec![DesyncAction::Multidisorder, DesyncAction::TlsRecordSplit],
+                        vec![DesyncAction::Multidisorder],
                         vec![DesyncAction::Hostfakesplit],
                         vec![DesyncAction::Fake, DesyncAction::Multisplit],
+                        vec![DesyncAction::Fake, DesyncAction::Multidisorder],
                     ];
                     split_choices[rng.gen_range(split_choices.len())].clone()
                 } else {
@@ -831,8 +853,8 @@ fn mutate_branch(
                     vec![DesyncAction::Fake, DesyncAction::Multidisorder],
                     vec![DesyncAction::Fake, DesyncAction::Multisplit],
                     vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
-                    vec![DesyncAction::Hostfakesplit, DesyncAction::TlsRecordSplit],
-                    vec![DesyncAction::Multidisorder, DesyncAction::TlsRecordSplit],
+                    vec![DesyncAction::Hostfakesplit],
+                    vec![DesyncAction::Multidisorder],
                 ];
                 choices[rng.gen_range(choices.len())].clone()
             };

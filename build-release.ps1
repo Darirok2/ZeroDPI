@@ -1,6 +1,7 @@
 param(
     [string]$Version = "v1.0.0",
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$AllowMissingWinDivert
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,7 +18,13 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $distRoot = Join-Path $PSScriptRoot "dist"
 $portableDir = Join-Path $distRoot "ZeroDPI"
+if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
 New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+
+$hasWinDivert = (Test-Path "bin\WinDivert.dll") -and (Test-Path "bin\WinDivert64.sys")
+if (-not $hasWinDivert -and -not $AllowMissingWinDivert) {
+    throw "Missing bin\WinDivert.dll or bin\WinDivert64.sys (pass -AllowMissingWinDivert to bypass in dev)"
+}
 
 Copy-Item "target\release\zerodpi.exe" (Join-Path $portableDir "zerodpi.exe") -Force
 Copy-Item "target\release\zerodpi-gui.exe" (Join-Path $portableDir "zerodpi-gui.exe") -Force
@@ -32,7 +39,7 @@ Copy-Item "targets.yaml" (Join-Path $portableDir "targets.yaml") -Force
 Copy-Item "hub.txt" (Join-Path $portableDir "hub.txt") -Force
 Copy-Item "config.example.yaml" (Join-Path $portableDir "config.yaml") -Force
 
-if ((Test-Path "bin\WinDivert.dll") -and (Test-Path "bin\WinDivert64.sys")) {
+if ($hasWinDivert) {
     New-Item -ItemType Directory -Force -Path (Join-Path $portableDir "bin") | Out-Null
     Copy-Item "bin\WinDivert.dll" (Join-Path $portableDir "bin\WinDivert.dll") -Force
     Copy-Item "bin\WinDivert64.sys" (Join-Path $portableDir "bin\WinDivert64.sys") -Force
@@ -43,6 +50,7 @@ $portableZip = Join-Path $distRoot "ZeroDPI-$Version-win64-portable.zip"
 Compress-Archive -Path $portableDir -DestinationPath $portableZip -Force
 
 $cliDir = Join-Path $distRoot "ZeroDPI-CLI"
+if (Test-Path $cliDir) { Remove-Item -Recurse -Force $cliDir }
 New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
 Copy-Item "target\release\zerodpi.exe" (Join-Path $cliDir "zerodpi.exe") -Force
 Copy-Item "ZeroDPI.bat" (Join-Path $cliDir "ZeroDPI.bat") -Force
@@ -51,7 +59,7 @@ Copy-Item "CHANGELOG.md" (Join-Path $cliDir "CHANGELOG.md") -Force
 Copy-Item "targets.yaml" (Join-Path $cliDir "targets.yaml") -Force
 Copy-Item "hub.txt" (Join-Path $cliDir "hub.txt") -Force
 Copy-Item "config.example.yaml" (Join-Path $cliDir "config.yaml") -Force
-if ((Test-Path "bin\WinDivert.dll") -and (Test-Path "bin\WinDivert64.sys")) {
+if ($hasWinDivert) {
     New-Item -ItemType Directory -Force -Path (Join-Path $cliDir "bin") | Out-Null
     Copy-Item "bin\WinDivert.dll" (Join-Path $cliDir "bin\WinDivert.dll") -Force
     Copy-Item "bin\WinDivert64.sys" (Join-Path $cliDir "bin\WinDivert64.sys") -Force
@@ -82,7 +90,7 @@ $hashes = @($setupExe, $portableZip, $cliZip, $standaloneExe) | ForEach-Object {
     $name = Split-Path $_ -Leaf
     "$h  $name"
 }
-Set-Content -Path $sumsPath -Value $hashes -Encoding UTF8
+[System.IO.File]::WriteAllLines($sumsPath, [string[]]$hashes, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "Release artifacts ready in ${distRoot}:" -ForegroundColor Green
 Get-Item $setupExe, $portableZip, $cliZip, $standaloneExe, $sumsPath | Select-Object Name, Length | Format-Table -AutoSize

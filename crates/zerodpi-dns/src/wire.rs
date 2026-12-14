@@ -279,10 +279,8 @@ pub fn strip_https_rrs_from_response(resp: &[u8]) -> Vec<u8> {
     }
 
     let orig_flags = u16::from_be_bytes([resp[2], resp[3]]);
-    let clean_flags = DNS_FLAG_QR
-        | (orig_flags & DNS_FLAG_OPCODE_MASK)
-        | (orig_flags & DNS_FLAG_RD)
-        | DNS_FLAG_RA;
+    // Preserve AD (0x0020), CD (0x0010), RCODE (0x000F), AA (0x0400), OPCODE, and RD while clearing TC (0x0200).
+    let clean_flags = (orig_flags & !0x0200) | DNS_FLAG_QR | DNS_FLAG_RA;
 
     if type65_count == answers.len() {
         let mut out = Vec::with_capacity(questions_end);
@@ -311,7 +309,8 @@ pub fn strip_https_rrs_from_response(resp: &[u8]) -> Vec<u8> {
         // Copy TYPE, CLASS, TTL (8 bytes)
         out.extend_from_slice(&resp[rr.fixed_header_offset..rr.fixed_header_offset + 8]);
 
-        // Decompress domain-name RDATA for NS (2), CNAME (5), PTR (12) so offsets stay valid.
+        // Decompress domain-name RDATA for NS (2), CNAME (5), PTR (12), MX (15), SRV (33), SOA (6)
+        // so offsets stay valid after header/Type-65 stripping.
         if matches!(rr.rtype, 2 | 5 | 12)
             && let Ok((target, _)) = parse_dns_name(resp, rr.rdata_offset)
         {
@@ -319,6 +318,42 @@ pub fn strip_https_rrs_from_response(resp: &[u8]) -> Vec<u8> {
             let rdlen = encoded.len() as u16;
             out.extend_from_slice(&rdlen.to_be_bytes());
             out.extend_from_slice(&encoded);
+            continue;
+        }
+        if rr.rtype == 15
+            && rr.rdata_len > 2
+            && let Ok((exch, _)) = parse_dns_name(resp, rr.rdata_offset + 2)
+        {
+            let encoded = encode_dns_name(&exch);
+            let rdlen = (2 + encoded.len()) as u16;
+            out.extend_from_slice(&rdlen.to_be_bytes());
+            out.extend_from_slice(&resp[rr.rdata_offset..rr.rdata_offset + 2]);
+            out.extend_from_slice(&encoded);
+            continue;
+        }
+        if rr.rtype == 33
+            && rr.rdata_len > 6
+            && let Ok((target, _)) = parse_dns_name(resp, rr.rdata_offset + 6)
+        {
+            let encoded = encode_dns_name(&target);
+            let rdlen = (6 + encoded.len()) as u16;
+            out.extend_from_slice(&rdlen.to_be_bytes());
+            out.extend_from_slice(&resp[rr.rdata_offset..rr.rdata_offset + 6]);
+            out.extend_from_slice(&encoded);
+            continue;
+        }
+        if rr.rtype == 6
+            && let Ok((mname, after_m)) = parse_dns_name(resp, rr.rdata_offset)
+            && let Ok((rname, after_r)) = parse_dns_name(resp, after_m)
+            && after_r + 20 <= rr.end_offset
+        {
+            let em = encode_dns_name(&mname);
+            let er = encode_dns_name(&rname);
+            let rdlen = (em.len() + er.len() + 20) as u16;
+            out.extend_from_slice(&rdlen.to_be_bytes());
+            out.extend_from_slice(&em);
+            out.extend_from_slice(&er);
+            out.extend_from_slice(&resp[after_r..after_r + 20]);
             continue;
         }
 

@@ -6,6 +6,10 @@ on:
       - '**'
     paths:
       - 'crates/zerodpi-mobile/**'
+      - 'crates/zerodpi-engine/**'
+      - 'crates/zerodpi-core/**'
+      - 'crates/zerodpi-router/**'
+      - 'crates/zerodpi-tgproxy/**'
       - 'android/**'
       - '.github/workflows/android-build.yml'
   workflow_dispatch:

@@ -1041,7 +1041,12 @@ pub fn extract_googlevideo_hosts_from_html(html: &str, max_hosts: usize) -> Vec<
         {
             hosts.push(host.to_ascii_lowercase());
         }
-        search_from = host_start + host_len.max(1);
+        let step = if host_len > 0 {
+            host_len
+        } else {
+            rest.chars().next().map_or(1, char::len_utf8)
+        };
+        search_from = host_start + step;
         if search_from >= normalized.len() {
             break;
         }
@@ -1144,5 +1149,12 @@ mod tests {
         assert!(is_no_body_http_status(304));
         assert!(!is_no_body_http_status(200));
         assert!(!is_no_body_http_status(404));
+    }
+
+    #[test]
+    fn extract_googlevideo_handles_multibyte_utf8_and_replacement_chars() {
+        let html = "тест https://\u{FFFD}.googlevideo.com https://кириллица.googlevideo.com https://rr1---sn-test.googlevideo.com/videoplayback";
+        let hosts = super::extract_googlevideo_hosts_from_html(html, 4);
+        assert_eq!(hosts, vec!["rr1---sn-test.googlevideo.com"]);
     }
 }

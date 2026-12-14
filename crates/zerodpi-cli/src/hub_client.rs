@@ -150,7 +150,7 @@ pub fn resolve_hub_url_with_cfg(override_url: Option<&str>, cfg_url: Option<&str
             }
         }
     }
-    "http://127.0.0.1:8080".to_string()
+    "https://zerodpi.space".to_string()
 }
 
 const PUBLIC_PROBE_SUFFIXES: &[&str] = &[
@@ -287,6 +287,15 @@ pub async fn run_hub_top(
     Ok(())
 }
 
+async fn solve_pow_bounded(challenge: String, difficulty_bits: u8) -> Result<u64> {
+    if difficulty_bits > 24 {
+        bail!("Hub PoW difficulty_bits={difficulty_bits} exceeds safety cap 24");
+    }
+    tokio::task::spawn_blocking(move || solve_pow_nonce(&challenge, difficulty_bits))
+        .await
+        .context("PoW solver task panicked")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_hub_submit(
     genome: &StrategyGenome,
@@ -317,7 +326,7 @@ pub async fn run_hub_submit(
         bail!("Failed to get PoW challenge from Hub (HTTP {st_ch})");
     }
     let ch: HubChallenge = serde_json::from_slice(&ch_body)?;
-    let nonce = solve_pow_nonce(&ch.challenge, ch.difficulty_bits);
+    let nonce = solve_pow_bounded(ch.challenge.clone(), ch.difficulty_bits).await?;
 
     let payload = HubSubmitBody {
         share_code: &share_code,
@@ -436,7 +445,7 @@ pub async fn upload_scan_diagnostic(
         bail!("Hub challenge returned HTTP {st_ch}");
     }
     let ch: HubChallenge = serde_json::from_slice(&ch_body)?;
-    let nonce = solve_pow_nonce(&ch.challenge, ch.difficulty_bits);
+    let nonce = solve_pow_bounded(ch.challenge.clone(), ch.difficulty_bits).await?;
 
     let payload = HubDiagnosticBody {
         source,
@@ -570,8 +579,8 @@ pub async fn maybe_auto_report_evolution_winner(
             )
             .await
             && let Ok(ch) = serde_json::from_slice::<HubChallenge>(&ch_body)
+            && let Ok(nonce) = solve_pow_bounded(ch.challenge.clone(), ch.difficulty_bits).await
         {
-            let nonce = solve_pow_nonce(&ch.challenge, ch.difficulty_bits);
             let payload = HubSubmitBody {
                 share_code: &share_code,
                 asn: &asn,
@@ -588,22 +597,39 @@ pub async fn maybe_auto_report_evolution_winner(
                 pow_challenge: &ch.challenge,
                 pow_nonce: nonce,
             };
-            if let Ok(bytes) = serde_json::to_vec(&payload)
-                && let Ok((201, _, _)) = hub_http_with_timeout(
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                match hub_http_with_timeout(
                     &format!("{base}/api/submit"),
                     "POST",
                     Some(&bytes),
                     Duration::from_secs(4),
                 )
                 .await
-            {
-                let h12: String = hash_full.chars().take(12).collect();
-                audit.info(
-                    "hub_auto",
-                    &format!("strategy_submitted hash={h12} asn={asn}"),
-                );
-                if !quiet {
-                    println!("[Hub] Лучшая стратегия ({h12}) отправлена в рейтинг для {asn}");
+                {
+                    Ok((201, _, _)) => {
+                        let h12: String = hash_full.chars().take(12).collect();
+                        audit.info(
+                            "hub_auto",
+                            &format!("strategy_submitted hash={h12} asn={asn}"),
+                        );
+                        if !quiet {
+                            println!(
+                                "[Hub] Лучшая стратегия ({h12}) отправлена в рейтинг для {asn}"
+                            );
+                        }
+                    }
+                    Ok((st, _, body)) => {
+                        audit.warn(
+                            "hub_auto",
+                            &format!(
+                                "strategy_submit_rejected status={st} body={}",
+                                String::from_utf8_lossy(&body)
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        audit.warn("hub_auto", &format!("strategy_submit_failed err={err:#}"));
+                    }
                 }
             }
         }
@@ -817,10 +843,12 @@ fn verify_hub_top_with_pubkey(
     now_unix: i64,
     trusted_pub_hex: &str,
 ) -> Result<()> {
-    if let (Some(sig_v2), Some(ts_str)) = (
-        find_header(headers, "X-ZeroDPI-Sig-V2"),
-        find_header(headers, "X-ZeroDPI-Timestamp"),
-    ) {
+    if !nonce.is_empty() {
+        let sig_v2 = find_header(headers, "X-ZeroDPI-Sig-V2").context(
+            "Hub response rejected: X-ZeroDPI-Sig-V2 required when nonce was sent (downgrade blocked)",
+        )?;
+        let ts_str = find_header(headers, "X-ZeroDPI-Timestamp")
+            .context("Hub response rejected: X-ZeroDPI-Timestamp required when nonce was sent")?;
         let ts_unix = ts_str
             .trim()
             .parse::<i64>()
@@ -948,10 +976,26 @@ pub(crate) async fn http_request_bytes(
     nonce: Option<&str>,
 ) -> Result<(u16, String, Vec<u8>)> {
     let (is_https, host, port, path) = parse_http_url(url)?;
-    let addr_str = format!("{host}:{port}");
+    let addr_str = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let is_default_port = (is_https && port == 443) || (!is_https && port == 80);
+    let host_header = if host.contains(':') {
+        if is_default_port {
+            format!("[{host}]")
+        } else {
+            format!("[{host}]:{port}")
+        }
+    } else if is_default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
     let payload_len = body.map_or(0, |b| b.len());
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ZeroDPI/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: ZeroDPI/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         env!("CARGO_PKG_VERSION")
     );
     if let Some(n) = nonce {
@@ -1065,9 +1109,24 @@ pub(crate) fn parse_http_url(url: &str) -> Result<(bool, String, u16, String)> {
         Some((a, p)) => (a, format!("/{p}")),
         None => (rest, "/".to_string()),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') => (h.to_string(), p.parse::<u16>()?),
-        _ => (authority.to_string(), if is_https { 443 } else { 80 }),
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, rest_after_close)) = after_open.split_once(']') else {
+            bail!("invalid bracketed IPv6 authority '{authority}' in Hub URL");
+        };
+        let port = if rest_after_close.is_empty() {
+            default_port
+        } else if let Some(p_str) = rest_after_close.strip_prefix(':') {
+            p_str.parse::<u16>()?
+        } else {
+            bail!("invalid port suffix after IPv6 literal in '{authority}'");
+        };
+        (ipv6_host.to_string(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>()?),
+            None => (authority.to_string(), default_port),
+        }
     };
     if !is_https && !is_loopback_host(&host) {
         bail!("refusing plaintext http:// for non-loopback Hub host '{host}'; use https://");
@@ -1197,7 +1256,24 @@ mod tests {
         assert!(parse_http_url("https://zerodpi.space/api/top").is_ok());
         assert!(parse_http_url("http://127.0.0.1:8080/api/top").is_ok());
         assert!(parse_http_url("http://localhost:8080/api/top").is_ok());
+        assert_eq!(
+            parse_http_url("http://[::1]:8080/api/top").unwrap(),
+            (false, "::1".to_string(), 8080, "/api/top".to_string())
+        );
         assert!(parse_http_url("http://zerodpi.space/api/top").is_err());
+
+        // Nonce supplied with only V1 signature (V2->V1 downgrade attempt) must be rejected
+        assert!(
+            verify_hub_top_with_pubkey(
+                "/api/top?limit=5",
+                "nonce",
+                "HTTP/1.1 200 OK\r\nX-ZeroDPI-Signature: deadbeef\r\n",
+                b"[]",
+                1_700_000_000,
+                zerodpi_engine::OFFICIAL_HUB_PUBKEY_HEX,
+            )
+            .is_err()
+        );
 
         let hdrs_bad_ts =
             "HTTP/1.1 200 OK\r\nX-ZeroDPI-Sig-V2: 00\r\nX-ZeroDPI-Timestamp: not_a_num\r\n";

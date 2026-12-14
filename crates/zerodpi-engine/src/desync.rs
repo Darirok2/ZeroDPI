@@ -1,6 +1,5 @@
 //! Core packet desync pipeline: outbound TLS/HTTP/QUIC evasion + inbound SYN-ACK wssize & Fake-RST Shield.
 
-use std::borrow::Cow;
 use std::net::IpAddr;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
@@ -29,7 +28,7 @@ use crate::matcher::MatchDecision;
 use crate::packet::{
     IPPROTO_TCP, IPPROTO_UDP, ParsedPacket, TCP_ACK, TCP_FIN, TCP_PSH, TcpCraftOpts,
     build_tcp_packet, build_udp_packet, clamp_tcp_window, clamp_tcp_window_and_scale,
-    craft_fake_host_slice, split_tls_into_two_records,
+    craft_fake_host_slice, recalc_ipv4_checksum, recalc_udp_checksum,
 };
 use crate::parser::http::{HttpRequestInfo, parse_http_request};
 use crate::parser::quic::parse_quic_initial_sni;
@@ -267,8 +266,19 @@ fn process_packet_inner(
     }
 
     match parsed.l4_proto {
-        IPPROTO_TCP => handle_outbound_tcp(raw, &parsed, now_ms, conntrack, policy, stats, reflex),
-        IPPROTO_UDP => handle_outbound_udp(raw, &parsed, policy, stats, process_role),
+        IPPROTO_TCP => handle_outbound_tcp(
+            raw,
+            &parsed,
+            now_ms,
+            conntrack,
+            policy,
+            stats,
+            process_role,
+            reflex,
+        ),
+        IPPROTO_UDP => {
+            handle_outbound_udp(raw, &parsed, now_ms, conntrack, policy, stats, process_role)
+        }
         _ => {
             stats.packets_passed += 1;
             PacketAction::Pass
@@ -310,7 +320,12 @@ fn handle_inbound(
     }
 
     let is_excluded_ip = is_ip_excluded_in_policy(parsed.src_ip, policy);
-    let ip_included = is_ip_included_in_policy(parsed.src_ip, policy);
+    let learned_branch = if is_excluded_ip {
+        None
+    } else {
+        conntrack.lookup_included_ip(parsed.src_ip, now_ms)
+    };
+    let ip_included = is_ip_included_in_policy(parsed.src_ip, policy) || learned_branch.is_some();
     let payload = parsed.payload(raw);
 
     let key = parsed.flow_key(false);
@@ -326,7 +341,8 @@ fn handle_inbound(
     if parsed.is_syn_ack() {
         entry.synack_ttl = Some(parsed.ttl);
         entry.synack_ipid = Some(parsed.ip_id);
-        let yt_ws = match entry.cached_branch {
+        entry.server_isn = Some(parsed.seq.wrapping_add(1));
+        let yt_ws = match entry.cached_branch.or(learned_branch) {
             Some(bk) => policy.branches.get(&bk).and_then(|b| b.youtube_ws),
             None => policy.any_youtube_ws,
         };
@@ -379,23 +395,35 @@ fn handle_inbound(
         && entry.observed_host.is_some()
     {
         let reason_opt = if parsed.is_rst() {
-            if entry.is_in_16kb_freeze_window() {
+            let eff_inbound = entry.effective_inbound_bytes(Some(parsed.seq));
+            if eff_inbound > entry.inbound_bytes {
+                entry.inbound_bytes = eff_inbound;
+            }
+            if entry.is_in_16kb_freeze_window_at(Some(parsed.seq)) {
                 Some(ReflexReason::FreezeAt16Kb)
             } else if let Some(synack_ttl) = entry.synack_ttl
                 && is_likely_spoofed_rst(synack_ttl, parsed.ttl, policy.rst_ttl_threshold)
             {
                 Some(ReflexReason::SpoofedTtlRst)
-            } else if entry.inbound_bytes < 12_000
+            } else if eff_inbound == 0
                 && entry
                     .client_hello_ms
-                    .is_none_or(|ch_ms| now_ms.saturating_sub(ch_ms) <= 10_000)
+                    .is_some_and(|ch_ms| now_ms.saturating_sub(ch_ms) <= 2_500)
             {
                 Some(ReflexReason::EarlyRst)
             } else {
                 None
             }
-        } else if (parsed.tcp_flags & TCP_FIN) != 0 && entry.is_in_16kb_freeze_window() {
-            Some(ReflexReason::FreezeAt16Kb)
+        } else if (parsed.tcp_flags & TCP_FIN) != 0 {
+            let eff_inbound = entry.effective_inbound_bytes(Some(parsed.seq));
+            if eff_inbound > entry.inbound_bytes {
+                entry.inbound_bytes = eff_inbound;
+            }
+            if entry.is_in_16kb_freeze_window_at(Some(parsed.seq)) {
+                Some(ReflexReason::FreezeAt16Kb)
+            } else {
+                None
+            }
         } else if entry.inbound_bytes <= 512 && is_fatal_tls_alert(payload) {
             Some(ReflexReason::TlsAlertAfterHello)
         } else {
@@ -453,6 +481,7 @@ fn select_reflex_branch(dst_port: u16, policy: &CompiledPolicy) -> Option<Branch
     .find(|&bk| policy.branches.contains_key(&bk))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_outbound_tcp(
     raw: &[u8],
     parsed: &ParsedPacket,
@@ -460,14 +489,23 @@ fn handle_outbound_tcp(
     conntrack: &mut ConntrackState,
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
+    process_role: Option<ProcessRole>,
     reflex: &mut LiveReflexTable,
 ) -> PacketAction {
     let payload = parsed.payload(raw);
     if payload.is_empty() {
+        let is_exc_ip = is_ip_excluded_in_policy(parsed.dst_ip, policy);
+        let learned_branch = if is_exc_ip {
+            None
+        } else {
+            conntrack.lookup_included_ip(parsed.dst_ip, now_ms)
+        };
+        let syndata_allowed = (!policy.general_matcher.include_ips.is_empty()
+            && policy.general_matcher.include_ips.matches_ip(parsed.dst_ip))
+            || learned_branch.is_some();
         if parsed.is_syn_only()
-            && !is_ip_excluded_in_policy(parsed.dst_ip, policy)
-            && (policy.general_matcher.include_ips.is_empty()
-                || policy.general_matcher.include_ips.matches_ip(parsed.dst_ip))
+            && !is_exc_ip
+            && syndata_allowed
             && let Some(branch) = policy.branches.get(&BranchKind::TcpGeneral443)
             && branch.policy.actions.contains(&DesyncAction::Syndata)
             && !branch.fake_payload_bytes.is_empty()
@@ -487,8 +525,8 @@ fn handle_outbound_tcp(
         }
         if (parsed.tcp_flags & TCP_ACK) != 0 && !parsed.is_rst() && !parsed.is_syn_only() {
             let key = parsed.flow_key(true);
-            let ip_included = !is_ip_excluded_in_policy(parsed.dst_ip, policy)
-                && is_ip_included_in_policy(parsed.dst_ip, policy);
+            let ip_included = !is_exc_ip
+                && (is_ip_included_in_policy(parsed.dst_ip, policy) || learned_branch.is_some());
             let entry_opt = if ip_included && policy.any_youtube_ws.is_some() {
                 Some(conntrack.get_or_insert(key, now_ms))
             } else {
@@ -500,9 +538,12 @@ fn handle_outbound_tcp(
                 let yt_ws = match entry.cached_decision {
                     Some(MatchDecision::Included) => entry
                         .cached_branch
+                        .or(learned_branch)
                         .and_then(|bk| policy.branches.get(&bk))
                         .and_then(|b| b.youtube_ws),
-                    None if ip_included => policy.any_youtube_ws,
+                    None if ip_included => learned_branch
+                        .and_then(|bk| policy.branches.get(&bk).and_then(|b| b.youtube_ws))
+                        .or(policy.any_youtube_ws),
                     _ => None,
                 };
                 if let Some((win, _scale, cutoff_pkts)) = yt_ws
@@ -580,6 +621,11 @@ fn handle_outbound_tcp(
         L7Metadata::None
     };
 
+    let raw_tls_sni = match &l7 {
+        L7Metadata::Tls(t) => Some(t.sni),
+        _ => None,
+    };
+
     if let Some(ref reasm_buf) = reasm_buf_opt
         && let L7Metadata::Tls(mut tls) = l7
     {
@@ -591,36 +637,49 @@ fn handle_outbound_tcp(
             tls.sni_ext_offset = tls.sni_ext_offset.saturating_sub(chunk_base);
             tls.sld_offset = tls.sld_offset.saturating_sub(chunk_base);
             tls.midsld_offset = tls.midsld_offset.saturating_sub(chunk_base);
+            l7 = L7Metadata::Tls(tls);
+        } else {
+            // Keep SNI name for matching/conntrack, but clear chunk-1 offsets so chunk-2 bytes aren't sliced with stale positions.
+            l7 = L7Metadata::None;
         }
-        l7 = L7Metadata::Tls(tls);
     }
 
     let host = match &l7 {
         L7Metadata::Tls(t) => Some(t.sni),
         L7Metadata::Http(h) => Some(h.host),
-        L7Metadata::None => None,
+        L7Metadata::None => raw_tls_sni,
     };
 
     if let Some(h) = host {
         let entry = conntrack.get_or_insert(key, now_ms);
-        entry.record_observed_host(h, matches!(l7, L7Metadata::Tls(_)), now_ms);
+        entry.record_observed_host(h, raw_tls_sni.is_some(), now_ms);
     }
 
     let (decision, branch_kind) = if let (Some(dec), Some(bk)) = (cached_decision, cached_branch) {
         (dec, bk)
     } else {
         let mut res = match_tcp_branch(parsed.dst_port, host, parsed.dst_ip, policy);
+        let is_excluded_target = is_ip_excluded_in_policy(parsed.dst_ip, policy)
+            || host.is_some_and(|h| policy.is_host_excluded(h) || is_hard_protected_domain(h));
+        if res.0 == MatchDecision::NoMatch
+            && !is_excluded_target
+            && process_role == Some(ProcessRole::Bypassed)
+            && let Some(rb) = select_reflex_branch(parsed.dst_port, policy)
+        {
+            res = (MatchDecision::Included, rb);
+        }
         if res.0 == MatchDecision::NoMatch
             && policy.reflex_enabled
             && let Some(h) = host
-            && !policy.is_host_excluded(h)
-            && !is_hard_protected_domain(h)
-            && !is_ip_excluded_in_policy(parsed.dst_ip, policy)
+            && !is_excluded_target
             && reflex.is_promoted(h, now_ms)
             && let Some(rb) = select_reflex_branch(parsed.dst_port, policy)
         {
             stats.reflex_hits += 1;
             res = (MatchDecision::Included, rb);
+        }
+        if res.0 == MatchDecision::Included && !is_ip_excluded_in_policy(parsed.dst_ip, policy) {
+            conntrack.record_included_ip(parsed.dst_ip, res.1, now_ms);
         }
         let entry = conntrack.get_or_insert(key, now_ms);
         entry.cached_decision = Some(res.0);
@@ -702,21 +761,6 @@ fn handle_outbound_tcp(
         return PacketAction::Pass;
     }
 
-    // Apply optional TLS record-level split first
-    let mut working_payload: Cow<'_, [u8]> = Cow::Borrowed(payload);
-    let mut active_l7 = l7;
-    if branch
-        .policy
-        .actions
-        .contains(&DesyncAction::TlsRecordSplit)
-        && let L7Metadata::Tls(ref tls) = active_l7
-        && reasm_buf_opt.is_none()
-        && let Some(split_recs) = split_tls_into_two_records(payload, tls.midsld_offset)
-    {
-        working_payload = Cow::Owned(split_recs);
-        active_l7 = L7Metadata::None;
-    }
-
     let mut used_subnet_autottl = false;
     let effective_synack_ttl = if let Some(t) = synack_ttl {
         Some(t)
@@ -734,8 +778,8 @@ fn handle_outbound_tcp(
     let mut out_packets = craft_tcp_desync_sequence(
         raw,
         parsed,
-        &working_payload,
-        &active_l7,
+        payload,
+        &l7,
         branch,
         effective_synack_ttl,
         is_continuation_chunk,
@@ -902,6 +946,10 @@ fn craft_tcp_desync_sequence(
         || bp.actions.contains(&DesyncAction::Fakeddisorder);
     let has_multisplit = bp.actions.contains(&DesyncAction::Multisplit)
         || bp.actions.contains(&DesyncAction::Multidisorder);
+    let has_tlsrec_fallback = !has_hostfake
+        && !has_fakedsplit
+        && !has_multisplit
+        && bp.actions.contains(&DesyncAction::TlsRecordSplit);
     let is_disorder = bp.actions.contains(&DesyncAction::Multidisorder)
         || bp.actions.contains(&DesyncAction::Fakeddisorder);
 
@@ -940,8 +988,24 @@ fn craft_tcp_desync_sequence(
         return out;
     }
 
-    if has_multisplit || has_fakedsplit {
-        let positions = resolve_split_positions(&bp.split_pos, l7, payload.len());
+    if has_multisplit || has_fakedsplit || has_tlsrec_fallback {
+        let fallback_positions = if has_tlsrec_fallback && bp.split_pos.is_empty() {
+            vec![SplitPos::MarkerOffset {
+                marker: "midsld".into(),
+                offset: 0,
+            }]
+        } else {
+            Vec::new()
+        };
+        let specs = if fallback_positions.is_empty() {
+            bp.split_pos.as_slice()
+        } else {
+            fallback_positions.as_slice()
+        };
+        let mut positions = resolve_split_positions(specs, l7, payload.len());
+        if has_tlsrec_fallback && positions.is_empty() && payload.len() > 2 {
+            positions.push(1);
+        }
         if !positions.is_empty() {
             let mut boundaries = Vec::with_capacity(positions.len() + 2);
             boundaries.push(0usize);
@@ -960,7 +1024,7 @@ fn craft_tcp_desync_sequence(
                 segs.reverse();
             }
 
-            for (idx, (seq_off, seg_bytes)) in segs.iter().enumerate() {
+            for (seq_off, seg_bytes) in segs.iter() {
                 if has_fakedsplit {
                     let fake_seg = vec![0x00; seg_bytes.len()];
                     let mut fo = fake_opts.clone();
@@ -969,8 +1033,7 @@ fn craft_tcp_desync_sequence(
                         out.push(p);
                     }
                 }
-                if idx == 0
-                    && let Some(ovl) = bp.seqovl
+                if let Some(ovl) = bp.seqovl
                     && ovl > 0
                     && *seq_off == 0
                 {
@@ -999,7 +1062,7 @@ fn craft_tcp_desync_sequence(
         }
     }
 
-    // Emit original packet after fakes (or TLSRecordSplit rewrite)
+    // Emit original packet after fakes
     push_real_seg(&mut out, raw, parsed, payload, 0, bp.ip_id);
     out
 }
@@ -1229,9 +1292,38 @@ fn is_excluded_udp_dst(ip: IpAddr, policy: &CompiledPolicy) -> bool {
     }
 }
 
+fn resolve_udp_fake_ttl(
+    branch: &CompiledBranch,
+    dst_ip: IpAddr,
+    now_ms: u64,
+    conntrack: &ConntrackState,
+) -> Option<u8> {
+    if let Some(ttl) = branch.policy.ttl {
+        return Some(ttl);
+    }
+    if let Some(ref spec) = branch.policy.autottl {
+        if let Some(synack_ttl) = conntrack.lookup_subnet_synack_ttl(dst_ip, now_ms) {
+            return Some(compute_autottl(synack_ttl, spec));
+        }
+        return Some(5);
+    }
+    None
+}
+
+fn clone_udp_with_valid_checksums(raw: &[u8], parsed: &ParsedPacket) -> Vec<u8> {
+    let mut pkt = raw.to_vec();
+    if !parsed.is_ipv6 {
+        recalc_ipv4_checksum(&mut pkt);
+    }
+    recalc_udp_checksum(&mut pkt);
+    pkt
+}
+
 fn handle_outbound_udp(
     raw: &[u8],
     parsed: &ParsedPacket,
+    now_ms: u64,
+    conntrack: &ConntrackState,
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
     process_role: Option<ProcessRole>,
@@ -1268,14 +1360,13 @@ fn handle_outbound_udp(
         } else {
             &branch.fake_payload_bytes
         };
+        let fake_ttl = resolve_udp_fake_ttl(branch, parsed.dst_ip, now_ms, conntrack);
         for _ in 0..repeats {
-            if let Some(fake_pkt) =
-                build_udp_packet(raw, parsed, fake_payload, branch.policy.ttl, None)
-            {
+            if let Some(fake_pkt) = build_udp_packet(raw, parsed, fake_payload, fake_ttl, None) {
                 out.push(fake_pkt);
             }
         }
-        out.push(raw.to_vec());
+        out.push(clone_udp_with_valid_checksums(raw, parsed));
 
         stats.discord_voice_desynced += 1;
         if process_role == Some(ProcessRole::Discord) {
@@ -1324,13 +1415,13 @@ fn handle_outbound_udp(
     } else {
         &branch.fake_payload_bytes
     };
+    let fake_ttl = resolve_udp_fake_ttl(branch, parsed.dst_ip, now_ms, conntrack);
     for _ in 0..branch.policy.repeats.max(1) {
-        if let Some(fake_pkt) = build_udp_packet(raw, parsed, fake_payload, branch.policy.ttl, None)
-        {
+        if let Some(fake_pkt) = build_udp_packet(raw, parsed, fake_payload, fake_ttl, None) {
             out.push(fake_pkt);
         }
     }
-    out.push(raw.to_vec());
+    out.push(clone_udp_with_valid_checksums(raw, parsed));
 
     stats.quic_desynced += 1;
     stats.packets_desynced += 1;
@@ -1752,5 +1843,70 @@ mod tests {
         let json = serde_json::to_string(&snap).expect("serialize DesyncStats");
         let parsed: DesyncStats = serde_json::from_str(&json).expect("deserialize DesyncStats");
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn test_live_reflex_detects_16kb_freeze_via_server_isn_when_bulk_skipped() {
+        use crate::packet::TCP_SYN;
+
+        let policy = make_general_policy(&[]);
+        let mut ct = ConntrackTable::new();
+        let mut stats = DesyncStats::default();
+        let client = [10, 0, 0, 2];
+        let server = [93, 184, 216, 34];
+
+        // 1. Outbound ClientHello for an unlisted domain sets observed_host.
+        let ch = make_tls_ch("blocked-16kb.example");
+        let pkt_ch = make_tcp_v4(
+            client,
+            server,
+            55000,
+            443,
+            100,
+            1000,
+            TCP_ACK | TCP_PSH,
+            64,
+            &ch,
+        );
+        assert_eq!(
+            process_packet(&pkt_ch, true, 100, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+
+        // 2. Inbound SYN-ACK records server_isn = 999 + 1 = 1000.
+        let pkt_sa = make_tcp_v4(
+            server,
+            client,
+            443,
+            55000,
+            999,
+            100,
+            TCP_SYN | TCP_ACK,
+            54,
+            &[],
+        );
+        assert_eq!(
+            process_packet(&pkt_sa, false, 105, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+
+        // 3. Intermediate bulk TLS data packets (>32B) were skipped by WinDivert filter,
+        // so inbound RST arrives with seq = 1000 + 16384 directly.
+        let pkt_rst = make_tcp_v4(
+            server,
+            client,
+            443,
+            55000,
+            1000 + 16_384,
+            250,
+            TCP_RST | TCP_ACK,
+            54,
+            &[],
+        );
+        assert_eq!(
+            process_packet(&pkt_rst, false, 150, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
+        assert_eq!(stats.reflex_promoted_hosts, 1);
     }
 }

@@ -1,13 +1,8 @@
 package com.zerodpi.mobile
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
-import android.os.Build
 import android.os.ParcelFileDescriptor
 
 class ZeroDpiVpnService : VpnService() {
@@ -15,33 +10,14 @@ class ZeroDpiVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopVpn()
-            return START_NOT_STICKY
-        }
-
-        val configJson = intent?.getStringExtra(EXTRA_CONFIG_JSON)
-            ?: NativeBridge.buildConfigJson(mode = "mode_b_unified_vpn")
-
-        ensureNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
-
-        establishVpnTunnel()
-        NativeBridge.start(configJson)
-        return START_STICKY
+        // Mode B TUN packet pump is disabled until TUN->SOCKS5 dataplane is wired.
+        // Never establish a blackhole TUN interface that captures 0.0.0.0/0 without forwarding.
+        stopVpn()
+        return START_NOT_STICKY
     }
 
-    private fun establishVpnTunnel() {
-        vpnInterface?.close()
-        vpnInterface = null
-
-        val builder = Builder()
-            .setSession("ZeroDPI VPN")
-            .setMtu(1400)
-            .addAddress("10.200.0.1", 24)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-
+    @Suppress("unused")
+    private fun applyDisallowedPackages(builder: Builder) {
         val disallowed = linkedSetOf<String>()
         disallowed.add(packageName)
         disallowed.addAll(DEFAULT_DISALLOWED_ANDROID_PACKAGES)
@@ -54,12 +30,9 @@ class ZeroDpiVpnService : VpnService() {
                 // Package is not installed on this device; skip safely.
             }
         }
-
-        vpnInterface = builder.establish()
     }
 
     private fun stopVpn() {
-        NativeBridge.stop()
         try {
             vpnInterface?.close()
         } catch (_: Throwable) {
@@ -75,7 +48,6 @@ class ZeroDpiVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        NativeBridge.stop()
         try {
             vpnInterface?.close()
         } catch (_: Throwable) {
@@ -84,67 +56,10 @@ class ZeroDpiVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun ensureNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "ZeroDPI VPN",
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            manager?.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(): Notification {
-        val openIntent = Intent(this, MainActivity::class.java)
-        val pendingOpen = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-
-        val stopIntent = Intent(this, ZeroDpiVpnService::class.java).apply {
-            action = ACTION_STOP
-        }
-        val pendingStop = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-
-        return builder
-            .setContentTitle("ZeroDPI Active")
-            .setContentText("Mode B unified VPN + local TLS/TG WS desync")
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
-            .setContentIntent(pendingOpen)
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    "Stop",
-                    pendingStop,
-                ).build(),
-            )
-            .setOngoing(true)
-            .build()
-    }
-
     companion object {
         const val ACTION_START = "com.zerodpi.mobile.ACTION_START"
         const val ACTION_STOP = "com.zerodpi.mobile.ACTION_STOP"
         const val EXTRA_CONFIG_JSON = "extra_config_json"
-
-        private const val CHANNEL_ID = "zerodpi_vpn_channel"
-        private const val NOTIFICATION_ID = 8140
 
         val DEFAULT_DISALLOWED_ANDROID_PACKAGES = listOf(
             "ru.sberbankmobile",

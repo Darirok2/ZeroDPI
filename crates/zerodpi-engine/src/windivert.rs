@@ -432,7 +432,7 @@ pub fn build_safe_filter(phys_if_index: Option<u32>, enable_discord_voice: bool)
     } else {
         "udp.DstPort == 443"
     };
-    let inbound_tcp_ctrl = "((tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and ((tcp.Syn and tcp.Ack) or tcp.Rst))";
+    let inbound_tcp_ctrl = "((tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and ((tcp.Syn and tcp.Ack) or tcp.Rst or tcp.Fin or (tcp.PayloadLength > 0 and tcp.PayloadLength <= 32)))";
 
     let traffic =
         format!("(outbound and ({tcp_ports} or {udp_ports})) or (inbound and {inbound_tcp_ctrl})");
@@ -459,7 +459,7 @@ pub fn build_safe_filter_with_process_mode(
     // Expand UDP outbound capture to 1024..=65535 while explicitly carving out Riot game UDP ranges
     // 5000..=5500 and 7000..=8500 (which also excludes mDNS 5353).
     let udp_ports = "(udp.DstPort == 443 or (udp.DstPort >= 1024 and udp.DstPort <= 4999) or (udp.DstPort >= 5501 and udp.DstPort <= 6999) or (udp.DstPort >= 8501 and udp.DstPort <= 65535))";
-    let inbound_tcp_ctrl = "((tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and ((tcp.Syn and tcp.Ack) or tcp.Rst))";
+    let inbound_tcp_ctrl = "((tcp.SrcPort == 80 or tcp.SrcPort == 443 or tcp.SrcPort == 2053 or tcp.SrcPort == 2083 or tcp.SrcPort == 2087 or tcp.SrcPort == 2096 or tcp.SrcPort == 8443) and ((tcp.Syn and tcp.Ack) or tcp.Rst or tcp.Fin or (tcp.PayloadLength > 0 and tcp.PayloadLength <= 32)))";
 
     let traffic =
         format!("(outbound and ({tcp_ports} or {udp_ports})) or (inbound and {inbound_tcp_ctrl})");
@@ -824,16 +824,23 @@ impl WinDivertApi {
             pass_buf.clear();
             pass_addrs.clear();
 
-            for &raw_addr in addrs.iter().take(pkt_count) {
+            for (addr_idx, &raw_addr) in addrs.iter().take(pkt_count).enumerate() {
                 if offset >= total_bytes {
                     break;
                 }
                 let rem = &recv_buf[offset..total_bytes];
                 let Some(pkt_len) = packet_wire_len(rem) else {
-                    if pkt_count == 1 {
-                        // Likely LSO/TSO jumbo segment: pass untouched without splitting.
-                        pass_buf.extend_from_slice(rem);
-                        pass_addrs.push(raw_addr);
+                    // Likely LSO/TSO jumbo segment: flush queued passed packets, then re-inject
+                    // the remaining unsplit slice + addresses untouched so nothing is dropped.
+                    if !pass_addrs.is_empty() {
+                        if !self.send_batch(handle, &pass_buf, &pass_addrs) {
+                            stats.send_errors += 1;
+                        }
+                        pass_buf.clear();
+                        pass_addrs.clear();
+                    }
+                    if !self.send_batch(handle, rem, &addrs[addr_idx..pkt_count]) {
+                        stats.send_errors += 1;
                     }
                     break;
                 };
@@ -853,7 +860,7 @@ impl WinDivertApi {
                 };
 
                 let action = if let Some(shared_reflex) = reflex {
-                    let mut guard = shared_reflex.write().expect("reflex rwlock poisoned");
+                    let mut guard = shared_reflex.write().unwrap_or_else(|p| p.into_inner());
                     process_packet_with_reflex(
                         pkt,
                         is_outbound,

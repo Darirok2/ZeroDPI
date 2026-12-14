@@ -2,6 +2,23 @@
 
 pub const FAVICON_SVG: &str = include_str!("../../../assets/brand/favicon.svg");
 pub const FAVICON_ICO: &[u8] = include_bytes!("../../../assets/brand/favicon.ico");
+pub const ICON_256_PNG: &[u8] = include_bytes!("../../../assets/brand/png/zerodpi-256.png");
+
+pub const WEB_MANIFEST: &str = r##"{
+  "name": "ZeroDPI Desktop",
+  "short_name": "ZeroDPI",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0F17",
+  "theme_color": "#0B0F17",
+  "icons": [
+    {
+      "src": "/icon-256.png",
+      "sizes": "256x256",
+      "type": "image/png"
+    }
+  ]
+}"##;
 
 pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
 <html lang="ru">
@@ -9,8 +26,10 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ZeroDPI Desktop — Tactical Deck</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" type="image/png" sizes="256x256" href="/icon-256.png">
 <style>
   :root {
     --bg: #0B0F17;
@@ -148,12 +167,15 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
     border: 1px solid var(--grid); border-radius: 2px; padding: 10px 12px;
     font-family: var(--mono); font-size: 11px; line-height: 1.55; white-space: pre-wrap;
   }
-  .qr-row { display: grid; grid-template-columns: 184px 1fr; gap: 18px; align-items: center; }
-  .qr-box { width: 184px; height: 184px; background: #E6EDF7; border-radius: 3px; padding: 8px; display: grid; place-items: center; overflow: hidden; }
-  .qr-box svg { width: 168px; height: 168px; display: block; }
-  .code-line { background: var(--inset); border: 1px solid var(--grid); border-radius: 2px; padding: 8px 11px; font-family: var(--mono); font-size: 11px; color: var(--accent); word-break: break-all; margin: 8px 0 10px; }
+  .qr-row { display: grid; grid-template-columns: 280px 1fr; gap: 22px; align-items: center; }
+  .qr-box { width: 280px; height: 280px; background: #FFFFFF; border: 2px solid var(--accent); border-radius: 3px; padding: 12px; display: grid; place-items: center; overflow: hidden; }
+  .qr-box svg { width: 256px; height: 256px; display: block; shape-rendering: crispEdges; }
+  .code-line { background: var(--inset); border: 1px solid var(--grid); border-radius: 2px; padding: 8px 11px; font-family: var(--mono); font-size: 11px; color: var(--accent); word-break: break-all; margin: 8px 0 10px; max-height: 76px; overflow-y: auto; }
 
-  .toast { position: fixed; right: 18px; bottom: 18px; background: var(--panel-2); border: 1px solid var(--accent); padding: 9px 13px; border-radius: 3px; font-family: var(--mono); font-size: 11.5px; display: none; z-index: 90; }
+  .toast { position: fixed; right: 18px; bottom: 18px; background: var(--panel-2); border: 1px solid var(--accent); color: var(--text); padding: 9px 13px; border-radius: 3px; font-family: var(--mono); font-size: 11.5px; display: none; z-index: 90; max-width: 460px; }
+  .toast.toast-ok { border-color: var(--ok); color: #86EFAC; }
+  .toast.toast-err { border-color: var(--bad); color: #FCA5A5; }
+  .toast.toast-warn { border-color: var(--warn); color: #FCD34D; }
 
   @media (max-width: 960px) {
     .deck, .bot-2col, .grid-4, .grid-5, .grid-3, .qr-row { grid-template-columns: 1fr; }
@@ -223,8 +245,9 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
 
       <div class="block">
         <div class="sec-head"><span>03 // УЗЕЛ И ХАБ</span><span class="dim">ED25519</span></div>
-        <div class="kv-row"><span style="color:var(--muted);">Папка</span><span id="kvDir" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">—</span></div>
-        <div class="kv-row"><span style="color:var(--muted);">Local DoH</span><span>127.0.0.1:5353</span></div>
+        <div class="kv-row"><span style="color:var(--muted);">Права</span><span id="kvAdmin" style="font-weight:700;">—</span></div>
+        <div class="kv-row"><span style="color:var(--muted);">Каталог</span><span id="kvDir" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:148px;">—</span></div>
+        <div class="kv-row"><span style="color:var(--muted);">Режим работы</span><span id="kvModeLabel">WinDivert + TG-WS</span></div>
         <div class="kv-row"><span style="color:var(--muted);">Хаб</span><span style="color:var(--accent);" id="kvHub">zerodpi.space</span></div>
         <div class="kv-row"><span style="color:var(--muted);">Аптайм</span><span id="kvUptime">0с</span></div>
       </div>
@@ -238,22 +261,22 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;">
             <div>
               <div style="font-size:17px;font-weight:700;" id="homeStrategyName">—</div>
-              <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px;">Local DoH · Банк/Гос LOCK · Турбо-защита игр · откат при деградации</div>
+              <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px;">Банк/Гос LOCK · Турбо-защита игр · откат при деградации</div>
             </div>
             <div style="display:flex;gap:8px;">
-              <button class="btn" id="btnReloadLists" type="button">↻ Сбросить списки</button>
+              <button class="btn" id="btnReloadLists" type="button">↻ Обновить списки</button>
               <button class="btn btn-cta" type="button" data-action="start">Запустить / Применить</button>
             </div>
           </div>
           <div class="matrix">
-            <div class="m-cell"><span style="color:var(--muted);">ПАКЕТЫ SEE</span><span style="font-weight:700;" id="homeSeen">0</span></div>
+            <div class="m-cell"><span style="color:var(--muted);">ПАКЕТЫ</span><span style="font-weight:700;" id="homeSeen">0</span></div>
             <div class="m-cell"><span style="color:var(--muted);">DESYNC</span><span style="color:#4ADE80;font-weight:700;" id="homeDesync">0</span></div>
             <div class="m-cell"><span style="color:var(--muted);">TG WS</span><span style="color:var(--accent);font-weight:700;" id="homeTg">127.0.0.1:1080</span></div>
             <div class="m-cell"><span style="color:var(--muted);">БАНК/ИГРЫ</span><span style="color:#4ADE80;font-weight:700;">LOCK</span></div>
           </div>
           <div class="seg-bar" id="homeSegBar">
-            <span class="seg ok"></span><span class="seg ok"></span><span class="seg ok"></span><span class="seg ok"></span><span class="seg ok"></span>
-            <span class="seg ok"></span><span class="seg ok"></span><span class="seg ok"></span><span class="seg ok"></span><span class="seg ok"></span>
+            <span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span>
+            <span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span><span class="seg"></span>
           </div>
         </section>
 
@@ -271,11 +294,14 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>03 // БЫСТРЫЕ ДЕЙСТВИЯ</span><span class="dim">TG-WS &amp; QR</span></div>
           <div class="bot-2col">
             <div class="lane-row" style="margin:0;">
-              <div><div class="lane-name">Telegram WS-Proxy</div><div class="lane-sub">127.0.0.1:1080 · обход без VPN</div></div>
-              <button class="btn btn-cy" type="button" data-tab="tgws">Открыть TG-WS</button>
+              <div><div class="lane-name">Telegram MTProto / WS</div><div class="lane-sub">127.0.0.1:1080 · подключение в 1 клик</div></div>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-cta" id="btnHomeConnectTg" type="button">Подключить TG</button>
+                <button class="btn btn-cy" type="button" data-tab="tgws">Настроить</button>
+              </div>
             </div>
             <div class="lane-row" style="margin:0;">
-              <div><div class="lane-name">Синхронизация QR</div><div class="lane-sub">zdpi-sync1 · секреты скрыты</div></div>
+              <div><div class="lane-name">Синхронизация QR</div><div class="lane-sub">zdpi-qr1 · секреты скрыты</div></div>
               <button class="btn" type="button" data-tab="qr">Открыть QR</button>
             </div>
           </div>
@@ -296,6 +322,10 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           </div>
           <div class="prog-bar"><div class="prog-fill" id="probeProgFill" style="width:0%;"></div></div>
           <div class="log-box" id="probeLog" style="min-height:90px;max-height:140px;">Нажмите «Запустить автоподбор» (режим: Быстрый или Полный).</div>
+          <div id="probeMatrixWrap" style="display:none;margin-top:10px;">
+            <div style="font-family:var(--mono);font-size:10.5px;color:var(--accent);margin-bottom:4px;">МАТРИЦА ДОМЕНОВ (TOP-5)</div>
+            <pre class="code-line" id="probeMatrix" style="margin:0;max-height:170px;overflow:auto;white-space:pre;"></pre>
+          </div>
         </section>
 
         <section class="block">
@@ -306,9 +336,14 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <section class="block">
           <div class="sec-head"><span>03 // ХАБ И ОТКАТ</span><span class="dim">ZERODPI.SPACE</span></div>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
-            <button class="btn btn-cy" type="button" data-tab="diag">Проверить линию</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-cy" id="btnHubFetch" type="button">↓ Подтянуть с zerodpi.space</button>
+              <button class="btn" type="button" data-tab="diag">Проверить линию</button>
+            </div>
             <button class="btn btn-warn" type="button" data-action="rollback_preview">Проверить откат (Dry-Run)</button>
           </div>
+          <pre class="code-line" id="hubFetchOut" style="display:none;max-height:170px;overflow:auto;white-space:pre;word-break:normal;margin-top:8px;"></pre>
+          <pre class="code-line" id="dryRunPreviewOut" style="display:none;max-height:140px;overflow:auto;white-space:pre;word-break:normal;margin-top:8px;"></pre>
         </section>
       </div>
 
@@ -334,14 +369,28 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
             </select>
             <button class="btn btn-cta" id="btnAddRoute" type="button">+ Добавить</button>
           </div>
-          <div class="lane-list" id="routesList"></div>
+          <div class="lane-list" id="routesList" style="max-height:220px;overflow-y:auto;"></div>
         </section>
 
         <section class="block">
-          <div class="sec-head"><span>03 // ЭКСПОРТ МАРШРУТОВ ДЛЯ NEEDS_TUNNEL</span><span class="dim">SING-BOX</span></div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-            <span style="font-size:12px;color:var(--muted);">Формирует JSON-правила раздельного туннелирования только для IP-блокировок</span>
-            <button class="btn btn-cy" id="btnExportSingbox" type="button">Экспорт sing-box</button>
+          <div class="sec-head"><span>03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL</span><span class="dim" id="vpnKeyBadge">НЕ ЗАДАН</span></div>
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <input id="vpnKeyIn" type="password" style="flex:1;" placeholder="https://sub.example.com/... · vless:// · trojan:// · hy2:// · ss:// · wg://">
+            <button class="btn btn-cta" id="btnSaveVpnKey" type="button">Сохранить ключ</button>
+            <button class="btn btn-stop" id="btnClearVpnKey" type="button">Очистить</button>
+          </div>
+          <div id="vpnSubBox" style="display:none;margin-bottom:10px;padding:9px 11px;background:var(--inset);border:1px solid var(--grid);border-radius:3px;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span class="chip c-cy" id="vpnSubBadge">ПОДПИСКА</span>
+            <select id="vpnNodeSelect" style="flex:1;min-width:210px;"></select>
+            <button class="btn btn-cy" id="btnRefreshVpnSub" type="button">↻ Обновить подписку</button>
+          </div>
+          <div class="lane-sub" id="vpnKeySummary" style="margin-bottom:10px;">Ключ хранится локально в config.yaml (не попадает в QR и отчёты). Используется только для доменов с IP-блокировкой.</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding-top:8px;border-top:1px solid var(--grid);">
+            <span style="font-size:12px;color:var(--muted);">Экспорт JSON-правил для sing-box / Happ (учитывает сохранённый ключ)</span>
+            <div style="display:flex;gap:6px;">
+              <button class="btn" id="btnCopySingbox" type="button" style="display:none;">Копировать JSON</button>
+              <button class="btn btn-cy" id="btnExportSingbox" type="button">Экспорт sing-box</button>
+            </div>
           </div>
           <pre class="code-line" id="singboxOut" style="display:none;max-height:140px;overflow:auto;"></pre>
         </section>
@@ -349,19 +398,28 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
 
       <!-- TAB 04: TG-WS -->
       <div id="tabTgws" style="display:none;flex-direction:column;gap:12px;">
-        <section class="block block-ok">
-          <div class="sec-head"><span>01 // ЛОКАЛЬНЫЙ ПРОКСИ</span><span class="dim">127.0.0.1:1080</span></div>
+        <section class="block block-ok" id="tgwsMainBlock">
+          <div class="sec-head"><span>01 // ЛОКАЛЬНЫЙ ПРОКСИ (MTPROTO + SOCKS5)</span><span class="dim">127.0.0.1:1080</span></div>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
             <div>
               <div style="font-family:var(--mono);font-size:20px;font-weight:700;display:flex;align-items:center;gap:10px;">
                 127.0.0.1:1080 <span class="chip" id="tgwsChip">ПРОВЕРКА</span>
               </div>
-              <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;">SOCKS5 + MTProto WS через WSS на DC1–DC5 без стороннего VPN</div>
+              <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;">MTProto Obfuscated2 (рекомендуется) + SOCKS5 → wss://kws*.web.telegram.org</div>
+              <div style="font-family:var(--mono);font-size:10.5px;color:#FCA5A5;margin-top:4px;display:none;" id="tgwsErrLine"></div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-cy" id="btnConnectTg" type="button">⚡ Подключить Telegram</button>
+              <button class="btn" id="btnCopyTgMtproto" type="button">Копировать tg://proxy</button>
               <button class="btn" id="btnCopyTgSocks" type="button" data-copy="tg://socks?server=127.0.0.1&amp;port=1080">Копировать tg://socks</button>
-              <button class="btn btn-cta" id="btnStartTgws" type="button">Запустить WS-Proxy</button>
+              <button class="btn btn-cta" id="btnToggleTgws" type="button">Запустить прокси</button>
             </div>
+          </div>
+          <div class="matrix" style="margin-top:12px;">
+            <div class="m-cell"><span style="color:var(--muted);">MTPROTO</span><span style="color:#4ADE80;font-weight:700;" id="tgwsMtCount">0</span></div>
+            <div class="m-cell"><span style="color:var(--muted);">WS ТУННЕЛЕЙ</span><span style="color:var(--accent);font-weight:700;" id="tgwsWsCount">0</span></div>
+            <div class="m-cell"><span style="color:var(--muted);">АКТИВНЫХ</span><span style="font-weight:700;" id="tgwsActiveCount">0</span></div>
+            <div class="m-cell"><span style="color:var(--muted);">ОШИБОК</span><span style="color:#FBBF24;font-weight:700;" id="tgwsErrCount">0</span></div>
           </div>
         </section>
 
@@ -382,7 +440,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <section class="block block-cy">
           <div class="sec-head"><span>01 // ДИАГНОСТИКА КОНФЛИКТОВ И ЛИНИИ</span><span class="dim">ZERODPI DOCTOR</span></div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
-            <div style="font-size:13px;color:var(--muted);">Проверяет права, конфликты `winws`/`GoodbyeDPI`/`WinDivert`, защиту игр Riot и связь с `zerodpi.space`.</div>
+            <div style="font-size:13px;color:var(--muted);">Проверяет права, конфликты <code>winws</code> / <code>GoodbyeDPI</code> / <code>WinDivert</code>, защиту игр Riot и связь с <code>zerodpi.space</code>.</div>
             <button class="btn btn-cta" id="btnRunDiag" type="button">Запустить Doctor</button>
           </div>
         </section>
@@ -399,7 +457,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
       <!-- TAB 06: QR -->
       <div id="tabQr" style="display:none;flex-direction:column;gap:12px;">
         <section class="block block-cy">
-          <div class="sec-head"><span>01 // QR-КОД СИНХРОНИЗАЦИИ</span><span class="dim">ZDPI-SYNC1</span></div>
+          <div class="sec-head"><span>01 // QR-КОД СИНХРОНИЗАЦИИ</span><span class="dim">ZDPI-QR1</span></div>
           <div class="qr-row">
             <div class="qr-box" id="qrSvgBox">Генерация...</div>
             <div>
@@ -417,9 +475,10 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
 
         <section class="block">
           <div class="sec-head"><span>02 // СОСТАВ ПАКЕТА</span><span class="dim">SHA-256 OK</span></div>
-          <div class="bot-2col">
-            <div class="lane-row"><span>Стратегия</span><strong id="qrStratName" style="font-family:var(--mono);color:var(--accent);">—</strong></div>
-            <div class="lane-row"><span>Формат</span><strong style="font-family:var(--mono);">ZDPI-SYNC1</strong></div>
+          <div class="grid-3">
+            <div class="lane-row" style="margin:0;"><span>Стратегия</span><strong id="qrStratName" style="font-family:var(--mono);color:var(--accent);">—</strong></div>
+            <div class="lane-row" style="margin:0;"><span>NEEDS_TUNNEL</span><strong id="qrTunnelCount" style="font-family:var(--mono);color:#FBBF24;">0</strong></div>
+            <div class="lane-row" style="margin:0;"><span>Формат QR</span><strong style="font-family:var(--mono);">ZDPI-QR1</strong></div>
           </div>
         </section>
       </div>
@@ -427,10 +486,10 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
       <!-- TAB 07: SETTINGS -->
       <div id="tabSettings" style="display:none;flex-direction:column;gap:12px;">
         <section class="block">
-          <div class="sec-head"><span>01 // ТЕЛЕМЕТРИЯ И ОБНОВЛЕНИЯ</span><span class="dim">CONFIG.YAML</span></div>
+          <div class="sec-head"><span>01 // ТЕЛЕМЕТРИЯ, ОБНОВЛЕНИЯ И РАСШИРЕНИЕ</span><span class="dim">CONFIG.YAML</span></div>
           <div class="lane-list">
             <div class="lane-row">
-              <div><strong>Анонимная телеметрия (ASN + успех)</strong><div class="lane-sub">Opt-in: по умолчанию выключена; при включении отправляет обезличенный отчёт на zerodpi.space</div></div>
+              <div><strong>Анонимная телеметрия (ASN + успех)</strong><div class="lane-sub">Включена по умолчанию (можно отключить): отправляет обезличенный отчёт (ASN + успех стратегии) на zerodpi.space без приватных ключей</div></div>
               <div class="t-sw">
                 <button class="sw-opt" id="setAutoReportOn" type="button" data-setting="auto_report" data-val="true">ВКЛ</button>
                 <button class="sw-opt" id="setAutoReportOff" type="button" data-setting="auto_report" data-val="false">ВЫКЛ</button>
@@ -442,6 +501,10 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
                 <button class="sw-opt" id="setCheckUpdOn" type="button" data-setting="check_updates" data-val="true">ВКЛ</button>
                 <button class="sw-opt" id="setCheckUpdOff" type="button" data-setting="check_updates" data-val="false">ВЫКЛ</button>
               </div>
+            </div>
+            <div class="lane-row">
+              <div><strong>Расширение браузера (127.0.0.1:18499)</strong><div class="lane-sub">Токен хранится в %LOCALAPPDATA%\ZeroDPI\tray-bridge.token</div></div>
+              <button class="btn btn-cy" id="btnCopyTrayToken" type="button">Копировать токен расширения</button>
             </div>
           </div>
         </section>
@@ -460,6 +523,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
               <button class="btn btn-warn" style="width:100%;" type="button" data-action="rollback" data-confirm="Удалить службу ZeroDPI и откатить изменения к исходному zapret?">Откатить и вернуть zapret</button>
               <button class="btn btn-stop" style="width:100%;" type="button" data-action="uninstall" data-confirm="Удалить службу ZeroDPI из системы?">Удалить службу ZeroDPI</button>
             </div>
+            <pre class="code-line" id="rollbackPreviewOut" style="display:none;max-height:130px;overflow:auto;white-space:pre-wrap;margin-top:8px;"></pre>
           </section>
         </div>
       </div>
@@ -479,7 +543,18 @@ pub const APP_JS: &str = r#####"(function () {
 let csrfToken = '';
 let probeMode = 'quick';
 let currentQrCode = '';
+let currentSingboxJson = '';
+let currentMtprotoLink = 'tg://proxy?server=127.0.0.1&port=1080&secret=dd7a65726f6470697467777370726f7879';
+let tgwsListening = false;
 let probeTimer = null;
+let probeRunning = false;
+let lastServiceOnline = false;
+let lastDiscovered = [];
+let lastBuiltinStrategies = [];
+let lastActiveStrategy = '';
+let applyingStrategyId = null;
+let activeTab = 'home';
+let toastTimer = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, function (c) {
@@ -487,11 +562,37 @@ function esc(s) {
   });
 }
 
-function toast(msg) {
+function toast(msg, kind) {
   const el = document.getElementById('toast');
   el.textContent = msg;
+  el.className = 'toast' + (kind === 'ok' ? ' toast-ok' : (kind === 'err' ? ' toast-err' : (kind === 'warn' ? ' toast-warn' : '')));
   el.style.display = 'block';
-  setTimeout(function () { el.style.display = 'none'; }, 2800);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { el.style.display = 'none'; }, 3400);
+}
+
+function formatUptime(secs) {
+  const s = Math.max(0, Number(secs) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = Math.floor(s % 60);
+  if (h > 0) return h + 'ч ' + String(m).padStart(2, '0') + 'м ' + String(rem).padStart(2, '0') + 'с';
+  if (m > 0) return m + 'м ' + String(rem).padStart(2, '0') + 'с';
+  return rem + 'с';
+}
+
+async function withBusyButton(btn, fn) {
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    if (btn.dataset && btn.dataset.keepDisabled === '1') {
+      btn.disabled = true;
+    } else {
+      btn.disabled = false;
+    }
+  }
 }
 
 async function ensureCsrf() {
@@ -524,6 +625,7 @@ async function api(path, opts) {
 }
 
 function openTab(name) {
+  activeTab = name;
   const map = { home: 'tabHome', probe: 'tabProbe', routes: 'tabRoutes', tgws: 'tabTgws', diag: 'tabDiag', qr: 'tabQr', settings: 'tabSettings' };
   const nav = { home: 'navHome', probe: 'navProbe', routes: 'navRoutes', tgws: 'navTgws', diag: 'navDiag', qr: 'navQr', settings: 'navSettings' };
   Object.keys(map).forEach(function (k) {
@@ -538,7 +640,7 @@ function openTab(name) {
 }
 
 async function copyText(v) {
-  try { await navigator.clipboard.writeText(v); toast('Скопировано'); } catch (_) { toast('Не удалось скопировать'); }
+  try { await navigator.clipboard.writeText(v); toast('Скопировано', 'ok'); } catch (_) { toast('Не удалось скопировать', 'err'); }
 }
 
 async function loadStatus() {
@@ -551,96 +653,315 @@ async function loadStatus() {
     document.getElementById('sideStateTag').style.color = online ? '#4ADE80' : '#FCA5A5';
     document.getElementById('sideServiceTitle').textContent = online ? 'Обход активен' : 'Служба остановлена';
     document.getElementById('sideStrategy').textContent = strat + ' · WinDivert';
+
+    const sideActionBtn = document.getElementById('btnStopService');
+    if (sideActionBtn && !sideActionBtn.disabled) {
+      if (online) {
+        sideActionBtn.textContent = 'Остановить';
+        sideActionBtn.className = 'btn btn-stop';
+        sideActionBtn.setAttribute('data-action', 'stop');
+      } else {
+        sideActionBtn.textContent = 'Запустить';
+        sideActionBtn.className = 'btn btn-cta';
+        sideActionBtn.setAttribute('data-action', 'start');
+      }
+    }
+
+    const segs = document.querySelectorAll('#homeSegBar .seg');
+    segs.forEach(function (seg) {
+      seg.className = 'seg' + (online ? ' ok' : '');
+    });
+
     document.getElementById('telPackets').textContent = String((s.service && s.service.packets_desynced) || 0);
     document.getElementById('telReflex').textContent = String((s.service && s.service.reflex_promoted_hosts) || 0);
     document.getElementById('telTgws').textContent = s.tgws_listening ? 'OK (1080)' : 'OFF';
     document.getElementById('telTgws').style.color = s.tgws_listening ? '#4ADE80' : '#8EA0B8';
-    document.getElementById('kvDir').textContent = s.zapret_dir || '.';
-    document.getElementById('kvUptime').textContent = ((s.service && s.service.uptime_secs) || 0) + 'с';
+    const admEl = document.getElementById('kvAdmin');
+    if (admEl) {
+      admEl.textContent = s.is_admin ? 'Админ ✓' : 'Нет прав админа';
+      admEl.style.color = s.is_admin ? '#4ADE80' : '#FBBF24';
+    }
+    const dirEl = document.getElementById('kvDir');
+    dirEl.textContent = s.zapret_dir_short || s.zapret_dir || '.';
+    dirEl.title = s.zapret_dir || '';
+    document.getElementById('kvUptime').textContent = formatUptime((s.service && s.service.uptime_secs) || 0);
     document.getElementById('homeStrategyName').textContent = strat;
     document.getElementById('homeSeen').textContent = String((s.service && s.service.packets_seen) || 0);
     document.getElementById('homeDesync').textContent = String((s.service && s.service.packets_desynced) || 0);
     document.getElementById('topMeta').textContent = 'v' + (s.version || '1.0.0') + ' · Ed25519';
 
-    const candsEl = document.getElementById('probeCandidates');
-    candsEl.innerHTML = (s.builtin_strategies || []).map(function (c, idx) {
-      const applied = c.name === strat;
+    lastServiceOnline = online;
+    lastBuiltinStrategies = s.builtin_strategies || [];
+    lastActiveStrategy = strat;
+    renderCandidates(lastBuiltinStrategies, strat, online);
+  } catch (e) {
+    toast(e.message, 'err');
+  }
+}
+
+function renderCandidates(builtinList, activeStrat, isOnline) {
+  const candsEl = document.getElementById('probeCandidates');
+  if (lastDiscovered && lastDiscovered.length > 0) {
+    candsEl.innerHTML = lastDiscovered.map(function (c, idx) {
+      const targetId = c.hash || c.name;
+      const applied = Boolean(isOnline) && (c.name === activeStrat || (c.hash && String(activeStrat).indexOf(c.hash) !== -1));
+      const isApplying = Boolean(applyingStrategyId && applyingStrategyId === targetId);
+      const label = isApplying ? 'Применяю...' : (applied ? 'ПРИМЕНЁН' : 'Применить');
       return `
         <div class="strip ${applied ? 'applied' : ''}">
           <div class="rk-num">#${idx + 1}</div>
-          <div><div style="font-size:14px;font-weight:700;">${esc(c.name)}</div><div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">branches: ${Number(c.branches) || 0} · builtin</div></div>
+          <div>
+            <div style="font-size:14px;font-weight:700;">${esc(c.name)} <span style="font-family:var(--mono);font-size:11.5px;color:#4ADE80;">${esc(c.success)}</span></div>
+            <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">hash: ${esc(c.hash || '—')} · fitness: ${esc(c.fitness)} · ${esc(c.techniques)}</div>
+          </div>
           <div style="display:flex;justify-content:flex-end;">
-            <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(c.name)}">${applied ? 'ПРИМЕНЁН' : 'Применить'}</button>
+            <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(targetId)}" ${isApplying ? 'disabled' : ''}>${label}</button>
           </div>
         </div>
       `;
     }).join('');
-  } catch (e) {
-    toast(e.message);
+    return;
   }
+  candsEl.innerHTML = (builtinList || []).map(function (c, idx) {
+    const targetId = c.hash || c.id || c.name;
+    const applied = Boolean(isOnline) && (c.name === activeStrat || (c.hash && String(activeStrat).indexOf(c.hash) !== -1));
+    const isApplying = Boolean(applyingStrategyId && applyingStrategyId === targetId);
+    const label = isApplying ? 'Применяю...' : (applied ? 'ПРИМЕНЁН' : 'Применить');
+    return `
+      <div class="strip ${applied ? 'applied' : ''}">
+        <div class="rk-num">#${idx + 1}</div>
+        <div><div style="font-size:14px;font-weight:700;">${esc(c.name)}</div><div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">branches: ${Number(c.branches) || 0} · builtin</div></div>
+        <div style="display:flex;justify-content:flex-end;">
+          <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(targetId)}" ${isApplying ? 'disabled' : ''}>${label}</button>
+        </div>
+      </div>
+    `;
+  }).join('');
 }
 
-async function serviceAction(action, confirmPrompt) {
+async function serviceAction(action, confirmPrompt, triggerBtn) {
   let confirmed = false;
   if (confirmPrompt) {
     if (!window.confirm(confirmPrompt)) return;
     confirmed = true;
   }
-  try {
-    const r = await api('/api/service/action', {
-      method: 'POST',
-      body: JSON.stringify({ action: action, confirm: confirmed })
-    });
-    toast(r.message || 'Команда выполнена');
-    loadStatus();
-  } catch (e) { toast(e.message); }
+  await withBusyButton(triggerBtn || { disabled: false }, async function () {
+    try {
+      const r = await api('/api/service/action', {
+        method: 'POST',
+        body: JSON.stringify({ action: action, confirm: confirmed })
+      });
+      if (action === 'rollback_preview') {
+        const fromProbe = Boolean(triggerBtn && triggerBtn.closest && triggerBtn.closest('#tabProbe'));
+        const prevEl = document.getElementById(fromProbe ? 'dryRunPreviewOut' : 'rollbackPreviewOut');
+        if (prevEl) {
+          prevEl.style.display = 'block';
+          prevEl.textContent = r.message || 'Проверка отката выполнена.';
+        }
+        toast('Проверка отката завершена', 'ok');
+      } else {
+        toast(r.message || 'Команда выполнена', 'ok');
+      }
+      loadStatus();
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function reloadService() {
-  try {
-    const r = await api('/api/service/reload', { method: 'POST', body: '{}' });
-    toast(r.message || 'Списки обновлены');
-    loadStatus();
-  } catch (e) { toast(e.message); }
+  const btn = document.getElementById('btnReloadLists');
+  await withBusyButton(btn, async function () {
+    try {
+      const r = await api('/api/service/reload', { method: 'POST', body: '{}' });
+      toast(r.message || 'Списки обновлены', 'ok');
+      loadStatus();
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 function setProbeMode(m) {
+  if (probeRunning) return;
   probeMode = m === 'full' ? 'full' : 'quick';
   document.getElementById('probeModeQuick').classList.toggle('active', probeMode === 'quick');
   document.getElementById('probeModeFull').classList.toggle('active', probeMode === 'full');
 }
 
+function setProbeRunningUi(running) {
+  probeRunning = Boolean(running);
+  const btn = document.getElementById('btnStartProbe');
+  if (btn) {
+    btn.textContent = probeRunning ? 'Остановить подбор' : 'Запустить автоподбор';
+    btn.className = 'btn ' + (probeRunning ? 'btn-stop' : 'btn-cta');
+  }
+  const q = document.getElementById('probeModeQuick');
+  const f = document.getElementById('probeModeFull');
+  if (q) q.disabled = probeRunning;
+  if (f) f.disabled = probeRunning;
+}
+
 async function startProbe() {
   try {
+    lastDiscovered = [];
+    const wrap = document.getElementById('probeMatrixWrap');
+    if (wrap) wrap.style.display = 'none';
+    const mat = document.getElementById('probeMatrix');
+    if (mat) mat.textContent = '';
     await api('/api/probe/start', { method: 'POST', body: JSON.stringify({ mode: probeMode }) });
-    document.getElementById('probeProgFill').style.width = '25%';
-    document.getElementById('probeSummary').textContent = 'Выполняется подбор стратегий (' + (probeMode === 'full' ? 'Полный' : 'Быстрый') + ')...';
+    setProbeRunningUi(true);
+    document.getElementById('probeProgFill').style.width = '10%';
+    document.getElementById('probeSummary').textContent = 'Выполняется реальный подбор на вашей линии (' + (probeMode === 'full' ? 'Полный' : 'Быстрый') + ')...';
     if (probeTimer) clearInterval(probeTimer);
-    probeTimer = setInterval(pollProbe, 1200);
+    probeTimer = setInterval(pollProbe, 900);
     pollProbe();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function stopProbe() {
+  try {
+    const r = await api('/api/probe/stop', { method: 'POST', body: '{}' });
+    if (probeTimer) {
+      clearInterval(probeTimer);
+      probeTimer = null;
+    }
+    setProbeRunningUi(false);
+    document.getElementById('probeProgFill').style.width = '0%';
+    document.getElementById('probeSummary').textContent = 'Подбор остановлен пользователем';
+    toast(r.message || 'Подбор остановлен', 'warn');
+    await pollProbe();
+    loadStatus();
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 async function pollProbe() {
   try {
     const p = await api('/api/probe/status');
-    document.getElementById('probeLog').textContent = (p.lines || []).join('\n') || 'Ожидание вывода...';
-    document.getElementById('probeProgFill').style.width = p.running ? '65%' : (p.finished ? '100%' : '0%');
+    const logEl = document.getElementById('probeLog');
+    if (p.lines && p.lines.length > 0) {
+      logEl.textContent = p.lines.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    } else if (p.running) {
+      logEl.textContent = 'Ожидание вывода...';
+    }
+    const pct = (typeof p.progress === 'number') ? p.progress : (p.running ? 10 : 0);
+    document.getElementById('probeProgFill').style.width = pct + '%';
+    if (p.domain_matrix && p.domain_matrix.length > 0) {
+      const wrap = document.getElementById('probeMatrixWrap');
+      const mat = document.getElementById('probeMatrix');
+      if (wrap && mat) {
+        mat.textContent = p.domain_matrix.join('\n');
+        wrap.style.display = 'block';
+      }
+    }
+    if (p.running) {
+      setProbeRunningUi(true);
+      document.getElementById('probeSummary').textContent =
+        p.status_line || ('Выполняется реальный подбор (' + (p.mode === 'full' ? 'Полный' : 'Быстрый') + ')...');
+      if (!probeTimer) {
+        probeTimer = setInterval(pollProbe, 900);
+      }
+    }
+    if (p.discovered && p.discovered.length > 0) {
+      lastDiscovered = p.discovered;
+      renderCandidates([], document.getElementById('homeStrategyName').textContent, lastServiceOnline);
+    }
     if (!p.running && p.finished) {
-      clearInterval(probeTimer);
-      probeTimer = null;
-      document.getElementById('probeSummary').textContent = p.success ? 'Подбор завершён' : 'Подбор завершился с ошибкой';
+      if (probeTimer) {
+        clearInterval(probeTimer);
+        probeTimer = null;
+      }
+      setProbeRunningUi(false);
+      document.getElementById('probeSummary').textContent = p.cancelled
+        ? 'Подбор остановлен пользователем'
+        : (p.success
+            ? 'Подбор завершён' + (lastDiscovered.length ? ' · найдено ' + lastDiscovered.length + ' стратегий' : '')
+            : (p.status_line || 'Подбор завершился с ошибкой'));
       loadStatus();
     }
   } catch (_) {}
 }
 
-async function applyStrategy(id) {
-  try {
-    const r = await api('/api/strategy/apply', { method: 'POST', body: JSON.stringify({ id: id }) });
-    toast(r.message || 'Применено');
-    loadStatus();
-  } catch (e) { toast(e.message); }
+async function applyStrategy(id, triggerBtn) {
+  applyingStrategyId = id;
+  renderCandidates(lastBuiltinStrategies, lastActiveStrategy, lastServiceOnline);
+  await withBusyButton(triggerBtn || { disabled: false }, async function () {
+    try {
+      const r = await api('/api/strategy/apply', { method: 'POST', body: JSON.stringify({ id: id }) });
+      toast(r.message || 'Применено', 'ok');
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      applyingStrategyId = null;
+      loadStatus();
+    }
+  });
+}
+
+async function fetchHubTop() {
+  const btn = document.getElementById('btnHubFetch');
+  await withBusyButton(btn, async function () {
+    try {
+      const outEl = document.getElementById('hubFetchOut');
+      if (outEl) {
+        outEl.style.display = 'block';
+        outEl.textContent = 'Запрос топ-стратегий zerodpi.space...';
+      }
+      const r = await api('/api/hub/fetch', { method: 'POST', body: '{}' });
+      if (outEl) outEl.textContent = r.output || 'Ответ получен';
+      toast('Данные Хаба загружены', 'ok');
+    } catch (e) {
+      const outEl = document.getElementById('hubFetchOut');
+      if (outEl) {
+        outEl.style.display = 'block';
+        outEl.textContent = e.message;
+      }
+      toast(e.message, 'err');
+    }
+  });
+}
+
+function renderVpnState(vpn) {
+  const badge = document.getElementById('vpnKeyBadge');
+  const sumEl = document.getElementById('vpnKeySummary');
+  const subBox = document.getElementById('vpnSubBox');
+  const subBadge = document.getElementById('vpnSubBadge');
+  const nodeSelect = document.getElementById('vpnNodeSelect');
+  if (vpn && vpn.configured) {
+    badge.textContent = vpn.is_subscription ? 'ПОДПИСКА АКТИВНА' : 'КЛЮЧ АКТИВЕН';
+    badge.style.color = '#4ADE80';
+    let text = 'Сохранён локально: ' + (vpn.summary || 'настроен');
+    if (vpn.is_subscription && vpn.node_name) {
+      text += ' · узел: ' + vpn.node_name;
+    }
+    text += ' (секреты не попадают в QR и отчёты).';
+    sumEl.textContent = text;
+    if (subBox) {
+      if (vpn.is_subscription) {
+        subBox.style.display = 'flex';
+        if (subBadge) {
+          subBadge.textContent = (vpn.subscription_summary || 'ПОДПИСКА').slice(0, 42);
+        }
+        if (nodeSelect) {
+          const nodes = vpn.nodes || [];
+          if (nodes.length > 0) {
+            nodeSelect.innerHTML = nodes.map(function (n, idx) {
+              const sel = (n.selected || (vpn.node_name && n.name === vpn.node_name)) ? 'selected' : '';
+              return `<option value="${Number(n.index ?? idx)}" ${sel}>${esc(n.name)} [${esc(n.protocol)}]</option>`;
+            }).join('');
+            nodeSelect.disabled = false;
+          } else {
+            nodeSelect.innerHTML = `<option value="0">${esc(vpn.node_name || 'Активный узел (нажмите «Обновить подписку»)')}</option>`;
+            nodeSelect.disabled = true;
+          }
+        }
+      } else {
+        subBox.style.display = 'none';
+      }
+    }
+  } else {
+    badge.textContent = 'НЕ ЗАДАН';
+    badge.style.color = 'var(--muted)';
+    if (subBox) subBox.style.display = 'none';
+    sumEl.textContent = 'Ключ хранится локально в config.yaml (не попадает в QR и отчёты). Используется только для доменов с IP-блокировкой.';
+  }
 }
 
 async function loadRoutes() {
@@ -649,67 +970,211 @@ async function loadRoutes() {
     document.getElementById('cntDirect').textContent = String((r.direct || []).length);
     document.getElementById('cntSplit').textContent = String((r.split || []).length);
     const items = []
-      .concat((r.split || []).map(function (d) { return { d: d, lane: 'TLS SPLIT', cls: 'c-cy' }; }))
-      .concat((r.direct || []).map(function (d) { return { d: d, lane: 'DIRECT', cls: 'c-ok' }; }));
+      .concat((r.split || []).map(function (d) { return { d: d, lane: 'TLS SPLIT', rawLane: 'split', cls: 'c-cy' }; }))
+      .concat((r.direct || []).map(function (d) { return { d: d, lane: 'DIRECT', rawLane: 'direct', cls: 'c-ok' }; }));
     document.getElementById('routesList').innerHTML = items.length
-      ? items.slice(0, 12).map(function (x) {
-          return `<div class="lane-row"><span style="font-family:var(--mono);font-weight:700;">${esc(x.d)}</span><span class="chip ${x.cls}">${x.lane}</span></div>`;
+      ? items.map(function (x) {
+          return `<div class="lane-row"><span style="font-family:var(--mono);font-weight:700;">${esc(x.d)}</span><div style="display:flex;align-items:center;gap:6px;"><span class="chip ${x.cls}">${x.lane}</span><button class="btn" style="height:24px;padding:0 8px;font-size:11px;" type="button" data-del-domain="${esc(x.d)}" data-del-lane="${x.rawLane}" title="Удалить">×</button></div></div>`;
         }).join('')
       : '<div class="lane-row"><span style="color:var(--muted);">Пользовательские правила пока пусты</span><span class="chip c-ok">AUTO</span></div>';
-  } catch (e) { toast(e.message); }
+
+    const vpn = await api('/api/routes/vpn');
+    renderVpnState(vpn);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function saveVpnKey() {
+  const val = document.getElementById('vpnKeyIn').value.trim();
+  if (!val) { toast('Вставьте ссылку подписки (https://...) или VPN-ключ (vless://, trojan://, hy2://, ss://, wg://)', 'warn'); return; }
+  await withBusyButton(document.getElementById('btnSaveVpnKey'), async function () {
+    try {
+      const r = await api('/api/routes/vpn', { method: 'POST', body: JSON.stringify({ vpn_uri: val }) });
+      document.getElementById('vpnKeyIn').value = '';
+      renderVpnState(r);
+      toast(r.is_subscription ? 'Подписка загружена и узел сохранён' : (r.configured ? 'VPN-ключ сохранён' : 'VPN-ключ очищен'), 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function refreshVpnSubscription() {
+  await withBusyButton(document.getElementById('btnRefreshVpnSub'), async function () {
+    try {
+      const r = await api('/api/routes/vpn/refresh', { method: 'POST', body: '{}' });
+      renderVpnState(r);
+      toast('Список узлов подписки обновлён', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function selectVpnNode(idx) {
+  try {
+    const r = await api('/api/routes/vpn/select', { method: 'POST', body: JSON.stringify({ index: Number(idx) || 0 }) });
+    renderVpnState(r);
+    toast('Выбран узел: ' + (r.node_name || '#' + idx), 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function clearVpnKey() {
+  await withBusyButton(document.getElementById('btnClearVpnKey'), async function () {
+    try {
+      const r = await api('/api/routes/vpn', { method: 'POST', body: JSON.stringify({ vpn_uri: '' }) });
+      document.getElementById('vpnKeyIn').value = '';
+      renderVpnState(r);
+      toast('VPN-ключ удалён', 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function addRoute() {
   const domain = document.getElementById('routeDomainIn').value.trim();
   const lane = document.getElementById('routeLaneIn').value;
   if (!domain) return;
-  try {
-    await api('/api/routes/add', { method: 'POST', body: JSON.stringify({ domain: domain, lane: lane }) });
-    document.getElementById('routeDomainIn').value = '';
-    toast('Правило добавлено');
-    loadRoutes();
-  } catch (e) { toast(e.message); }
+  await withBusyButton(document.getElementById('btnAddRoute'), async function () {
+    try {
+      const r = await api('/api/routes/add', { method: 'POST', body: JSON.stringify({ domain: domain, lane: lane }) });
+      document.getElementById('routeDomainIn').value = '';
+      if (r.reload_error) {
+        toast('Сохранено, но служба не обновлена: ' + r.reload_error, 'warn');
+      } else {
+        toast(r.added ? 'Правило добавлено и применено' : 'Домен уже был в списке', 'ok');
+      }
+      loadRoutes();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function removeRoute(domain, lane, triggerBtn) {
+  await withBusyButton(triggerBtn || { disabled: false }, async function () {
+    try {
+      const r = await api('/api/routes/remove', { method: 'POST', body: JSON.stringify({ domain: domain, lane: lane }) });
+      toast(r.reload_error ? ('Удалено локально: ' + r.reload_error) : 'Правило удалено', r.reload_error ? 'warn' : 'ok');
+      loadRoutes();
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function exportSingbox() {
-  try {
-    const r = await api('/api/routes/export-singbox', { method: 'POST', body: '{}' });
-    const el = document.getElementById('singboxOut');
-    el.style.display = 'block';
-    el.textContent = r.output || '';
-  } catch (e) { toast(e.message); }
+  await withBusyButton(document.getElementById('btnExportSingbox'), async function () {
+    try {
+      const r = await api('/api/routes/export-singbox', { method: 'POST', body: '{}' });
+      currentSingboxJson = r.output || '';
+      const el = document.getElementById('singboxOut');
+      el.style.display = 'block';
+      el.textContent = currentSingboxJson;
+      const copyBtn = document.getElementById('btnCopySingbox');
+      if (copyBtn) copyBtn.style.display = currentSingboxJson ? 'inline-flex' : 'none';
+      toast('Конфиг sing-box сформирован', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function loadTgws() {
   try {
     const r = await api('/api/tgws/status');
+    tgwsListening = Boolean(r.listening);
+    const isExternal = Boolean(r.external);
+    if (r.mtproto_link) currentMtprotoLink = r.mtproto_link;
     const chip = document.getElementById('tgwsChip');
-    chip.className = 'chip ' + (r.listening ? 'c-ok' : 'c-am');
-    chip.textContent = r.listening ? 'ВКЛЮЧЁН' : 'ОФФЛАЙН';
+    chip.className = 'chip ' + (isExternal ? 'c-am' : (tgwsListening ? 'c-ok' : 'c-am'));
+    chip.textContent = isExternal ? 'ЗАНЯТ ДРУГИМ ПРОЦЕССОМ' : (tgwsListening ? 'ВКЛЮЧЁН' : 'ОФФЛАЙН');
+
+    const homeTg = document.getElementById('homeTg');
+    if (homeTg) {
+      homeTg.textContent = isExternal ? 'ВНЕШНИЙ :1080' : (tgwsListening ? '127.0.0.1:1080 (ВКЛ)' : 'ВЫКЛ');
+      homeTg.style.color = isExternal ? '#FBBF24' : (tgwsListening ? '#4ADE80' : 'var(--muted)');
+    }
+
+    const btn = document.getElementById('btnToggleTgws');
+    if (btn) {
+      btn.dataset.keepDisabled = isExternal ? '1' : '0';
+      if (isExternal) {
+        btn.textContent = 'Порт 1080 занят';
+        btn.className = 'btn btn-warn';
+        btn.disabled = true;
+      } else if (tgwsListening) {
+        btn.textContent = 'Остановить прокси';
+        btn.className = 'btn btn-stop';
+        btn.disabled = false;
+      } else {
+        btn.textContent = 'Запустить прокси';
+        btn.className = 'btn btn-cta';
+        btn.disabled = false;
+      }
+    }
+    document.getElementById('tgwsMtCount').textContent = String(r.mtproto_tunneled || 0);
+    document.getElementById('tgwsWsCount').textContent = String(r.tg_ws_tunneled || 0);
+    document.getElementById('tgwsActiveCount').textContent = String(r.active_connections || 0);
+    document.getElementById('tgwsErrCount').textContent = String(r.ws_errors || 0);
+    const errEl = document.getElementById('tgwsErrLine');
+    if (isExternal) {
+      errEl.style.display = 'block';
+      errEl.textContent = 'Порт 127.0.0.1:1080 уже занят другим процессом (не этим окном ZeroDPI Desktop).';
+    } else if (r.last_error) {
+      errEl.style.display = 'block';
+      errEl.textContent = 'Последняя ошибка: ' + r.last_error;
+    } else {
+      errEl.style.display = 'none';
+    }
   } catch (_) {}
 }
 
-async function startTgws() {
-  try {
-    const r = await api('/api/tgws/start', { method: 'POST', body: '{}' });
-    toast(r.message || 'TG WS-Proxy запущен');
-    setTimeout(loadTgws, 600);
-  } catch (e) { toast(e.message); }
+async function toggleTgws() {
+  await withBusyButton(document.getElementById('btnToggleTgws'), async function () {
+    try {
+      const endpoint = tgwsListening ? '/api/tgws/stop' : '/api/tgws/start';
+      const r = await api(endpoint, { method: 'POST', body: '{}' });
+      toast(r.message || (tgwsListening ? 'Прокси остановлен' : 'Прокси запущен'), r.external ? 'warn' : 'ok');
+      await loadTgws();
+      loadStatus();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function connectTelegramOneClick(triggerBtn) {
+  await withBusyButton(triggerBtn || document.getElementById('btnConnectTg'), async function () {
+    try {
+      const st = await api('/api/tgws/status');
+      if (st.external) {
+        await loadTgws();
+        toast('Порт 127.0.0.1:1080 занят другим процессом — ссылка встроенного прокси недоступна.', 'warn');
+        return;
+      }
+      if (!st.listening) {
+        const r = await api('/api/tgws/start', { method: 'POST', body: '{}' });
+        if (r.external) {
+          await loadTgws();
+          toast(r.message || 'Порт 1080 занят другим процессом', 'warn');
+          return;
+        }
+      }
+      await loadTgws();
+      loadStatus();
+      window.location.href = currentMtprotoLink;
+      toast('Открытие Telegram (MTProto): ' + currentMtprotoLink, 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function loadDiagLogs() {
   try {
     const r = await api('/api/diag/logs');
     document.getElementById('diagLog').textContent = (r.lines || []).join('\n') || 'Логи пока пусты.';
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 async function runDiag() {
-  try {
-    document.getElementById('diagLog').textContent = 'Запуск zerodpi doctor...';
-    const r = await api('/api/diag/run', { method: 'POST', body: '{}' });
-    document.getElementById('diagLog').textContent = r.output || 'Готово';
-  } catch (e) { toast(e.message); }
+  await withBusyButton(document.getElementById('btnRunDiag'), async function () {
+    const logEl = document.getElementById('diagLog');
+    try {
+      logEl.textContent = 'Запуск zerodpi doctor...';
+      const r = await api('/api/diag/run', { method: 'POST', body: '{}' });
+      logEl.textContent = r.output || 'Готово';
+      toast('Диагностика завершена', 'ok');
+    } catch (e) {
+      logEl.textContent = 'Ошибка диагностики: ' + e.message;
+      toast(e.message, 'err');
+    }
+  });
 }
 
 async function loadQr() {
@@ -719,7 +1184,9 @@ async function loadQr() {
     document.getElementById('qrCodeText').textContent = currentQrCode;
     document.getElementById('qrSvgBox').innerHTML = r.svg || '';
     document.getElementById('qrStratName').textContent = r.strategy || '—';
-  } catch (e) { toast(e.message); }
+    const tunEl = document.getElementById('qrTunnelCount');
+    if (tunEl) tunEl.textContent = String(r.needs_tunnel_count || 0) + ' доменов';
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 async function loadSettings() {
@@ -730,7 +1197,8 @@ async function loadSettings() {
     document.getElementById('setCheckUpdOn').className = 'sw-opt' + (s.check_updates ? ' on' : '');
     document.getElementById('setCheckUpdOff').className = 'sw-opt' + (!s.check_updates ? ' off-active' : '');
     document.getElementById('setVersion').textContent = 'v' + (s.version || '1.0.0');
-  } catch (_) {}
+    return s;
+  } catch (_) { return null; }
 }
 
 async function setSetting(field, val) {
@@ -738,19 +1206,35 @@ async function setSetting(field, val) {
     const body = {};
     body[field] = val;
     await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
-    toast('Настройка сохранена');
+    toast('Настройка сохранена', 'ok');
     loadSettings();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 async function checkUpdates() {
-  try {
+  await withBusyButton(document.getElementById('btnCheckUpdates'), async function () {
     const el = document.getElementById('updResult');
-    el.style.display = 'block';
-    el.textContent = 'Проверка...';
-    const r = await api('/api/update/check', { method: 'POST', body: '{}' });
-    el.textContent = r.output || 'Готово';
-  } catch (e) { toast(e.message); }
+    try {
+      el.style.display = 'block';
+      el.textContent = 'Проверка...';
+      const r = await api('/api/update/check', { method: 'POST', body: '{}' });
+      el.textContent = r.output || 'Готово';
+      toast('Проверка обновлений выполнена', 'ok');
+    } catch (e) {
+      el.style.display = 'block';
+      el.textContent = 'Ошибка проверки: ' + e.message;
+      toast(e.message, 'err');
+    }
+  });
+}
+
+async function copyTrayToken() {
+  await withBusyButton(document.getElementById('btnCopyTrayToken'), async function () {
+    try {
+      const r = await api('/api/tray/token');
+      await copyText(r.token || '');
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 document.addEventListener('click', function (ev) {
@@ -759,7 +1243,7 @@ document.addEventListener('click', function (ev) {
 
   const actBtn = ev.target.closest('[data-action]');
   if (actBtn) {
-    serviceAction(actBtn.getAttribute('data-action'), actBtn.getAttribute('data-confirm'));
+    serviceAction(actBtn.getAttribute('data-action'), actBtn.getAttribute('data-confirm'), actBtn);
     return;
   }
 
@@ -775,15 +1259,52 @@ document.addEventListener('click', function (ev) {
     return;
   }
 
+  const delBtn = ev.target.closest('[data-del-domain]');
+  if (delBtn) {
+    removeRoute(delBtn.getAttribute('data-del-domain'), delBtn.getAttribute('data-del-lane'), delBtn);
+    return;
+  }
+
   const applyBtn = ev.target.closest('[data-apply]');
-  if (applyBtn) { applyStrategy(applyBtn.getAttribute('data-apply')); return; }
+  if (applyBtn) { applyStrategy(applyBtn.getAttribute('data-apply'), applyBtn); return; }
 });
 
 document.getElementById('btnReloadLists').addEventListener('click', reloadService);
-document.getElementById('btnStartProbe').addEventListener('click', startProbe);
+document.getElementById('btnStartProbe').addEventListener('click', function () {
+  if (probeRunning) {
+    stopProbe();
+  } else {
+    startProbe();
+  }
+});
+document.getElementById('btnHubFetch').addEventListener('click', fetchHubTop);
 document.getElementById('btnAddRoute').addEventListener('click', addRoute);
+document.getElementById('routeDomainIn').addEventListener('keydown', function (ev) {
+  if (ev.key === 'Enter') { ev.preventDefault(); addRoute(); }
+});
+document.getElementById('vpnKeyIn').addEventListener('keydown', function (ev) {
+  if (ev.key === 'Enter') { ev.preventDefault(); saveVpnKey(); }
+});
+document.getElementById('btnSaveVpnKey').addEventListener('click', saveVpnKey);
+document.getElementById('btnClearVpnKey').addEventListener('click', clearVpnKey);
+document.getElementById('btnRefreshVpnSub').addEventListener('click', refreshVpnSubscription);
+document.getElementById('vpnNodeSelect').addEventListener('change', function () {
+  selectVpnNode(this.value);
+});
 document.getElementById('btnExportSingbox').addEventListener('click', exportSingbox);
-document.getElementById('btnStartTgws').addEventListener('click', startTgws);
+document.getElementById('btnCopySingbox').addEventListener('click', function () {
+  if (currentSingboxJson) copyText(currentSingboxJson);
+});
+document.getElementById('btnToggleTgws').addEventListener('click', toggleTgws);
+document.getElementById('btnConnectTg').addEventListener('click', function () {
+  connectTelegramOneClick(this);
+});
+document.getElementById('btnHomeConnectTg').addEventListener('click', function () {
+  connectTelegramOneClick(this);
+});
+document.getElementById('btnCopyTgMtproto').addEventListener('click', function () {
+  copyText(currentMtprotoLink);
+});
 document.getElementById('btnRunDiag').addEventListener('click', runDiag);
 document.getElementById('btnRefreshDiagLogs').addEventListener('click', loadDiagLogs);
 document.getElementById('btnCopyQr').addEventListener('click', function () {
@@ -791,8 +1312,24 @@ document.getElementById('btnCopyQr').addEventListener('click', function () {
 });
 document.getElementById('btnReloadQr').addEventListener('click', loadQr);
 document.getElementById('btnCheckUpdates').addEventListener('click', checkUpdates);
+document.getElementById('btnCopyTrayToken').addEventListener('click', copyTrayToken);
 
-ensureCsrf().then(loadStatus).catch(function (e) { toast(e.message); });
-setInterval(loadStatus, 4000);
+ensureCsrf().then(async function () {
+  loadStatus();
+  loadTgws();
+  pollProbe();
+  const s = await loadSettings();
+  if (s && s.check_updates) {
+    api('/api/update/check', { method: 'POST', body: '{}' }).then(function (r) {
+      if (r && r.output && r.output.indexOf('Доступно обновление') !== -1) {
+        toast(r.output.split('\n')[0], 'warn');
+      }
+    }).catch(function () {});
+  }
+}).catch(function (e) { toast(e.message, 'err'); });
+setInterval(function () {
+  loadStatus();
+  loadTgws();
+}, 3500);
 })();
 "#####;

@@ -6,16 +6,18 @@ pub mod modes;
 pub mod socket_desync;
 
 pub use auto_probe::{
-    DEFAULT_PROBE_TARGETS, DEFAULT_TELEGRAM_DCS, MobileCandidateResult, MobileCandidateSpec,
-    MobileProbeMode, MobileProbeReport, MobileProbeRequest, TelegramDcStatus,
-    build_probe_client_hello, default_mobile_candidates, run_mobile_auto_probe,
+    DEFAULT_PROBE_TARGETS, DEFAULT_TELEGRAM_DCS, FULL_PROBE_TARGETS, MobileCandidateResult,
+    MobileCandidateSpec, MobileDesyncKind, MobileDomainProbeResult, MobileProbeMode,
+    MobileProbeReport, MobileProbeRequest, TelegramDcStatus, build_probe_client_hello,
+    default_mobile_candidates, run_mobile_auto_probe,
 };
 pub use ffi::{
     zerodpi_mobile_auto_probe_json, zerodpi_mobile_default_disallowed_packages_json,
     zerodpi_mobile_export_happ_chain_json, zerodpi_mobile_free_string,
     zerodpi_mobile_import_sync_bundle_json, zerodpi_mobile_probe_candidates_json,
     zerodpi_mobile_start_json, zerodpi_mobile_stats_json, zerodpi_mobile_stop,
-    zerodpi_mobile_validate_config_json, zerodpi_mobile_version,
+    zerodpi_mobile_validate_config_json, zerodpi_mobile_validate_vpn_uri_json,
+    zerodpi_mobile_version,
 };
 pub use modes::{
     AndroidCompatMode, DEFAULT_DISALLOWED_ANDROID_PACKAGES, ImportedSyncBundle, MobileConfig,
@@ -24,8 +26,9 @@ pub use modes::{
 };
 pub use socket_desync::{
     DEFAULT_TTL_HOP_LIMIT, MobileRuntime, MobileStatsSnapshot, TtlHopGuard, apply_ttl_hop_limit,
-    get_ttl_hop_limit, protect_socket_for_vpn, restore_default_ttl_hop_limit,
-    write_split_tls_client_hello, write_split_tls_client_hello_with_ttl,
+    build_tls_record_split, connect_protected_tcp, get_ttl_hop_limit, protect_socket_for_vpn,
+    restore_default_ttl_hop_limit, set_android_protect_callback, write_split_tls_client_hello,
+    write_split_tls_client_hello_with_ttl, write_tls_record_split,
 };
 
 pub fn crate_version() -> &'static str {

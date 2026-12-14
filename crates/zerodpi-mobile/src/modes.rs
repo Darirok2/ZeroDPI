@@ -8,6 +8,7 @@ use thiserror::Error;
 use zerodpi_core::TargetSpec;
 use zerodpi_core::probe::DomainStatus;
 use zerodpi_engine::genome::StrategyGenome;
+use zerodpi_router::{PersonalVpnProfile, try_build_profile_outbound};
 
 /// Maximum allowed TLS ClientHello split chunk length in bytes.
 pub const MAX_SPLIT_CHUNK_LEN: usize = 1500;
@@ -92,9 +93,12 @@ pub struct MobileConfig {
     pub listen_addr: String,
     pub tg_proxy_addr: Option<String>,
     pub upstream_vpn_socks: Option<String>,
+    pub personal_vpn_uri: Option<String>,
     pub strategy_share_code: Option<String>,
     pub split_chunk_len: usize,
     pub fake_ttl: Option<u8>,
+    pub desync_kind: Option<crate::auto_probe::MobileDesyncKind>,
+    pub needs_tunnel: Vec<String>,
     pub disallowed_packages: Vec<String>,
     pub custom_targets: Vec<TargetSpec>,
 }
@@ -106,9 +110,12 @@ impl Default for MobileConfig {
             listen_addr: "127.0.0.1:10808".to_string(),
             tg_proxy_addr: Some("127.0.0.1:1080".to_string()),
             upstream_vpn_socks: None,
+            personal_vpn_uri: None,
             strategy_share_code: None,
             split_chunk_len: 2,
             fake_ttl: None,
+            desync_kind: None,
+            needs_tunnel: Vec::new(),
             disallowed_packages: DEFAULT_DISALLOWED_ANDROID_PACKAGES
                 .iter()
                 .map(|pkg| (*pkg).to_string())
@@ -124,9 +131,12 @@ impl PartialEq for MobileConfig {
             && self.listen_addr == other.listen_addr
             && self.tg_proxy_addr == other.tg_proxy_addr
             && self.upstream_vpn_socks == other.upstream_vpn_socks
+            && self.personal_vpn_uri == other.personal_vpn_uri
             && self.strategy_share_code == other.strategy_share_code
             && self.split_chunk_len == other.split_chunk_len
             && self.fake_ttl == other.fake_ttl
+            && self.desync_kind == other.desync_kind
+            && self.needs_tunnel == other.needs_tunnel
             && self.disallowed_packages == other.disallowed_packages
             && targets_equal(&self.custom_targets, &other.custom_targets)
     }
@@ -167,6 +177,15 @@ impl MobileConfig {
                 return Err(MobileError::InvalidConfig(
                     "upstream_vpn_socks port must be non-zero".to_string(),
                 ));
+            }
+        }
+
+        if let Some(ref vpn_uri) = self.personal_vpn_uri {
+            let trimmed = vpn_uri.trim();
+            if !trimmed.is_empty() {
+                PersonalVpnProfile::parse(trimmed).map_err(|e| {
+                    MobileError::InvalidConfig(format!("invalid personal_vpn_uri: {e}"))
+                })?;
             }
         }
 
@@ -287,7 +306,7 @@ pub fn generate_happ_chain_config(cfg: &MobileConfig) -> Result<String, MobileEr
         other => normalize_loopback_host(other),
     };
 
-    let mut zerodpi_socks = serde_json::json!({
+    let zerodpi_socks = serde_json::json!({
         "type": "socks",
         "tag": "zerodpi-socks",
         "server": server_host,
@@ -296,10 +315,9 @@ pub fn generate_happ_chain_config(cfg: &MobileConfig) -> Result<String, MobileEr
     });
 
     let mut outbounds = Vec::new();
+    outbounds.push(zerodpi_socks);
     if let Some(ref upstream_raw) = cfg.upstream_vpn_socks {
         let upstream = parse_socket_addr("upstream_vpn_socks", upstream_raw)?;
-        zerodpi_socks["detour"] = serde_json::Value::String("upstream-vpn-socks".to_string());
-        outbounds.push(zerodpi_socks);
         outbounds.push(serde_json::json!({
             "type": "socks",
             "tag": "upstream-vpn-socks",
@@ -307,19 +325,50 @@ pub fn generate_happ_chain_config(cfg: &MobileConfig) -> Result<String, MobileEr
             "server_port": upstream.port(),
             "version": "5"
         }));
-    } else {
-        outbounds.push(zerodpi_socks);
     }
 
-    let mut rules = vec![serde_json::json!({
-        "ip_is_private": true,
-        "outbound": "direct"
-    })];
+    let mut rules = vec![
+        serde_json::json!({
+            "action": "sniff"
+        }),
+        serde_json::json!({
+            "protocol": "dns",
+            "action": "hijack-dns"
+        }),
+        serde_json::json!({
+            "ip_is_private": true,
+            "outbound": "direct"
+        }),
+        serde_json::json!({
+            "domain_suffix": [
+                "sberbank.ru",
+                "online.sberbank.ru",
+                "tbank.ru",
+                "tinkoff.ru",
+                "vtb.ru",
+                "alfabank.ru",
+                "gazprombank.ru",
+                "raiffeisen.ru",
+                "gosuslugi.ru",
+                "esia.gosuslugi.ru",
+                "nalog.ru",
+                "lkfl2.nalog.ru",
+                "mos.ru",
+                "cbr.ru",
+                "rkn.gov.ru"
+            ],
+            "outbound": "direct"
+        }),
+    ];
 
     if let Some(tg_addr) = cfg.parsed_tg_proxy_addr()?
         && tg_addr.port() != 0
         && tg_addr != listen
     {
+        rules.push(serde_json::json!({
+            "domain_suffix": ["telegram.org", "t.me"],
+            "outbound": "zerodpi-socks"
+        }));
         outbounds.push(serde_json::json!({
             "type": "socks",
             "tag": "zerodpi-tg-ws",
@@ -343,29 +392,85 @@ pub fn generate_happ_chain_config(cfg: &MobileConfig) -> Result<String, MobileEr
         }));
     }
 
+    let mut vpn_hosts: Vec<String> = Vec::new();
+    for raw_host in cfg
+        .needs_tunnel
+        .iter()
+        .map(String::as_str)
+        .chain(cfg.custom_targets.iter().map(|t| t.host.as_str()))
+    {
+        let h = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !h.is_empty() && !vpn_hosts.iter().any(|x| x == &h) {
+            vpn_hosts.push(h);
+        }
+    }
+
+    if let Some(ref vpn_raw) = cfg.personal_vpn_uri {
+        let trimmed = vpn_raw.trim();
+        if !trimmed.is_empty() {
+            let profile = PersonalVpnProfile::parse(trimmed).map_err(|e| {
+                MobileError::InvalidConfig(format!("invalid personal_vpn_uri: {e}"))
+            })?;
+            let outbound = try_build_profile_outbound("personal-vpn", &profile).map_err(|e| {
+                MobileError::InvalidConfig(format!("cannot export personal_vpn_uri outbound: {e}"))
+            })?;
+            outbounds.push(outbound);
+
+            if !vpn_hosts.is_empty() {
+                rules.push(serde_json::json!({
+                    "domain_suffix": vpn_hosts,
+                    "outbound": "personal-vpn"
+                }));
+            }
+        }
+    } else if cfg.upstream_vpn_socks.is_some() && !vpn_hosts.is_empty() {
+        rules.push(serde_json::json!({
+            "domain_suffix": vpn_hosts,
+            "outbound": "upstream-vpn-socks"
+        }));
+    }
+
     outbounds.push(serde_json::json!({
         "type": "direct",
         "tag": "direct"
     }));
+
+    let mut exclude_package = vec!["com.zerodpi.mobile".to_string()];
+    for pkg in &cfg.disallowed_packages {
+        let clean = pkg.trim();
+        if !clean.is_empty() && !exclude_package.iter().any(|existing| existing == clean) {
+            exclude_package.push(clean.to_string());
+        }
+    }
 
     let sing_box = serde_json::json!({
         "log": {
             "level": "warn",
             "timestamp": true
         },
+        "dns": {
+            "servers": [
+                {
+                    "tag": "dns-direct",
+                    "address": "local"
+                }
+            ],
+            "final": "dns-direct"
+        },
         "inbounds": [
             {
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "tun0",
-                "inet4_address": "172.19.0.1/30",
+                "address": ["172.19.0.1/30"],
                 "mtu": 1400,
                 "auto_route": true,
-                "sniff": true
+                "exclude_package": exclude_package
             }
         ],
         "outbounds": outbounds,
         "route": {
+            "auto_detect_interface": true,
             "final": "zerodpi-socks",
             "rules": rules
         }
@@ -414,7 +519,7 @@ pub struct SyncBundle {
     pub observations: Vec<SyncTargetObservation>,
 }
 
-/// Validated result produced after importing a sync bundle JSON or `zdpi1:...` share code.
+/// Validated result produced after importing a sync bundle JSON, `zdpi-qr1:...`, `zdpi-sync1:...`, or `zdpi1:...`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportedSyncBundle {
     pub strategy_name: Option<String>,
@@ -423,9 +528,47 @@ pub struct ImportedSyncBundle {
     pub tg_proxy: SyncTgProxyConfig,
     pub custom_targets: Vec<TargetSpec>,
     pub healthy_observations: usize,
+    #[serde(default)]
+    pub split_chunk_len: Option<usize>,
+    #[serde(default)]
+    pub fake_ttl: Option<u8>,
+    #[serde(default)]
+    pub needs_tunnel: Vec<String>,
 }
 
-/// Parses and validates a desktop sync bundle JSON payload, `zdpi-sync1:...` bundle, or raw `zdpi1:...` share code.
+fn validate_relay_url(relay_url: Option<&String>) -> Result<(), MobileError> {
+    if let Some(relay) = relay_url {
+        let relay_trimmed = relay.trim();
+        if relay_trimmed.is_empty()
+            || (!relay_trimmed.starts_with("wss://") && !relay_trimmed.starts_with("ws://"))
+        {
+            return Err(MobileError::InvalidSyncBundle(
+                "tg_proxy.relay_url must use ws:// or wss:// scheme".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_genome_split_and_ttl(genome: &StrategyGenome) -> (Option<usize>, Option<u8>) {
+    for branch in &genome.branches {
+        if branch.enabled {
+            let split = branch.split_pos.iter().find_map(|p| match p {
+                zerodpi_engine::genome::SplitPos::Abs(v) if *v > 0 => {
+                    Some((*v as usize).min(MAX_SPLIT_CHUNK_LEN))
+                }
+                _ => None,
+            });
+            let ttl = branch.ttl.filter(|&v| v > 0);
+            if split.is_some() || ttl.is_some() {
+                return (split, ttl);
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Parses and validates a desktop sync bundle JSON payload, `zdpi-qr1:...`, `zdpi-sync1:...`, or `zdpi1:...` code.
 pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileError> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
@@ -434,30 +577,46 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
         ));
     }
 
+    if trimmed.starts_with(zerodpi_core::COMPACT_QR_PREFIX) {
+        let compact = zerodpi_core::decode_compact_qr_code(trimmed)
+            .map_err(|e| MobileError::InvalidSyncBundle(format!("invalid zdpi-qr1 code: {e}")))?;
+        let tg_proxy = SyncTgProxyConfig {
+            enabled: compact.tg,
+            bind_addr: format!("127.0.0.1:{}", compact.p.max(1)),
+            relay_url: compact.r,
+            split_chunk_len: compact.s,
+        };
+        parse_socket_addr("tg_proxy.bind_addr", &tg_proxy.bind_addr)?;
+        validate_relay_url(tg_proxy.relay_url.as_ref())?;
+        return Ok(ImportedSyncBundle {
+            strategy_name: Some(compact.n),
+            strategy_id: None,
+            strategy_share_code: None,
+            tg_proxy,
+            custom_targets: Vec::new(),
+            healthy_observations: 0,
+            split_chunk_len: Some(compact.s),
+            fake_ttl: compact.t,
+            needs_tunnel: compact.d,
+        });
+    }
+
     if trimmed.starts_with(zerodpi_core::SYNC_CODE_PREFIX) {
         let (decoded, genome) = zerodpi_core::decode_sync_code(trimmed)
             .map_err(|e| MobileError::InvalidSyncBundle(format!("invalid zdpi-sync1 code: {e}")))?;
+        let (split_len, fake_ttl) = extract_genome_split_and_ttl(&genome);
         let tg_proxy = SyncTgProxyConfig {
             enabled: decoded.tg_proxy.enabled,
             bind_addr: decoded.tg_proxy.listen_addr,
             relay_url: decoded.tg_proxy.relay_url,
             split_chunk_len: if decoded.tg_proxy.split_client_hello {
-                2
+                split_len.unwrap_or(2)
             } else {
                 0
             },
         };
         parse_socket_addr("tg_proxy.bind_addr", &tg_proxy.bind_addr)?;
-        if let Some(ref relay) = tg_proxy.relay_url {
-            let relay_trimmed = relay.trim();
-            if relay_trimmed.is_empty()
-                || (!relay_trimmed.starts_with("wss://") && !relay_trimmed.starts_with("ws://"))
-            {
-                return Err(MobileError::InvalidSyncBundle(
-                    "tg_proxy.relay_url must use ws:// or wss:// scheme".to_string(),
-                ));
-            }
-        }
+        validate_relay_url(tg_proxy.relay_url.as_ref())?;
         return Ok(ImportedSyncBundle {
             strategy_name: Some(genome.name),
             strategy_id: Some(genome.id),
@@ -465,6 +624,9 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
             tg_proxy,
             custom_targets: Vec::new(),
             healthy_observations: 0,
+            split_chunk_len: split_len,
+            fake_ttl,
+            needs_tunnel: decoded.needs_tunnel,
         });
     }
 
@@ -483,6 +645,8 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
 
     let mut strategy_name = None;
     let mut strategy_id = None;
+    let mut split_chunk_len = None;
+    let mut fake_ttl = None;
     let strategy_share_code = bundle
         .strategy_share_code
         .as_deref()
@@ -493,6 +657,9 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
     if let Some(ref code) = strategy_share_code {
         let genome =
             StrategyGenome::from_share_code(code).map_err(MobileError::InvalidShareCode)?;
+        let (s, t) = extract_genome_split_and_ttl(&genome);
+        split_chunk_len = s;
+        fake_ttl = t;
         strategy_name = Some(genome.name);
         strategy_id = Some(genome.id);
     }
@@ -505,16 +672,7 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
             tg_proxy.split_chunk_len
         )));
     }
-    if let Some(ref relay) = tg_proxy.relay_url {
-        let relay_trimmed = relay.trim();
-        if relay_trimmed.is_empty()
-            || (!relay_trimmed.starts_with("wss://") && !relay_trimmed.starts_with("ws://"))
-        {
-            return Err(MobileError::InvalidSyncBundle(
-                "tg_proxy.relay_url must use ws:// or wss:// scheme".to_string(),
-            ));
-        }
-    }
+    validate_relay_url(tg_proxy.relay_url.as_ref())?;
 
     if strategy_share_code.is_none()
         && !tg_proxy.enabled
@@ -549,5 +707,8 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
         tg_proxy,
         custom_targets: bundle.custom_targets,
         healthy_observations,
+        split_chunk_len,
+        fake_ttl,
+        needs_tunnel: Vec::new(),
     })
 }

@@ -90,6 +90,17 @@ pub fn normalize_picked_install_dir(raw: &str) -> String {
     }
 }
 
+pub fn strip_verbatim_path(p: &Path) -> PathBuf {
+    let raw = p.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 pub fn validate_install_dir(dir: &Path) -> Result<PathBuf, String> {
     let raw = dir.to_string_lossy().trim().to_string();
     if raw.is_empty() || raw.chars().any(char::is_control) {
@@ -102,6 +113,12 @@ pub fn validate_install_dir(dir: &Path) -> Result<PathBuf, String> {
     }
 
     let cleaned_path = Path::new(&raw);
+    if !cleaned_path.is_absolute() {
+        return Err(
+            "Укажите полный путь установки (с буквой диска, например D:\\Apps\\ZeroDPI)"
+                .to_string(),
+        );
+    }
     let mut normal_segments: Vec<String> = Vec::new();
     for comp in cleaned_path.components() {
         match comp {
@@ -174,6 +191,9 @@ where
 {
     let target_dir = validate_install_dir(Path::new(&opts.install_dir))?;
 
+    #[cfg(windows)]
+    check_install_privileges(&target_dir)?;
+
     emit(InstallProgress {
         step: 1,
         percent: 10,
@@ -214,7 +234,12 @@ where
     if let Ok(self_exe) = std::env::current_exe() {
         let uninstaller_path = target_dir.join("ZeroDPI-Uninstall.exe");
         if self_exe != uninstaller_path {
-            let _ = fs::copy(&self_exe, &uninstaller_path);
+            fs::copy(&self_exe, &uninstaller_path).map_err(|e| {
+                format!(
+                    "Не удалось скопировать модуль удаления в {}: {e}",
+                    uninstaller_path.display()
+                )
+            })?;
         }
     }
 
@@ -222,6 +247,15 @@ where
     let tray_exe = target_dir.join("zerodpi-tray.exe");
     let cli_exe = target_dir.join("zerodpi.exe");
     let ico_path = target_dir.join("zerodpi.ico");
+    let clean_target_dir = strip_verbatim_path(&target_dir);
+
+    #[cfg(windows)]
+    upgrade_installed_service_files(&target_dir)?;
+
+    let dir_arg = format!(
+        "--zapret-dir \"{}\"",
+        clean_target_dir.to_string_lossy().replace('"', "")
+    );
 
     if opts.create_desktop_shortcut || opts.create_start_menu_shortcut {
         emit(InstallProgress {
@@ -233,7 +267,8 @@ where
             let _ = create_windows_shortcut(
                 &desktop_shortcut_path(),
                 &gui_exe,
-                &target_dir,
+                &clean_target_dir,
+                Some(&dir_arg),
                 Some(&ico_path),
             );
         }
@@ -243,14 +278,16 @@ where
             let _ = create_windows_shortcut(
                 &start_dir.join("ZeroDPI.lnk"),
                 &gui_exe,
-                &target_dir,
+                &clean_target_dir,
+                Some(&dir_arg),
                 Some(&ico_path),
             );
             if tray_exe.is_file() {
                 let _ = create_windows_shortcut(
                     &start_dir.join("ZeroDPI Tray.lnk"),
                     &tray_exe,
-                    &target_dir,
+                    &clean_target_dir,
+                    Some(&dir_arg),
                     Some(&ico_path),
                 );
             }
@@ -258,7 +295,8 @@ where
                 let _ = create_windows_shortcut(
                     &start_dir.join("ZeroDPI CLI.lnk"),
                     &cli_exe,
-                    &target_dir,
+                    &clean_target_dir,
+                    None,
                     Some(&ico_path),
                 );
             }
@@ -266,7 +304,9 @@ where
     }
 
     if opts.autostart_tray && tray_exe.is_file() {
-        let _ = register_tray_autostart(&tray_exe);
+        let _ = register_tray_autostart(&tray_exe, &clean_target_dir);
+    } else if !opts.autostart_tray {
+        unregister_tray_autostart();
     }
 
     if opts.register_uninstaller {
@@ -343,6 +383,9 @@ fn collect_uninstall_files(dir: &Path) -> Vec<String> {
         "extensions/browser/popup.css",
         "extensions/browser/popup.js",
         "extensions/browser/README.md",
+        "extensions/browser/icons/icon16.png",
+        "extensions/browser/icons/icon48.png",
+        "extensions/browser/icons/icon128.png",
     ]
     .into_iter()
     .map(str::to_string)
@@ -420,6 +463,11 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
             }
         }
 
+        if explicit_dir.is_none() {
+            stop_and_delete_zerodpi_service();
+        }
+        stop_running_processes();
+
         if let Some(ref dir) = target_dir {
             let mut stopped_processes = false;
             let mut files = collect_uninstall_files(dir);
@@ -463,12 +511,20 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
                 }
             }
 
-            for sub in ["extensions\\browser", "extensions", "bin"] {
+            for sub in ["logs", "data", "lists", "backups"] {
+                let _ = fs::remove_dir_all(dir.join(sub));
+            }
+            for sub in [
+                "extensions\\browser\\icons",
+                "extensions\\browser",
+                "extensions",
+                "bin",
+            ] {
                 let _ = fs::remove_dir(dir.join(sub));
             }
         }
 
-        if matches_registered {
+        if matches_registered && explicit_dir.is_none() {
             let _ = fs::remove_file(desktop_shortcut_path());
             let start_dir = start_menu_dir();
             for lnk in ["ZeroDPI.lnk", "ZeroDPI Tray.lnk", "ZeroDPI CLI.lnk"] {
@@ -476,11 +532,13 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
             }
             let _ = fs::remove_dir(&start_dir);
             let _ = hkcu.delete_subkey_all(UNINSTALL_REG_SUBKEY);
+            let _ = hkcu.delete_subkey_all(r"Software\Classes\zerodpi");
             if let Ok(run_key) =
                 hkcu.open_subkey_with_flags(RUN_REG_SUBKEY, winreg::enums::KEY_WRITE)
             {
                 let _ = run_key.delete_value(RUN_REG_VALUE_NAME);
             }
+            cleanup_host_zerodpi_artifacts();
         }
 
         if interactive {
@@ -557,11 +615,328 @@ fn system32_tool(name: &str) -> String {
 }
 
 #[cfg(windows)]
+fn is_elevated_admin() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(proc_h: *mut c_void, access: u32, tok: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            tok: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&raw mut elev).cast::<c_void>(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elev.token_is_elevated != 0
+    }
+}
+
+pub fn relaunch_installer_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::{OsStr, c_void};
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+
+        const SW_SHOWNORMAL: i32 = 1;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                op: *const u16,
+                file: *const u16,
+                params: *const u16,
+                dir: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+
+        fn wide_null(s: &OsStr) -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let cwd = std::env::current_dir().ok();
+        let op_w = wide_null(OsStr::new("runas"));
+        let exe_w = wide_null(exe.as_os_str());
+        let param_w = wide_null(OsStr::new("--no-elevate"));
+        let cwd_w = cwd.as_deref().map(|p| wide_null(p.as_os_str()));
+        let rc = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op_w.as_ptr(),
+                exe_w.as_ptr(),
+                param_w.as_ptr(),
+                cwd_w.as_ref().map_or(null(), |v| v.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        };
+        rc > 32
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn check_install_privileges(target_dir: &Path) -> Result<(), String> {
+    if !is_elevated_admin() {
+        let sc = system32_tool("sc.exe");
+        let svc_active = Command::new(&sc)
+            .args(["query", "ZeroDPI"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let pf_svc_exists = std::env::var("ProgramFiles")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|pf| {
+                PathBuf::from(pf.trim())
+                    .join("ZeroDPI")
+                    .join("zerodpi.exe")
+                    .is_file()
+            });
+        if svc_active || pf_svc_exists {
+            return Err(
+                "NEEDS_ELEVATION: Для обновления службы ZeroDPI требуются права администратора."
+                    .to_string(),
+            );
+        }
+
+        // Probe directory writability on nearest existing ancestor.
+        let mut probe_base = target_dir.to_path_buf();
+        while !probe_base.exists() {
+            let Some(parent) = probe_base.parent() else {
+                break;
+            };
+            probe_base = parent.to_path_buf();
+        }
+        if probe_base.is_dir() {
+            let probe_file =
+                probe_base.join(format!(".zerodpi_write_probe_{}", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe_file)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&probe_file);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(
+                        "NEEDS_ELEVATION: Для установки в выбранную папку требуются права администратора."
+                            .to_string(),
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_service_stopped(sc: &str, name: &str, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let out = Command::new(sc)
+            .args(["query", name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                if !o.status.success() || text.contains("STOPPED") {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+#[cfg(windows)]
+fn stop_and_delete_zerodpi_service() {
+    let sc = system32_tool("sc.exe");
+    let _ = Command::new(&sc)
+        .args(["stop", "ZeroDPI"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = wait_for_service_stopped(&sc, "ZeroDPI", std::time::Duration::from_secs(10));
+    let _ = Command::new(&sc)
+        .args(["delete", "ZeroDPI"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = Command::new(&sc)
+        .args(["stop", "WinDivert"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = Command::new(&sc)
+        .args(["stop", "WinDivert1.4"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+#[cfg(windows)]
+fn cleanup_host_zerodpi_artifacts() {
+    if let Ok(pf) = std::env::var("ProgramFiles")
+        && !pf.trim().is_empty()
+    {
+        let pf_dir = PathBuf::from(pf.trim()).join("ZeroDPI");
+        if pf_dir.exists() {
+            let _ = fs::remove_dir_all(&pf_dir);
+        }
+    }
+    if let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        let pd_dir = PathBuf::from(pd.trim()).join("ZeroDPI");
+        if pd_dir.exists() {
+            let _ = fs::remove_dir_all(&pd_dir);
+        }
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA")
+        && !la.trim().is_empty()
+    {
+        let la_dir = PathBuf::from(la.trim()).join("ZeroDPI");
+        let _ = fs::remove_dir_all(la_dir.join("gui-profile"));
+        let _ = fs::remove_file(la_dir.join("tray-bridge.token"));
+        let _ = fs::remove_dir(&la_dir);
+    }
+}
+
+#[cfg(windows)]
+fn upgrade_installed_service_files(target_dir: &Path) -> Result<(), String> {
+    let Ok(pf) = std::env::var("ProgramFiles") else {
+        return Ok(());
+    };
+    if pf.trim().is_empty() {
+        return Ok(());
+    }
+    let svc_dir = PathBuf::from(pf.trim()).join("ZeroDPI");
+    let svc_exe = svc_dir.join("zerodpi.exe");
+    if !svc_exe.is_file() || same_windows_path(target_dir, &svc_dir) {
+        return Ok(());
+    }
+    let src_exe = target_dir.join("zerodpi.exe");
+    if !src_exe.is_file() {
+        return Ok(());
+    }
+    let sc = system32_tool("sc.exe");
+    let was_running = Command::new(&sc)
+        .args(["query", "ZeroDPI"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"));
+    if was_running {
+        let _ = Command::new(&sc)
+            .args(["stop", "ZeroDPI"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if !wait_for_service_stopped(&sc, "ZeroDPI", std::time::Duration::from_secs(10)) {
+            return Err(
+                "Не удалось остановить службу ZeroDPI за 10 секунд для обновления файлов."
+                    .to_string(),
+            );
+        }
+    }
+    fs::copy(&src_exe, &svc_exe).map_err(|e| {
+        format!(
+            "Не удалось обновить бинарник службы {}: {e}",
+            svc_exe.display()
+        )
+    })?;
+    for rel in ["bin/WinDivert.dll", "bin/WinDivert64.sys"] {
+        let src = target_dir.join(rel);
+        let dst = svc_dir.join(rel);
+        if src.is_file() {
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)
+                    .map_err(|e| format!("Не удалось создать папку {}: {e}", p.display()))?;
+            }
+            if let Err(e) = fs::copy(&src, &dst) {
+                let _ = Command::new(&sc)
+                    .args(["stop", "WinDivert"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                let _ = Command::new(&sc)
+                    .args(["stop", "WinDivert1.4"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                fs::copy(&src, &dst).map_err(|e2| {
+                    format!("Не удалось обновить драйвер {}: {e2} ({e})", dst.display())
+                })?;
+            }
+        }
+    }
+    if was_running {
+        let st = Command::new(&sc)
+            .args(["start", "ZeroDPI"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Не удалось запустить службу ZeroDPI после обновления: {e}"))?;
+        if !st.status.success() {
+            return Err(format!(
+                "Служба ZeroDPI не запустилась после обновления ({})",
+                String::from_utf8_lossy(&st.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn stop_running_processes() {
     let _ = Command::new(system32_tool("taskkill.exe"))
         .args([
             "/F",
             "/T",
+            "/IM",
+            "zerodpi.exe",
             "/IM",
             "zerodpi-gui.exe",
             "/IM",
@@ -595,7 +970,7 @@ fn schedule_self_cleanup(self_exe: &Path, install_dir: &Path) {
         .spawn();
 }
 
-fn register_tray_autostart(tray_exe: &Path) -> Result<(), String> {
+fn register_tray_autostart(tray_exe: &Path, zapret_dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use winreg::RegKey;
@@ -605,15 +980,38 @@ fn register_tray_autostart(tray_exe: &Path) -> Result<(), String> {
         let (key, _) = hkcu
             .create_subkey(RUN_REG_SUBKEY)
             .map_err(|e| format!("Не удалось открыть ключ автозапуска: {e}"))?;
-        let val = format!("\"{}\"", tray_exe.display());
+        let clean_exe = strip_verbatim_path(tray_exe);
+        let clean_dir = strip_verbatim_path(zapret_dir);
+        let val = format!(
+            "\"{}\" --zapret-dir \"{}\"",
+            clean_exe.display(),
+            clean_dir.display()
+        );
         key.set_value(RUN_REG_VALUE_NAME, &val)
             .map_err(|e| format!("Не удалось записать автозапуск трея: {e}"))?;
     }
     #[cfg(not(windows))]
     {
-        let _ = (tray_exe, RUN_REG_VALUE_NAME);
+        let _ = (tray_exe, zapret_dir, RUN_REG_VALUE_NAME);
     }
     Ok(())
+}
+
+fn unregister_tray_autostart() {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey_with_flags(RUN_REG_SUBKEY, KEY_WRITE) {
+            let _ = key.delete_value(RUN_REG_VALUE_NAME);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (RUN_REG_SUBKEY, RUN_REG_VALUE_NAME);
+    }
 }
 
 fn register_in_windows_uninstall(
@@ -631,21 +1029,19 @@ fn register_in_windows_uninstall(
             .create_subkey(UNINSTALL_REG_SUBKEY)
             .map_err(|e| format!("Не удалось записать ключ удаления в реестр: {e}"))?;
 
-        let uninstall_exe = install_dir.join("ZeroDPI-Uninstall.exe");
+        let clean_dir = strip_verbatim_path(install_dir);
+        let uninstall_exe = clean_dir.join("ZeroDPI-Uninstall.exe");
         let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
         let icon_str = if ico_path.is_file() {
-            ico_path.to_string_lossy().to_string()
+            strip_verbatim_path(ico_path).to_string_lossy().to_string()
         } else {
-            app_exe.to_string_lossy().to_string()
+            strip_verbatim_path(app_exe).to_string_lossy().to_string()
         };
 
         let _ = key.set_value("DisplayName", &"ZeroDPI");
         let _ = key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"));
         let _ = key.set_value("Publisher", &"ZeroDPI");
-        let _ = key.set_value(
-            "InstallLocation",
-            &install_dir.to_string_lossy().to_string(),
-        );
+        let _ = key.set_value("InstallLocation", &clean_dir.to_string_lossy().to_string());
         let _ = key.set_value("DisplayIcon", &icon_str);
         let _ = key.set_value("UninstallString", &uninstall_cmd);
         let _ = key.set_value("NoModify", &1u32);
@@ -658,7 +1054,47 @@ fn register_in_windows_uninstall(
     Ok(())
 }
 
+#[cfg(windows)]
+fn expand_windows_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '%'
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '%')
+        {
+            let name: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+            if !name.is_empty()
+                && let Ok(val) = std::env::var(&name)
+            {
+                out.push_str(&val);
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn desktop_shortcut_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+            && let Ok(raw) = key.get_value::<String, _>("Desktop")
+        {
+            let expanded = expand_windows_env_vars(raw.trim());
+            if !expanded.is_empty() {
+                return PathBuf::from(expanded).join("ZeroDPI.lnk");
+            }
+        }
+    }
     let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(profile).join("Desktop").join("ZeroDPI.lnk")
 }
@@ -686,19 +1122,23 @@ fn create_windows_shortcut(
     lnk_path: &Path,
     target_exe: &Path,
     working_dir: &Path,
+    args: Option<&str>,
     ico_path: Option<&Path>,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
+        let clean_target = strip_verbatim_path(target_exe);
+        let clean_wd = strip_verbatim_path(working_dir);
         let icon_loc = ico_path
             .filter(|p| p.is_file())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("{},0", target_exe.display()));
-        let script = "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:ZDPI_LNK); $s.TargetPath = $env:ZDPI_TGT; $s.WorkingDirectory = $env:ZDPI_WD; $s.IconLocation = $env:ZDPI_ICO; $s.Save()";
+            .map(|p| strip_verbatim_path(p).to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{},0", clean_target.display()));
+        let script = "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:ZDPI_LNK); $s.TargetPath = $env:ZDPI_TGT; if ($env:ZDPI_ARGS) { $s.Arguments = $env:ZDPI_ARGS }; $s.WorkingDirectory = $env:ZDPI_WD; $s.IconLocation = $env:ZDPI_ICO; $s.Save()";
         let out = Command::new(powershell_path())
             .env("ZDPI_LNK", lnk_path.to_string_lossy().as_ref())
-            .env("ZDPI_TGT", target_exe.to_string_lossy().as_ref())
-            .env("ZDPI_WD", working_dir.to_string_lossy().as_ref())
+            .env("ZDPI_TGT", clean_target.to_string_lossy().as_ref())
+            .env("ZDPI_ARGS", args.unwrap_or(""))
+            .env("ZDPI_WD", clean_wd.to_string_lossy().as_ref())
             .env("ZDPI_ICO", &icon_loc)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -710,7 +1150,7 @@ fn create_windows_shortcut(
     }
     #[cfg(not(windows))]
     {
-        let _ = (lnk_path, target_exe, working_dir, ico_path);
+        let _ = (lnk_path, target_exe, working_dir, args, ico_path);
     }
     Ok(())
 }
@@ -722,6 +1162,8 @@ mod tests {
     #[test]
     fn rejects_unsafe_install_dirs() {
         assert!(validate_install_dir(Path::new("")).is_err());
+        assert!(validate_install_dir(Path::new("ZeroDPI")).is_err());
+        assert!(validate_install_dir(Path::new(r".\ZeroDPI")).is_err());
         assert!(validate_install_dir(Path::new(r"C:\")).is_err());
         assert!(validate_install_dir(Path::new(r"D:\")).is_err());
         assert!(validate_install_dir(Path::new(r"C:\Windows")).is_err());
@@ -730,6 +1172,10 @@ mod tests {
         assert!(validate_install_dir(Path::new(r"D:\Apps\..\ZeroDPI")).is_err());
         assert!(validate_install_dir(Path::new(r"\\server\share\ZeroDPI")).is_err());
         assert!(validate_install_dir(Path::new(r"D:\Apps\ZeroDPI")).is_ok());
+        assert_eq!(
+            strip_verbatim_path(Path::new(r"\\?\D:\Apps\ZeroDPI")),
+            PathBuf::from(r"D:\Apps\ZeroDPI")
+        );
     }
 
     #[test]

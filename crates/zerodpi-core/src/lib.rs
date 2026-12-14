@@ -5,6 +5,7 @@
 pub mod bandit;
 pub mod config;
 pub mod evolve;
+pub mod https_fetch;
 pub mod isp;
 pub mod logging;
 pub mod nsga2;
@@ -21,8 +22,9 @@ pub use bandit::{
 
 pub use config::{
     AppConfig, AppPaths, EvolutionConfig, FitnessConfig, HubConfig, InterfaceMode, IspLookupMode,
-    ProbeConfig, SafetyConfig, StorageConfig, TargetSpec, TargetsConfig, ZapretDirSource,
-    atomic_write, is_valid_zapret_dir, read_zapret_hostlist, set_hub_auto_report,
+    ProbeConfig, RoutingConfig, SafetyConfig, StorageConfig, TargetSpec, TargetsConfig,
+    ZapretDirSource, atomic_write, is_valid_zapret_dir, patch_yaml_section_key,
+    read_zapret_hostlist, set_hub_auto_report,
 };
 pub use evolve::{
     DryRunEvaluator, EvolutionProgressEvent, EvolutionSummary, GenerationStat, Rng64,
@@ -56,6 +58,7 @@ pub use qr::{QrEcLevel, QrMatrix, encode_qr, render_qr_svg, render_qr_terminal};
 pub use report::{ReportContext, generate_html_report};
 pub use store::{CacheStore, CachedEvaluation, EvalSource, RankedStrategy, WatchSample};
 pub use sync_bundle::{
-    SYNC_CODE_PREFIX, SyncBundleV1, SyncRelayEndpoint, SyncTgProxyConfig, decode_sync_code,
+    COMPACT_QR_PREFIX, CompactQrPayload, SYNC_CODE_PREFIX, SyncBundleV1, SyncRelayEndpoint,
+    SyncTgProxyConfig, decode_compact_qr_code, decode_sync_code, encode_compact_qr_code,
     encode_sync_code,
 };

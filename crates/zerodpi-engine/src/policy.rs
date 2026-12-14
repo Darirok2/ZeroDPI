@@ -179,15 +179,13 @@ impl CompiledPolicy {
         let bin_dir = zapret_dir.join("bin");
         let lists_dir = zapret_dir.join("lists");
 
-        let mut exclude_hosts = load_host_matcher(&[
-            &lists_dir.join("list-exclude.txt"),
-            &lists_dir.join("list-exclude-user.txt"),
-        ]);
+        let mut exclude_hosts = load_host_matcher(&[&lists_dir.join("list-exclude.txt")]);
         if exclude_hosts.is_empty() {
             for d in ["gosuslugi.ru", "sberbank.ru", "vk.com", "yandex.ru"] {
                 exclude_hosts.insert(d);
             }
         }
+        merge_host_matcher_file(&mut exclude_hosts, &lists_dir.join("list-exclude-user.txt"));
         // Hard safety invariant: Riot Games domains must ALWAYS be excluded even on stock lists.
         for d in [
             "riotgames.com",
@@ -229,10 +227,7 @@ impl CompiledPolicy {
                 google_hosts.insert(d);
             }
         }
-        let mut general_hosts = load_host_matcher(&[
-            &lists_dir.join("list-general.txt"),
-            &lists_dir.join("list-general-user.txt"),
-        ]);
+        let mut general_hosts = load_host_matcher(&[&lists_dir.join("list-general.txt")]);
         if general_hosts.is_empty() {
             for d in [
                 "discord.com",
@@ -248,6 +243,7 @@ impl CompiledPolicy {
                 general_hosts.insert(d);
             }
         }
+        merge_host_matcher_file(&mut general_hosts, &lists_dir.join("list-general-user.txt"));
         let mut general_ips = load_ip_matcher(&[&lists_dir.join("ipset-all.txt")]);
         general_ips.finalize();
 
@@ -430,13 +426,16 @@ impl PolicyHotSwap {
     }
 
     pub fn snapshot(&self) -> Arc<CompiledPolicy> {
-        self.current.read().expect("policy rwlock poisoned").clone()
+        self.current
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Atomically publishes a new compiled policy and increments generation counter.
     pub fn swap(&self, next: Arc<CompiledPolicy>) -> u64 {
         {
-            let mut guard = self.current.write().expect("policy rwlock poisoned");
+            let mut guard = self.current.write().unwrap_or_else(|p| p.into_inner());
             *guard = next;
         }
         self.generation
@@ -480,20 +479,21 @@ impl LocalPolicyCache {
 fn load_host_matcher(paths: &[&Path]) -> HostMatcher {
     let mut m = HostMatcher::new();
     for p in paths {
-        if let Ok(raw) = fs::read_to_string(p) {
-            for line in raw.lines() {
-                let t = line.trim();
-                if t.is_empty()
-                    || t.starts_with('#')
-                    || t.eq_ignore_ascii_case("domain.example.abc")
-                {
-                    continue;
-                }
-                m.insert(t);
-            }
-        }
+        merge_host_matcher_file(&mut m, p);
     }
     m
+}
+
+fn merge_host_matcher_file(m: &mut HostMatcher, p: &Path) {
+    if let Ok(raw) = fs::read_to_string(p) {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.eq_ignore_ascii_case("domain.example.abc") {
+                continue;
+            }
+            m.insert(t);
+        }
+    }
 }
 
 fn load_ip_matcher(paths: &[&Path]) -> IpMatcher {
@@ -770,5 +770,50 @@ mod tests {
         let (cur3, chg3) = cache.get_with_changed(&slot);
         assert_eq!(cur3.genome_id, "g2");
         assert!(!chg3);
+    }
+
+    #[test]
+    fn test_user_hostlists_preserve_builtin_defaults() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("zdpi_userlist_{}_{nonce}", std::process::id()));
+        let lists = base.join("lists");
+        fs::create_dir_all(&lists).unwrap();
+        fs::write(
+            lists.join("list-general-user.txt"),
+            "custom-blocked.example\n",
+        )
+        .unwrap();
+        fs::write(
+            lists.join("list-exclude-user.txt"),
+            "custom-direct.example\n",
+        )
+        .unwrap();
+
+        let genome = StrategyGenome {
+            id: "g".into(),
+            name: "G".into(),
+            branches: vec![],
+        };
+        let pol = CompiledPolicy::compile(&genome, &base).unwrap();
+        assert!(pol.general_matcher.include_hosts.matches("discord.com"));
+        assert!(pol.general_matcher.include_hosts.matches("cloudflare.com"));
+        assert!(
+            pol.general_matcher
+                .include_hosts
+                .matches("custom-blocked.example")
+        );
+        assert!(pol.general_matcher.exclude_hosts.matches("sberbank.ru"));
+        assert!(pol.general_matcher.exclude_hosts.matches("gosuslugi.ru"));
+        assert!(
+            pol.general_matcher
+                .exclude_hosts
+                .matches("custom-direct.example")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

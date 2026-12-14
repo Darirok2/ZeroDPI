@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use zerodpi_engine::DesyncStats;
+use zerodpi_engine::{DesyncStats, is_hard_protected_domain};
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\zerodpi_ctl";
+pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\zerodpi_status";
 pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -24,6 +25,16 @@ pub enum IpcRequest {
     GetStats,
     ReloadLists,
     GetStatus,
+    AddUserDomain {
+        domain: String,
+        #[serde(default)]
+        exclude: bool,
+    },
+    RemoveUserDomain {
+        domain: String,
+        #[serde(default)]
+        exclude: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +71,12 @@ pub enum IpcResponse {
         genome_hash: String,
         uptime_secs: u64,
     },
+    DomainUpdated {
+        domain: String,
+        exclude: bool,
+        changed: bool,
+        generation: u64,
+    },
     Error {
         message: String,
     },
@@ -95,7 +112,8 @@ pub fn compute_traffic_light(
         Some(
             IpcResponse::Status { running: true, .. }
             | IpcResponse::Pong { .. }
-            | IpcResponse::Reloaded { .. },
+            | IpcResponse::Reloaded { .. }
+            | IpcResponse::DomainUpdated { .. },
         ) => None,
     };
 
@@ -137,6 +155,7 @@ pub struct ServiceSnapshot {
     pub light: TrafficLightState,
     pub running: bool,
     pub strategy_name: Option<String>,
+    pub genome_hash: Option<String>,
     pub packets_seen: u64,
     pub packets_desynced: u64,
     pub reflex_promoted_hosts: u64,
@@ -150,6 +169,7 @@ impl ServiceSnapshot {
             light: TrafficLightState::Red,
             running: false,
             strategy_name: None,
+            genome_hash: None,
             packets_seen: 0,
             packets_desynced: 0,
             reflex_promoted_hosts: 0,
@@ -167,10 +187,11 @@ pub fn query_service_snapshot(pipe_name: Option<&str>) -> ServiceSnapshot {
         Err(err) => return ServiceSnapshot::offline(Some(format!("{err:#}"))),
     };
 
-    let (running, strategy_name, uptime_secs, status_err) = match &status_resp {
+    let (running, strategy_name, genome_hash, uptime_secs, status_err) = match &status_resp {
         IpcResponse::Status {
             running,
             strategy_name,
+            genome_hash,
             uptime_secs,
             ..
         } => (
@@ -180,6 +201,11 @@ pub fn query_service_snapshot(pipe_name: Option<&str>) -> ServiceSnapshot {
             } else {
                 Some(strategy_name.clone())
             },
+            if genome_hash.is_empty() {
+                None
+            } else {
+                Some(genome_hash.clone())
+            },
             *uptime_secs,
             None,
         ),
@@ -188,6 +214,7 @@ pub fn query_service_snapshot(pipe_name: Option<&str>) -> ServiceSnapshot {
         }
         other => (
             false,
+            None,
             None,
             0,
             Some(format!("unexpected status response: {other:?}")),
@@ -199,6 +226,7 @@ pub fn query_service_snapshot(pipe_name: Option<&str>) -> ServiceSnapshot {
             light: TrafficLightState::Red,
             running: false,
             strategy_name,
+            genome_hash,
             packets_seen: 0,
             packets_desynced: 0,
             reflex_promoted_hosts: 0,
@@ -213,28 +241,41 @@ pub fn query_service_snapshot(pipe_name: Option<&str>) -> ServiceSnapshot {
     };
 
     let light = compute_traffic_light(Some(&status_resp), stats_opt.as_ref());
-    let (final_strategy, packets_seen, packets_desynced, reflex_promoted_hosts, final_uptime) =
-        if let Some(live) = stats_opt {
-            let strat = if live.strategy_name.is_empty() {
-                strategy_name
-            } else {
-                Some(live.strategy_name)
-            };
-            (
-                strat,
-                live.stats.packets_seen,
-                live.stats.packets_desynced,
-                live.stats.reflex_promoted_hosts,
-                live.uptime_secs,
-            )
+    let (
+        final_strategy,
+        final_hash,
+        packets_seen,
+        packets_desynced,
+        reflex_promoted_hosts,
+        final_uptime,
+    ) = if let Some(live) = stats_opt {
+        let strat = if live.strategy_name.is_empty() {
+            strategy_name
         } else {
-            (strategy_name, 0, 0, 0, uptime_secs)
+            Some(live.strategy_name)
         };
+        let hash = if live.genome_hash.is_empty() {
+            genome_hash
+        } else {
+            Some(live.genome_hash)
+        };
+        (
+            strat,
+            hash,
+            live.stats.packets_seen,
+            live.stats.packets_desynced,
+            live.stats.reflex_promoted_hosts,
+            live.uptime_secs,
+        )
+    } else {
+        (strategy_name, genome_hash, 0, 0, 0, uptime_secs)
+    };
 
     ServiceSnapshot {
         light,
         running,
         strategy_name: final_strategy,
+        genome_hash: final_hash,
         packets_seen,
         packets_desynced,
         reflex_promoted_hosts,
@@ -368,7 +409,85 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Atomically appends a normalized domain to `zapret_dir/lists/<filename>` (deduplicated
-/// case-insensitively) and triggers `ReloadLists` over the Named Pipe IPC channel.
+/// case-insensitively) and adds/reloads it in the running service via Named Pipe IPC.
+fn default_service_lists_dir(zapret_dir: &Path) -> Option<std::path::PathBuf> {
+    let pf = std::env::var("ProgramFiles").ok()?;
+    let trimmed = pf.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let svc_lists = std::path::PathBuf::from(trimmed)
+        .join("ZeroDPI")
+        .join("lists");
+    let local_lists = zapret_dir.join("lists");
+    let canon_svc = fs::canonicalize(&svc_lists).unwrap_or_else(|_| svc_lists.clone());
+    let canon_loc = fs::canonicalize(&local_lists).unwrap_or(local_lists);
+    if canon_svc
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&canon_loc.to_string_lossy())
+    {
+        return None;
+    }
+    if svc_lists.is_dir() {
+        Some(svc_lists)
+    } else {
+        None
+    }
+}
+
+fn add_domain_in_lists_dir(lists_dir: &Path, filename: &str, normalized: &str) -> Result<bool> {
+    fs::create_dir_all(lists_dir)
+        .with_context(|| format!("failed to create lists dir {}", lists_dir.display()))?;
+    let opposite = if filename == "list-exclude-user.txt" {
+        "list-general-user.txt"
+    } else {
+        "list-exclude-user.txt"
+    };
+    let _ = remove_domain_in_lists_dir(lists_dir, opposite, normalized);
+
+    let path = lists_dir.join(filename);
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let already_present = existing
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(normalized));
+    if already_present {
+        Ok(false)
+    } else {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(normalized);
+        updated.push('\n');
+        atomic_write(&path, updated.as_bytes())?;
+        Ok(true)
+    }
+}
+
+fn remove_domain_in_lists_dir(lists_dir: &Path, filename: &str, normalized: &str) -> Result<bool> {
+    let path = lists_dir.join(filename);
+    let Ok(existing) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = false;
+    for line in existing.lines() {
+        if line.trim().eq_ignore_ascii_case(normalized) {
+            removed = true;
+        } else if !line.trim().is_empty() {
+            kept.push(line);
+        }
+    }
+    if removed {
+        let mut body = kept.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        atomic_write(&path, body.as_bytes())?;
+    }
+    Ok(removed)
+}
+
 pub fn append_domain_and_reload(
     zapret_dir: &Path,
     filename: &str,
@@ -377,53 +496,158 @@ pub fn append_domain_and_reload(
 ) -> Result<AppendReloadOutcome> {
     validate_list_filename(filename)?;
     let normalized = normalize_user_domain(domain)?;
+    let exclude = filename == "list-exclude-user.txt";
+    if !exclude && is_hard_protected_domain(&normalized) {
+        bail!("Банк/Гос LOCK: защищённый домен нельзя направлять в обход DPI");
+    }
 
-    let lists_dir = zapret_dir.join("lists");
-    fs::create_dir_all(&lists_dir)
-        .with_context(|| format!("failed to create lists dir {}", lists_dir.display()))?;
-    let path = lists_dir.join(filename);
-
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let already_present = existing
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case(&normalized));
-
-    let added = if already_present {
-        false
-    } else {
-        let mut updated = existing;
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
+    let write_local = || -> Result<bool> {
+        let added = add_domain_in_lists_dir(&zapret_dir.join("lists"), filename, &normalized)?;
+        if let Some(svc_lists) = default_service_lists_dir(zapret_dir) {
+            let _ = add_domain_in_lists_dir(&svc_lists, filename, &normalized);
         }
-        updated.push_str(&normalized);
-        updated.push('\n');
-        atomic_write(&path, updated.as_bytes())?;
-        true
+        Ok(added)
     };
 
-    let (reloaded, generation, reload_error) = match send_ipc_request(
+    let ipc_res = send_ipc_request(
         pipe_name,
-        &IpcRequest::ReloadLists,
-        Duration::from_millis(500),
-    ) {
-        Ok(IpcResponse::Reloaded { generation, .. }) => (true, Some(generation), None),
-        Ok(IpcResponse::Error { message }) => (false, None, Some(message)),
-        Ok(other) => (
-            false,
-            None,
-            Some(format!("unexpected ReloadLists response: {other:?}")),
-        ),
-        Err(err) => (false, None, Some(format!("{err:#}"))),
+        &IpcRequest::AddUserDomain {
+            domain: normalized.clone(),
+            exclude,
+        },
+        Duration::from_millis(800),
+    );
+    match ipc_res {
+        Ok(IpcResponse::DomainUpdated {
+            changed,
+            generation,
+            ..
+        }) => {
+            let _ = write_local();
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added: changed,
+                reloaded: true,
+                generation: Some(generation),
+                reload_error: None,
+            })
+        }
+        Ok(IpcResponse::Error { message }) => {
+            let added = write_local()?;
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added,
+                reloaded: false,
+                generation: None,
+                reload_error: Some(message),
+            })
+        }
+        Ok(other) => {
+            let added = write_local()?;
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added,
+                reloaded: false,
+                generation: None,
+                reload_error: Some(format!("unexpected AddUserDomain response: {other:?}")),
+            })
+        }
+        Err(err) => {
+            let added = write_local()?;
+            let reload_error = Some(format!("{err:#}"));
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added,
+                reloaded: false,
+                generation: None,
+                reload_error,
+            })
+        }
+    }
+}
+
+/// Atomically removes a normalized domain from `zapret_dir/lists/<filename>` and triggers
+/// removal + hot-reload in the running service via Named Pipe IPC.
+pub fn remove_domain_and_reload(
+    zapret_dir: &Path,
+    filename: &str,
+    domain: &str,
+    pipe_name: Option<&str>,
+) -> Result<AppendReloadOutcome> {
+    validate_list_filename(filename)?;
+    let normalized = normalize_user_domain(domain)?;
+    let exclude = filename == "list-exclude-user.txt";
+
+    let remove_local = || -> Result<bool> {
+        let removed = remove_domain_in_lists_dir(&zapret_dir.join("lists"), filename, &normalized)?;
+        if let Some(svc_lists) = default_service_lists_dir(zapret_dir) {
+            let _ = remove_domain_in_lists_dir(&svc_lists, filename, &normalized);
+        }
+        Ok(removed)
     };
 
-    Ok(AppendReloadOutcome {
-        domain: normalized,
-        list_file: filename.to_string(),
-        added,
-        reloaded,
-        generation,
-        reload_error,
-    })
+    let ipc_res = send_ipc_request(
+        pipe_name,
+        &IpcRequest::RemoveUserDomain {
+            domain: normalized.clone(),
+            exclude,
+        },
+        Duration::from_millis(800),
+    );
+    match ipc_res {
+        Ok(IpcResponse::DomainUpdated {
+            changed,
+            generation,
+            ..
+        }) => {
+            let _ = remove_local();
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added: changed,
+                reloaded: true,
+                generation: Some(generation),
+                reload_error: None,
+            })
+        }
+        Ok(IpcResponse::Error { message }) => {
+            let removed = remove_local()?;
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added: removed,
+                reloaded: false,
+                generation: None,
+                reload_error: Some(message),
+            })
+        }
+        Ok(other) => {
+            let removed = remove_local()?;
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added: removed,
+                reloaded: false,
+                generation: None,
+                reload_error: Some(format!("unexpected RemoveUserDomain response: {other:?}")),
+            })
+        }
+        Err(err) => {
+            let removed = remove_local()?;
+            Ok(AppendReloadOutcome {
+                domain: normalized,
+                list_file: filename.to_string(),
+                added: removed,
+                reloaded: false,
+                generation: None,
+                reload_error: Some(format!("{err:#}")),
+            })
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -438,6 +662,7 @@ mod win_pipe {
 
     use super::{
         CONTROL_PIPE_NAME, IpcRequest, IpcResponse, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES,
+        STATUS_PIPE_NAME,
     };
 
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -497,7 +722,15 @@ mod win_pipe {
             .collect()
     }
 
-    fn connect_pipe_client(pipe_name: &str, timeout: Duration) -> Result<HandleGuard> {
+    enum PipeConnectError {
+        AccessDenied(anyhow::Error),
+        Other(anyhow::Error),
+    }
+
+    fn connect_pipe_client(
+        pipe_name: &str,
+        timeout: Duration,
+    ) -> std::result::Result<HandleGuard, PipeConnectError> {
         let wide_name = to_wide(pipe_name);
         let deadline = Instant::now() + timeout;
 
@@ -519,15 +752,17 @@ mod win_pipe {
 
             let err = unsafe { GetLastError() };
             if err == ERROR_ACCESS_DENIED {
-                bail!("access denied opening control pipe {pipe_name}");
+                return Err(PipeConnectError::AccessDenied(anyhow::anyhow!(
+                    "access denied opening control pipe {pipe_name}"
+                )));
             }
 
             let now = Instant::now();
             if now >= deadline {
-                bail!(
+                return Err(PipeConnectError::Other(anyhow::anyhow!(
                     "timed out connecting to control pipe {pipe_name}: {}",
                     std::io::Error::from_raw_os_error(err as i32)
-                );
+                )));
             }
 
             let remaining_ms = deadline.duration_since(now).as_millis().clamp(1, 200) as u32;
@@ -538,10 +773,10 @@ mod win_pipe {
             } else if err == ERROR_FILE_NOT_FOUND {
                 std::thread::sleep(Duration::from_millis(10.min(u64::from(remaining_ms))));
             } else {
-                bail!(
+                return Err(PipeConnectError::Other(anyhow::anyhow!(
                     "failed to open control pipe {pipe_name}: {}",
                     std::io::Error::from_raw_os_error(err as i32)
-                );
+                )));
             }
         }
     }
@@ -641,7 +876,31 @@ mod win_pipe {
             );
         }
 
-        let guard = connect_pipe_client(target, timeout)?;
+        let can_use_status_pipe = matches!(
+            req,
+            IpcRequest::Ping
+                | IpcRequest::GetStatus
+                | IpcRequest::GetStats
+                | IpcRequest::ReloadLists
+                | IpcRequest::AddUserDomain { .. }
+                | IpcRequest::RemoveUserDomain { .. }
+        );
+        let guard = match connect_pipe_client(target, timeout) {
+            Ok(g) => g,
+            Err(PipeConnectError::AccessDenied(err))
+                if target.eq_ignore_ascii_case(CONTROL_PIPE_NAME) && can_use_status_pipe =>
+            {
+                match connect_pipe_client(STATUS_PIPE_NAME, timeout) {
+                    Ok(g) => g,
+                    Err(PipeConnectError::AccessDenied(e2) | PipeConnectError::Other(e2)) => {
+                        return Err(e2).context(err);
+                    }
+                }
+            }
+            Err(PipeConnectError::AccessDenied(err) | PipeConnectError::Other(err)) => {
+                return Err(err);
+            }
+        };
         write_all_handle(guard.0, &encoded)?;
 
         let raw_line = read_bounded_line(guard.0, MAX_IPC_RESPONSE_BYTES)?

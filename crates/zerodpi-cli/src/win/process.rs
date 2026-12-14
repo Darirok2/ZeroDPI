@@ -216,10 +216,6 @@ pub const DEFAULT_TURBO_GAME_PROCESSES: &[&str] = &[
     "League of Legends.exe",
     "LeagueClient.exe",
     "LeagueClientUx.exe",
-    "RiotClientServices.exe",
-    "RiotClientUx.exe",
-    "vgc.exe",
-    "vgtray.exe",
     "cs2.exe",
     "dota2.exe",
     "r5apex.exe",
@@ -232,7 +228,6 @@ pub const DEFAULT_TURBO_GAME_PROCESSES: &[&str] = &[
     "GTA5.exe",
     "RobloxPlayerBeta.exe",
     "EasyAntiCheat_EOS.exe",
-    "BEService.exe",
     "faceitclient.exe",
 ];
 
@@ -354,9 +349,7 @@ mod tests {
         for expected in [
             "VALORANT.exe",
             "cs2.exe",
-            "vgc.exe",
             "EasyAntiCheat_EOS.exe",
-            "BEService.exe",
             "faceitclient.exe",
         ] {
             assert!(
@@ -364,6 +357,20 @@ mod tests {
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(expected)),
                 "missing {expected} from DEFAULT_TURBO_GAME_PROCESSES"
+            );
+        }
+        for excluded in [
+            "vgc.exe",
+            "vgtray.exe",
+            "BEService.exe",
+            "RiotClientServices.exe",
+            "RiotClientUx.exe",
+        ] {
+            assert!(
+                !DEFAULT_TURBO_GAME_PROCESSES
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(excluded)),
+                "always-on background process {excluded} must not trigger Game-Turbo"
             );
         }
 

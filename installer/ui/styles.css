@@ -332,13 +332,43 @@ body {
 
 .error-toast,
 .info-toast {
-  position: relative;
-  z-index: 3;
-  margin: 6px 26px 0;
-  padding: 8px 12px;
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  bottom: 64px;
+  z-index: 30;
+  max-height: 76px;
+  overflow-y: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px 8px 12px;
   font-size: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.toast-msg {
+  flex: 1;
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+
+.toast-close {
+  background: transparent;
+  border: 1px solid currentColor;
+  color: inherit;
+  width: 20px;
+  height: 20px;
+  line-height: 16px;
+  font-size: 14px;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.toast-close:hover {
+  opacity: 1;
 }
 
 .error-toast {
@@ -368,6 +398,8 @@ body {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  overflow-y: auto;
+  overflow-x: hidden;
   opacity: 0;
   transform: translateX(18px);
   pointer-events: none;

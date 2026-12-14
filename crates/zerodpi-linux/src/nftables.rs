@@ -91,17 +91,32 @@ pub fn generate_nftables_rules(cfg: &NftablesConfig) -> String {
     out.push_str("flush table inet zerodpi\n\n");
     out.push_str("table inet zerodpi {\n");
 
-    if cfg.include_lan_forward {
-        out.push_str("    chain forward {\n");
-        out.push_str("        type filter hook forward priority mangle; policy accept;\n");
-        append_chain_body(&mut out, cfg);
-        out.push_str("    }\n\n");
-    }
-
+    // Single postrouting hook strictly AFTER srcnat (priority 100 -> 300) so MASQUERADE/SNAT
+    // translates LAN 192.168.x.x sources BEFORE packets enter NFQUEUE (avoids double-queueing
+    // and avoids leaking un-NATted fake packets onto WAN).
     out.push_str("    chain postrouting {\n");
-    out.push_str("        type filter hook postrouting priority mangle; policy accept;\n");
+    out.push_str("        type filter hook postrouting priority 300; policy accept;\n");
     append_chain_body(&mut out, cfg);
     out.push_str("    }\n");
+
+    // Capture inbound SYN-ACK and RST packets (router-local and LAN-forwarded) so AutoTTL,
+    // Fake-RST Shield, and Live Reflex work on Linux routers without touching bulk download traffic.
+    if !cfg.tcp_ports.is_empty() {
+        let tcp_list = format_port_set(&cfg.tcp_ports);
+        out.push_str("\n    chain prerouting {\n");
+        out.push_str("        type filter hook prerouting priority -150; policy accept;\n");
+        out.push_str("        iifname \"lo\" return\n");
+        out.push_str(
+            "        ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16 } return\n",
+        );
+        out.push_str("        ip6 saddr { ::1/128, fc00::/7, fe80::/10 } return\n");
+        let _ = writeln!(
+            out,
+            "        tcp sport {{ {tcp_list} }} tcp flags & (syn|ack|rst) != 0 ct bytes < 8192 queue num {} bypass",
+            cfg.queue_num
+        );
+        out.push_str("    }\n");
+    }
     out.push_str("}\n");
     out
 }
@@ -203,8 +218,9 @@ mod tests {
     fn test_default_nftables_rules() {
         let rules = generate_nftables_rules(&NftablesConfig::default());
         assert!(rules.contains("table inet zerodpi"));
-        assert!(rules.contains("chain forward"));
+        assert!(!rules.contains("chain forward"));
         assert!(rules.contains("chain postrouting"));
+        assert!(rules.contains("priority 300"));
         assert!(rules.contains("oifname \"lo\" return"));
         assert!(rules.contains("meta mark & 0x1000 != 0 return"));
         assert!(rules.contains("10.0.0.0/8"));
@@ -215,6 +231,8 @@ mod tests {
         assert!(rules.contains("udp dport 27000-27100 return"));
         assert!(rules.contains("tcp dport { 80, 443 } queue num 200 bypass"));
         assert!(rules.contains("udp dport { 443 } queue num 200 bypass"));
+        assert!(rules.contains("chain prerouting"));
+        assert!(rules.contains("tcp sport { 80, 443 } tcp flags & (syn|ack|rst) != 0 ct bytes < 8192 queue num 200 bypass"));
     }
 
     #[test]

@@ -781,8 +781,14 @@ fn parse_connect_authority(authority: &str) -> Result<TargetAddr, RouterError> {
     let (host, port_str) = trimmed
         .rsplit_once(':')
         .ok_or_else(|| RouterError::Protocol("CONNECT target must be host:port".into()))?;
-    if host.is_empty() {
-        return Err(RouterError::Protocol("empty host in CONNECT target".into()));
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(RouterError::Protocol(
+            "invalid or empty host in CONNECT target".into(),
+        ));
     }
     let port: u16 = port_str
         .parse()
@@ -815,6 +821,15 @@ async fn read_socks_target(client: &mut TcpStream, atyp: u8) -> Result<TargetAdd
             client.read_exact(&mut buf).await?;
             let host = String::from_utf8(buf[..len].to_vec())
                 .map_err(|_| RouterError::Protocol("invalid UTF-8 domain name".into()))?;
+            if host.is_empty()
+                || host
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                return Err(RouterError::Protocol(
+                    "invalid control/whitespace character in SOCKS5 domain".into(),
+                ));
+            }
             let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
             Ok(TargetAddr::Domain(host, port))
         }

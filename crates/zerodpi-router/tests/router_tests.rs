@@ -245,20 +245,27 @@ fn four_lane_routing_enforces_direct_exclusions_tgws_vpn_and_dpi_bypass() {
         );
     }
 
-    // Priority 2: TgWsProxy
-    for tg_host in [
-        "web.telegram.org",
-        "t.me",
-        "tdesktop.com",
-        "telegram.me",
-        "telegra.ph",
-        "149.154.167.51",
-    ] {
-        let res = policy.classify_host(tg_host, 443);
+    // Priority 2: TgWsProxy routes Telegram DC IPs only; web domains stay on DpiBypass.
+    for tg_ip in ["149.154.167.51", "91.108.56.100"] {
+        let res = policy.classify_host(tg_ip, 443);
         assert_eq!(
             res.decision,
             RouteDecision::TgWsProxy,
-            "host {tg_host} should route to TgWsProxy"
+            "Telegram DC IP {tg_ip} should route to TgWsProxy"
+        );
+    }
+    for tg_web in [
+        "kws4.web.telegram.org",
+        "web.telegram.org",
+        "t.me",
+        "telegram.org",
+        "tdesktop.com",
+    ] {
+        let res = policy.classify_host(tg_web, 443);
+        assert_eq!(
+            res.decision,
+            RouteDecision::DpiBypass,
+            "Telegram web domain {tg_web} must stay on DpiBypass (never TgWsProxy loop)"
         );
     }
 
@@ -662,8 +669,8 @@ async fn e2e_loopback_socks5_and_http_connect_route_counters_and_upstream_isolat
     socks5_roundtrip(proxy_addr, "ipblocked.example", 443, b"hello-vpn-socks").await;
     http_connect_roundtrip(proxy_addr, "ipblocked.example", 443, b"hello-vpn-http").await;
 
-    // 4. TgWsProxy via SOCKS5
-    socks5_roundtrip(proxy_addr, "web.telegram.org", 443, b"hello-tg").await;
+    // 4. TgWsProxy via SOCKS5 (Telegram DC IP)
+    socks5_roundtrip(proxy_addr, "149.154.167.51", 443, b"hello-tg").await;
 
     let snap = stats.snapshot();
     assert_eq!(snap.connections_total, 7);
@@ -679,7 +686,7 @@ async fn e2e_loopback_socks5_and_http_connect_route_counters_and_upstream_isolat
     assert_eq!(vpn_targets, vec!["ipblocked.example", "ipblocked.example"]);
 
     let tg_targets = tg_seen_targets.lock().await.clone();
-    assert_eq!(tg_targets, vec!["web.telegram.org"]);
+    assert_eq!(tg_targets, vec!["149.154.167.51"]);
 
     let _ = shutdown_tx.send(true);
     handle.await.unwrap().unwrap();
@@ -852,4 +859,139 @@ async fn e2e_http_upstream_and_missing_upstream_error_tracking() {
 
     let _ = err_tx.send(true);
     err_handle.await.unwrap().unwrap();
+}
+
+#[test]
+fn parses_trojan_hy2_vless_ws_and_redacts_https_subscription_urls() {
+    use zerodpi_router::{
+        Hysteria2Config, TrojanConfig, VpnSubscriptionConfig, try_build_profile_outbound,
+    };
+
+    let trojan_uri = "trojan://super-secret-pw@edge.example.com:443?sni=cdn.example.com&type=ws&path=%2Fws-tun&host=ws.example.com&alpn=h2,http/1.1&fp=firefox#Trojan%20EU";
+    let tr = TrojanConfig::parse(trojan_uri).expect("trojan URI");
+    assert_eq!(tr.password, "super-secret-pw");
+    assert_eq!(tr.server, "edge.example.com");
+    assert_eq!(tr.port, 443);
+    assert_eq!(tr.path.as_deref(), Some("/ws-tun"));
+    assert_eq!(tr.host.as_deref(), Some("ws.example.com"));
+    assert_eq!(tr.alpn, vec!["h2", "http/1.1"]);
+    assert!(!tr.redacted_summary().contains("super-secret-pw"));
+
+    let tr_prof = PersonalVpnProfile::parse(trojan_uri).expect("trojan profile");
+    let tr_out = try_build_profile_outbound("personal-vpn", &tr_prof).unwrap();
+    assert_eq!(tr_out["type"], "trojan");
+    assert_eq!(tr_out["password"], "super-secret-pw");
+    assert_eq!(tr_out["transport"]["type"], "ws");
+    assert_eq!(tr_out["transport"]["path"], "/ws-tun");
+    assert_eq!(tr_out["transport"]["headers"]["Host"], "ws.example.com");
+
+    let hy2_uri = "hy2://hy2-secret-pass@quic.example.net:443,20000-25000?sni=quic.example.net&obfs=salamander&obfs-password=obfs-secret&alpn=h3&insecure=1#Hy2%20Fast";
+    let hy2 = Hysteria2Config::parse(hy2_uri).expect("hy2 URI");
+    assert_eq!(hy2.password, "hy2-secret-pass");
+    assert_eq!(hy2.port, 443);
+    assert_eq!(hy2.obfs.as_deref(), Some("salamander"));
+    assert_eq!(hy2.obfs_password.as_deref(), Some("obfs-secret"));
+    assert!(hy2.insecure);
+    assert!(!hy2.redacted_summary().contains("hy2-secret-pass"));
+    assert!(!hy2.redacted_summary().contains("obfs-secret"));
+
+    let hy2_prof = PersonalVpnProfile::parse(hy2_uri).expect("hy2 profile");
+    let hy2_out = try_build_profile_outbound("personal-vpn", &hy2_prof).unwrap();
+    assert_eq!(hy2_out["type"], "hysteria2");
+    assert_eq!(hy2_out["obfs"]["type"], "salamander");
+    assert_eq!(hy2_out["tls"]["insecure"], true);
+
+    let sub_url = "https://sub.tokervpn.com/MUzMeoqUBhRW_c4Y#Toker";
+    let sub = VpnSubscriptionConfig::parse(sub_url).expect("https subscription URL");
+    assert_eq!(sub.host, "sub.tokervpn.com");
+    assert_eq!(sub.url, "https://sub.tokervpn.com/MUzMeoqUBhRW_c4Y");
+    let sub_prof = PersonalVpnProfile::parse(sub_url).expect("subscription profile");
+    let summary = sub_prof.redacted_summary();
+    assert!(!summary.contains("MUzMeoqUBhRW_c4Y"));
+    assert!(summary.contains("sub.tokervpn.com/<redacted>"));
+    assert!(try_build_profile_outbound("personal-vpn", &sub_prof).is_err());
+
+    assert!(PersonalVpnProfile::parse("https://127.0.0.1/secret").is_err());
+    assert!(PersonalVpnProfile::parse("https://localhost/secret").is_err());
+}
+
+#[test]
+fn parses_subscription_bodies_plaintext_base64_and_singbox_json() {
+    use zerodpi_router::parse_subscription_body;
+
+    let uuid = "12345678-1234-4abc-8def-1234567890ab";
+    let lines = format!(
+        "# comment line\n\
+         vmess://ignored-unsupported-scheme\n\
+         vless://{uuid}@nl1.example.com:443?security=reality&pbk=PUB&sni=cdn.example.com&type=grpc&serviceName=tun#NL%20Reality\n\
+         trojan://pw123@de1.example.com:443?sni=de1.example.com#DE%20Trojan\n\
+         hy2://hy999@fi1.example.com:8443?sni=fi1.example.com#FI%20Hy2\n"
+    );
+
+    // 1. Plaintext URI list
+    let plain_nodes = parse_subscription_body(&lines).expect("plaintext subscription");
+    assert_eq!(plain_nodes.len(), 3);
+    assert_eq!(plain_nodes[0].0.name, "NL Reality");
+    assert_eq!(plain_nodes[0].0.protocol, "vless");
+    assert!(!plain_nodes[0].0.summary.contains(uuid));
+    assert_eq!(plain_nodes[1].0.protocol, "trojan");
+    assert_eq!(plain_nodes[2].0.protocol, "hysteria2");
+
+    // 2. Unpadded Base64URL list with UTF-8 BOM + whitespace
+    let b64: String = encode_b64_url_unpadded(lines.as_bytes());
+    let b64_with_bom = format!("\u{feff}  {b64}\n");
+    let b64_nodes = parse_subscription_body(&b64_with_bom).expect("base64url subscription");
+    assert_eq!(b64_nodes.len(), 3);
+    assert_eq!(b64_nodes[1].0.name, "DE Trojan");
+
+    // 3. sing-box JSON outbounds format
+    let sb_json = serde_json::json!({
+        "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "selector", "tag": "auto" },
+            {
+                "type": "vless",
+                "tag": "SG Edge",
+                "server": "sg.example.com",
+                "server_port": 443,
+                "uuid": uuid,
+                "tls": { "enabled": true, "server_name": "sg.example.com" },
+                "transport": { "type": "ws", "path": "/vless", "headers": { "Host": "cdn.sg.example.com" } }
+            },
+            {
+                "type": "hysteria2",
+                "tag": "TR Hy2",
+                "server": "tr.example.com",
+                "server_port": 443,
+                "password": "secret",
+                "tls": { "enabled": true, "server_name": "tr.example.com" }
+            }
+        ]
+    })
+    .to_string();
+    let json_nodes = parse_subscription_body(&sb_json).expect("sing-box JSON subscription");
+    assert_eq!(json_nodes.len(), 2);
+    assert_eq!(json_nodes[0].0.name, "SG Edge");
+    assert_eq!(json_nodes[1].0.name, "TR Hy2");
+    assert!(!json_nodes[0].0.summary.contains(uuid));
+    assert!(!json_nodes[1].0.summary.contains("secret"));
+}
+
+fn encode_b64_url_unpadded(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        }
+    }
+    out
 }

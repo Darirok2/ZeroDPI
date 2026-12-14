@@ -13,6 +13,8 @@ pub const MAX_FLOWS: usize = 4096;
 pub const FLOW_IDLE_MS: u64 = 30_000;
 pub const MAX_SUBNET_TTL_ENTRIES: usize = 1024;
 pub const SUBNET_TTL_IDLE_MS: u64 = 300_000;
+pub const MAX_INCLUDED_IPS: usize = 1024;
+pub const INCLUDED_IP_IDLE_MS: u64 = 300_000;
 pub const FREEZE_16KB_MIN_BYTES: u32 = 12_000;
 pub const FREEZE_16KB_MAX_BYTES: u32 = 24_576;
 
@@ -20,6 +22,7 @@ pub const FREEZE_16KB_MAX_BYTES: u32 = 24_576;
 pub struct FlowEntry {
     pub synack_ttl: Option<u8>,
     pub synack_ipid: Option<u16>,
+    pub server_isn: Option<u32>,
     pub outbound_data_pkts: u16,
     pub inbound_pkts: u16,
     pub outbound_bytes: u32,
@@ -49,9 +52,33 @@ impl FlowEntry {
         }
     }
 
+    /// Computes effective inbound stream bytes received from the server, combining
+    /// captured payload volume with the TCP sequence delta from `SYN-ACK` (`server_isn`).
+    ///
+    /// Needed because live WinDivert capture skips bulk inbound packets (`>32B`) for CPU
+    /// performance, so `inbound_bytes` alone would otherwise stay 0 when a 16KB freeze RST/FIN arrives.
+    pub fn effective_inbound_bytes(&self, current_seq: Option<u32>) -> u32 {
+        let mut eff = self.inbound_bytes;
+        if let (Some(isn), Some(seq)) = (self.server_isn, current_seq) {
+            let delta = seq.wrapping_sub(isn);
+            // Guard against random/spoofed out-of-window RST sequence numbers (>10 MiB forward delta).
+            if delta <= 10_000_000 {
+                eff = eff.max(delta);
+            }
+        }
+        eff
+    }
+
     /// Returns `true` when inbound byte volume sits inside the 16KB DPI freeze window.
     pub fn is_in_16kb_freeze_window(&self) -> bool {
-        (FREEZE_16KB_MIN_BYTES..=FREEZE_16KB_MAX_BYTES).contains(&self.inbound_bytes)
+        self.is_in_16kb_freeze_window_at(None)
+    }
+
+    /// Returns `true` when inbound byte volume (including TCP `seq - server_isn` delta)
+    /// sits inside the 16KB DPI freeze window.
+    pub fn is_in_16kb_freeze_window_at(&self, current_seq: Option<u32>) -> bool {
+        (FREEZE_16KB_MIN_BYTES..=FREEZE_16KB_MAX_BYTES)
+            .contains(&self.effective_inbound_bytes(current_seq))
     }
 }
 
@@ -188,6 +215,7 @@ impl Default for SubnetTtlCache {
 pub(crate) struct ConntrackState {
     entries: HashMap<FlowKey, FlowEntry>,
     subnet_ttl: SubnetTtlCache,
+    included_ips: HashMap<IpAddr, (BranchKind, u64)>,
 }
 
 impl ConntrackState {
@@ -195,7 +223,42 @@ impl ConntrackState {
         Self {
             entries: HashMap::with_capacity(512),
             subnet_ttl: SubnetTtlCache::new(),
+            included_ips: HashMap::with_capacity(128),
         }
+    }
+
+    pub(crate) fn record_included_ip(
+        &mut self,
+        remote_ip: IpAddr,
+        branch: BranchKind,
+        now_ms: u64,
+    ) {
+        if !self.included_ips.contains_key(&remote_ip)
+            && self.included_ips.len() >= MAX_INCLUDED_IPS
+        {
+            self.included_ips
+                .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= INCLUDED_IP_IDLE_MS);
+            if self.included_ips.len() >= MAX_INCLUDED_IPS
+                && let Some(oldest) = self
+                    .included_ips
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(ip, _)| *ip)
+            {
+                self.included_ips.remove(&oldest);
+            }
+        }
+        self.included_ips.insert(remote_ip, (branch, now_ms));
+    }
+
+    pub(crate) fn lookup_included_ip(&self, remote_ip: IpAddr, now_ms: u64) -> Option<BranchKind> {
+        self.included_ips.get(&remote_ip).and_then(|(bk, ts)| {
+            if now_ms.saturating_sub(*ts) <= INCLUDED_IP_IDLE_MS {
+                Some(*bk)
+            } else {
+                None
+            }
+        })
     }
 
     pub(crate) fn record_subnet_synack_ttl(
@@ -229,6 +292,8 @@ impl ConntrackState {
         self.entries
             .retain(|_, v| now_ms.saturating_sub(v.last_seen_ms) <= FLOW_IDLE_MS);
         self.subnet_ttl.prune_expired(now_ms);
+        self.included_ips
+            .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= INCLUDED_IP_IDLE_MS);
         before - self.entries.len()
     }
 
@@ -317,11 +382,20 @@ impl ConntrackTable {
         removed
     }
 
+    pub fn record_included_ip(&mut self, remote_ip: IpAddr, branch: BranchKind, now_ms: u64) {
+        self.state.record_included_ip(remote_ip, branch, now_ms);
+    }
+
+    pub fn lookup_included_ip(&self, remote_ip: IpAddr, now_ms: u64) -> Option<BranchKind> {
+        self.state.lookup_included_ip(remote_ip, now_ms)
+    }
+
     pub fn clear_cached_decisions(&mut self) {
         for entry in self.state.entries.values_mut() {
             entry.cached_decision = None;
             entry.cached_branch = None;
         }
+        self.state.included_ips.clear();
     }
 }
 

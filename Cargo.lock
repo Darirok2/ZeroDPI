@@ -1257,8 +1257,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.59.0",
  "zerodpi-core",
  "zerodpi-engine",
+ "zerodpi-router",
+ "zerodpi-tgproxy",
  "zerodpi-tray",
 ]
 
@@ -1288,6 +1291,7 @@ dependencies = [
  "tokio",
  "zerodpi-core",
  "zerodpi-engine",
+ "zerodpi-router",
  "zerodpi-tgproxy",
 ]
 

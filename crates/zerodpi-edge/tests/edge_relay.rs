@@ -311,7 +311,7 @@ fn parses_ws_urls_and_computes_rfc6455_accept_key() {
     assert_eq!(ws_custom.target_authority, "[2001:db8::1]:8443");
     assert_eq!(
         ws_custom.path_and_query,
-        "/ws?region=eu&target=[2001:db8::1]:8443"
+        "/ws?region=eu&target=%5B2001:db8::1%5D:8443"
     );
 }
 

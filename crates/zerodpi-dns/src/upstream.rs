@@ -383,7 +383,11 @@ impl TlsDnsClient {
                 let mut raw = Vec::with_capacity(2048);
                 let mut chunk = [0u8; 4096];
                 loop {
-                    let n = tls.read(&mut chunk).await?;
+                    let n = match tls.read(&mut chunk).await {
+                        Ok(n) => n,
+                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(err) => return Err(err.into()),
+                    };
                     if n == 0 {
                         break;
                     }
@@ -392,6 +396,11 @@ impl TlsDnsClient {
                         break;
                     }
                     raw.extend_from_slice(&chunk[..n.min(remaining)]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n")
+                        && parse_doh_http_response(&raw).is_ok()
+                    {
+                        break;
+                    }
                 }
                 parse_doh_http_response(&raw)
             }

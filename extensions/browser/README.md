@@ -11,13 +11,14 @@ Manifest V3 расширение для Chrome / Microsoft Edge, работаю�
 
 ## Установка (Developer Mode)
 
-1. Запустите локальный трей и мост:
+1. Запустите **ZeroDPI Desktop** или локальный трей:
    ```powershell
-   zerodpi-tray.exe --zapret-dir . --token-file data/tray-bridge.token
+   zerodpi-tray.exe --zapret-dir .
    ```
+   При первом запуске токен моста автоматически сохраняется в `%LOCALAPPDATA%\ZeroDPI\tray-bridge.token`.
 2. Откройте `chrome://extensions` (или `edge://extensions`) и включите **Режим разработчика** (*Developer mode*).
 3. Нажмите **Загрузить распакованное расширение** (*Load unpacked*) и выберите папку `extensions/browser`.
-4. Откройте popup расширения, раскройте блок **«Подключение к zerodpi-tray (127.0.0.1)»**, вставьте 64-символьный Bearer-токен из `data/tray-bridge.token` (или вывода консоли) и нажмите **«Сохранить токен»**.
+4. Откройте popup расширения, раскройте блок **«Подключение к zerodpi-tray (127.0.0.1)»**, скопируйте 64-символьный Bearer-токен из вкладки **⚙ НАСТРОЙКИ → Копировать токен расширения** в ZeroDPI Desktop (или через меню трея) и нажмите **«Сохранить токен»**.
 
 ## Безопасность
 

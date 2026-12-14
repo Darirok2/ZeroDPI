@@ -40,7 +40,7 @@ async fn pick_install_dir(current_dir: String) -> Option<String> {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let ps = powershell_path();
-            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку установки ZeroDPI'; $d.UseDescriptionForTitle = $true; if ($env:ZDPI_DIR) { if (Test-Path -LiteralPath $env:ZDPI_DIR) { $d.SelectedPath = $env:ZDPI_DIR } else { $p = Split-Path -Path $env:ZDPI_DIR -Parent; if ($p -and (Test-Path -LiteralPath $p)) { $d.SelectedPath = $p } } }; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Выберите папку установки ZeroDPI'; $d.UseDescriptionForTitle = $true; if ($env:ZDPI_DIR) { if (Test-Path -LiteralPath $env:ZDPI_DIR) { $d.SelectedPath = $env:ZDPI_DIR } else { $p = Split-Path -Path $env:ZDPI_DIR -Parent; if ($p -and (Test-Path -LiteralPath $p)) { $d.SelectedPath = $p } } }; try { if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath } } finally { $owner.Dispose() }";
             let out = Command::new(ps)
                 .env("ZDPI_DIR", current_dir)
                 .args(["-NoProfile", "-STA", "-Command", script])
@@ -108,9 +108,24 @@ fn launch_installed_app(
         return Err("Разрешён запуск только установленного zerodpi-gui.exe".to_string());
     }
 
-    let mut cmd = Command::new(&canon_recorded);
-    if let Some(parent) = canon_recorded.parent() {
-        cmd.current_dir(parent);
+    let clean_exe = install_ops::strip_verbatim_path(&canon_recorded);
+    if let Some(parent) = clean_exe.parent() {
+        let tray_exe = parent.join("zerodpi-tray.exe");
+        if tray_exe.is_file() {
+            let mut tray_cmd = Command::new(&tray_exe);
+            tray_cmd.arg("--zapret-dir").arg(parent).current_dir(parent);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                tray_cmd.creation_flags(0x0800_0000);
+            }
+            let _ = tray_cmd.spawn();
+        }
+    }
+
+    let mut cmd = Command::new(&clean_exe);
+    if let Some(parent) = clean_exe.parent() {
+        cmd.arg("--zapret-dir").arg(parent).current_dir(parent);
     }
     cmd.spawn()
         .map_err(|e| format!("Не удалось запустить ZeroDPI: {e}"))?;
@@ -120,6 +135,11 @@ fn launch_installed_app(
 fn installer_av_candidates(install_dir: &str) -> Result<Vec<PathBuf>, String> {
     let dir = install_ops::validate_install_dir(std::path::Path::new(install_dir.trim()))?;
     let mut out = vec![dir];
+    if let Ok(pf) = std::env::var("ProgramFiles")
+        && !pf.trim().is_empty()
+    {
+        out.push(PathBuf::from(pf.trim()).join("ZeroDPI"));
+    }
     if let Some(data) = av_exclusions::program_data_dir() {
         out.push(data);
     }
@@ -150,6 +170,11 @@ fn open_defender_settings() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn relaunch_installer_elevated() -> bool {
+    install_ops::relaunch_installer_elevated()
+}
+
+#[tauri::command]
 fn window_minimize(window: Window) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
 }
@@ -176,6 +201,7 @@ pub fn run() {
             get_av_exclusion_paths,
             add_av_exclusions,
             open_defender_settings,
+            relaunch_installer_elevated,
             window_minimize,
             window_close,
             window_start_drag

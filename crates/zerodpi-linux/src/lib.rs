@@ -478,6 +478,9 @@ async fn run_daemon(
     let mut nfq_task =
         tokio::task::spawn_blocking(move || run_nfqueue_loop(&nfq_cfg, &compiled, &flag_clone));
 
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("failed registering SIGTERM handler")?;
+
     tokio::select! {
         res = &mut nfq_task => {
             let _ = tg_tx.send(true);
@@ -490,6 +493,16 @@ async fn run_daemon(
         }
         sig = tokio::signal::ctrl_c() => {
             sig.context("failed waiting for Ctrl-C")?;
+            shutdown_flag.store(true, Ordering::Relaxed);
+            let _ = tg_tx.send(true);
+            if let Some(h) = tg_handle {
+                let _ = h.await;
+            }
+            let stats = nfq_task.await.context("NFQUEUE worker task panicked")??;
+            println!("zerodpi-linux stopped: seen={} desynced={}", stats.packets_seen, stats.packets_desynced);
+            Ok(())
+        }
+        _ = sigterm.recv() => {
             shutdown_flag.store(true, Ordering::Relaxed);
             let _ = tg_tx.send(true);
             if let Some(h) = tg_handle {

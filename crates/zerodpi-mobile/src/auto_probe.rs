@@ -1,24 +1,46 @@
-//! Rootless mobile auto-probe for finding working TLS split / TTL parameters
-//! and verifying Telegram WebSocket DC reachability (`DC1..DC5`).
+//! Rootless mobile auto-probe for finding working TLS Record Split / TCP Split
+//! strategies and verifying Telegram WebSocket DC reachability (`DC1..DC5`).
 
 use std::cmp::Ordering;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 
 use crate::modes::MobileError;
-use crate::socket_desync::{protect_socket_for_vpn, write_split_tls_client_hello_with_ttl};
+use crate::socket_desync::{
+    connect_protected_tcp, write_split_tls_client_hello, write_tls_record_split,
+};
 
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 2500;
 const MIN_PROBE_TIMEOUT_MS: u64 = 200;
 const MAX_PROBE_TIMEOUT_MS: u64 = 10_000;
+const MAX_CONCURRENT_CANDIDATES: usize = 2;
 
-/// Default HTTPS targets probed when choosing a mobile bypass strategy.
-pub const DEFAULT_PROBE_TARGETS: &[&str] =
-    &["youtube.com:443", "discord.com:443", "github.com:443"];
+/// Default HTTPS targets probed in Fast mode when choosing a mobile bypass strategy.
+pub const DEFAULT_PROBE_TARGETS: &[&str] = &[
+    "www.youtube.com:443",
+    "i.ytimg.com:443",
+    "discord.com:443",
+    "gateway.discord.gg:443",
+    "yt3.ggpht.com:443",
+    "cloudflare.com:443",
+];
+
+/// Extended HTTPS targets probed in Full mode.
+pub const FULL_PROBE_TARGETS: &[&str] = &[
+    "www.youtube.com:443",
+    "i.ytimg.com:443",
+    "discord.com:443",
+    "gateway.discord.gg:443",
+    "yt3.ggpht.com:443",
+    "cloudflare.com:443",
+    "rr1---sn-4g5ednsz.googlevideo.com:443",
+    "cdn.discordapp.com:443",
+];
 
 /// Default Telegram WebSocket endpoints (`DC1..DC5`).
 pub const DEFAULT_TELEGRAM_DCS: &[(u8, &str)] = &[
@@ -38,6 +60,25 @@ pub enum MobileProbeMode {
     Full,
 }
 
+/// Rootless desync technique applied during mobile probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileDesyncKind {
+    #[default]
+    TlsRecordSplit,
+    TlsRecordMulti,
+    TcpSplit,
+    Direct,
+}
+
+/// Per-domain pass/fail breakdown reported for each mobile candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileDomainProbeResult {
+    pub host: String,
+    pub passed: bool,
+    pub latency_ms: Option<u64>,
+}
+
 /// Candidate strategy evaluated by the rootless mobile probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileCandidateSpec {
@@ -45,6 +86,8 @@ pub struct MobileCandidateSpec {
     pub name: String,
     pub split_chunk_len: usize,
     pub fake_ttl: Option<u8>,
+    #[serde(default)]
+    pub desync_kind: MobileDesyncKind,
 }
 
 /// Request payload accepted by `run_mobile_auto_probe` and FFI callers.
@@ -64,10 +107,14 @@ pub struct MobileCandidateResult {
     pub name: String,
     pub split_chunk_len: usize,
     pub fake_ttl: Option<u8>,
+    #[serde(default)]
+    pub desync_kind: MobileDesyncKind,
     pub passed: usize,
     pub total: usize,
     pub success_ratio: f64,
     pub avg_latency_ms: u64,
+    #[serde(default)]
+    pub domain_results: Vec<MobileDomainProbeResult>,
 }
 
 /// Reachability status for a single Telegram datacenter (`DC1..DC5`).
@@ -87,68 +134,79 @@ pub struct MobileProbeReport {
     pub best_candidate_id: Option<String>,
     pub candidates: Vec<MobileCandidateResult>,
     pub telegram_dcs: Vec<TelegramDcStatus>,
+    #[serde(default)]
+    pub best_domain_results: Vec<MobileDomainProbeResult>,
 }
 
-/// Returns the built-in mobile candidate presets for `mode`.
+/// Returns the built-in rootless mobile candidate presets for `mode`.
 pub fn default_mobile_candidates(mode: MobileProbeMode) -> Vec<MobileCandidateSpec> {
     let mut list = vec![
         MobileCandidateSpec {
-            id: "tls-split2-autottl".to_string(),
-            name: "TLS Split-2 + AutoTTL".to_string(),
+            id: "tls-rec-sni-mid".to_string(),
+            name: "TLS Record Split (SNI-Mid)".to_string(),
+            split_chunk_len: 0,
+            fake_ttl: None,
+            desync_kind: MobileDesyncKind::TlsRecordSplit,
+        },
+        MobileCandidateSpec {
+            id: "tls-rec-2-sni".to_string(),
+            name: "TLS Record Split-2 + SNI".to_string(),
             split_chunk_len: 2,
-            fake_ttl: Some(5),
-        },
-        MobileCandidateSpec {
-            id: "tls-record-split".to_string(),
-            name: "TLS Record Split".to_string(),
-            split_chunk_len: 5,
             fake_ttl: None,
+            desync_kind: MobileDesyncKind::TlsRecordSplit,
         },
         MobileCandidateSpec {
-            id: "multisplit-4".to_string(),
-            name: "MultiSplit-4".to_string(),
-            split_chunk_len: 4,
+            id: "tls-rec-3-multi".to_string(),
+            name: "TLS Record 3-Frag (SNI)".to_string(),
+            split_chunk_len: 2,
             fake_ttl: None,
+            desync_kind: MobileDesyncKind::TlsRecordMulti,
         },
         MobileCandidateSpec {
-            id: "tls-split1-sni".to_string(),
-            name: "TLS Split-1 (SNI-Edge)".to_string(),
+            id: "tcp-split1-sni".to_string(),
+            name: "TCP Split-1 (SNI-Edge)".to_string(),
             split_chunk_len: 1,
             fake_ttl: None,
+            desync_kind: MobileDesyncKind::TcpSplit,
         },
         MobileCandidateSpec {
-            id: "tls-split3-ttl6".to_string(),
-            name: "TLS Split-3 + TTL-6".to_string(),
-            split_chunk_len: 3,
-            fake_ttl: Some(6),
+            id: "tcp-split2".to_string(),
+            name: "TCP MultiSplit-2".to_string(),
+            split_chunk_len: 2,
+            fake_ttl: None,
+            desync_kind: MobileDesyncKind::TcpSplit,
         },
     ];
 
     if mode == MobileProbeMode::Full {
         list.extend([
             MobileCandidateSpec {
-                id: "tls-split2-ttl4".to_string(),
-                name: "TLS Split-2 + TTL-4".to_string(),
-                split_chunk_len: 2,
-                fake_ttl: Some(4),
-            },
-            MobileCandidateSpec {
-                id: "tls-split8-ttl8".to_string(),
-                name: "TLS Split-8 + TTL-8".to_string(),
-                split_chunk_len: 8,
-                fake_ttl: Some(8),
-            },
-            MobileCandidateSpec {
-                id: "tls-split16-sni".to_string(),
-                name: "TLS Split-16 (SNI)".to_string(),
-                split_chunk_len: 16,
+                id: "tls-rec-5-sni".to_string(),
+                name: "TLS Record Split-5 + SNI".to_string(),
+                split_chunk_len: 5,
                 fake_ttl: None,
+                desync_kind: MobileDesyncKind::TlsRecordSplit,
+            },
+            MobileCandidateSpec {
+                id: "tcp-split4".to_string(),
+                name: "TCP MultiSplit-4".to_string(),
+                split_chunk_len: 4,
+                fake_ttl: None,
+                desync_kind: MobileDesyncKind::TcpSplit,
+            },
+            MobileCandidateSpec {
+                id: "tcp-split8".to_string(),
+                name: "TCP MultiSplit-8".to_string(),
+                split_chunk_len: 8,
+                fake_ttl: None,
+                desync_kind: MobileDesyncKind::TcpSplit,
             },
             MobileCandidateSpec {
                 id: "direct-baseline".to_string(),
                 name: "Direct Baseline (No Split)".to_string(),
                 split_chunk_len: 0,
                 fake_ttl: None,
+                desync_kind: MobileDesyncKind::Direct,
             },
         ]);
     }
@@ -178,10 +236,21 @@ fn effective_sni_host(raw_target: &str) -> String {
     let (host, _) = split_host_and_port(raw_target);
     let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
     if unbracketed.is_empty() || unbracketed.parse::<IpAddr>().is_ok() {
-        "youtube.com".to_string()
+        "www.youtube.com".to_string()
     } else {
         unbracketed.to_string()
     }
+}
+
+fn display_host_label(raw_target: &str) -> String {
+    let trimmed = raw_target.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return sock.to_string();
+    }
+    let (host, _) = split_host_and_port(trimmed);
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string()
 }
 
 fn normalize_connect_target(raw_target: &str) -> String {
@@ -204,7 +273,7 @@ fn normalize_connect_target(raw_target: &str) -> String {
 /// Builds a minimal valid TLS 1.2 ClientHello carrying an SNI extension for `sni_host`.
 pub fn build_probe_client_hello(sni_host: &str) -> Vec<u8> {
     let host_bytes = if sni_host.is_empty() || !sni_host.is_ascii() {
-        b"youtube.com".as_slice()
+        b"www.youtube.com".as_slice()
     } else {
         sni_host.as_bytes()
     };
@@ -213,7 +282,6 @@ pub fn build_probe_client_hello(sni_host: &str) -> Vec<u8> {
     let server_name_len = 1 + 2 + host_bytes.len();
     let sni_ext_payload_len = 2 + server_name_len;
 
-    // Supported groups + EC point formats for broad TLS server compatibility
     let mut exts = Vec::with_capacity(16 + sni_ext_payload_len);
     exts.extend_from_slice(&0x0000u16.to_be_bytes());
     exts.extend_from_slice(&(sni_ext_payload_len as u16).to_be_bytes());
@@ -251,7 +319,6 @@ pub fn build_probe_client_hello(sni_host: &str) -> Vec<u8> {
     ]);
     body.push(0x00); // session_id_len = 0
 
-    // Common TLS 1.2 & 1.3 cipher suites
     let suites: [u16; 4] = [0x1301, 0x1302, 0xc02f, 0xc02b];
     body.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
     for cs in suites {
@@ -282,22 +349,34 @@ async fn probe_single_target(
     connect_addr: String,
     sni_host: String,
     split_chunk_len: usize,
-    fake_ttl: Option<u8>,
+    desync_kind: MobileDesyncKind,
     timeout: Duration,
 ) -> Option<u64> {
     let started = Instant::now();
     let res = tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(&connect_addr).await?;
-        let _ = protect_socket_for_vpn(&stream);
+        let mut stream = connect_protected_tcp(&connect_addr, timeout).await?;
         let _ = stream.set_nodelay(true);
 
         let hello = build_probe_client_hello(&sni_host);
-        if split_chunk_len == 0 {
-            stream.write_all(&hello).await?;
-            stream.flush().await?;
-        } else {
-            write_split_tls_client_hello_with_ttl(&mut stream, &hello, split_chunk_len, fake_ttl)
-                .await?;
+        match desync_kind {
+            MobileDesyncKind::Direct => {
+                stream.write_all(&hello).await?;
+                stream.flush().await?;
+            }
+            MobileDesyncKind::TcpSplit => {
+                if split_chunk_len == 0 {
+                    stream.write_all(&hello).await?;
+                    stream.flush().await?;
+                } else {
+                    write_split_tls_client_hello(&mut stream, &hello, split_chunk_len).await?;
+                }
+            }
+            MobileDesyncKind::TlsRecordSplit => {
+                write_tls_record_split(&mut stream, &hello, split_chunk_len, false).await?;
+            }
+            MobileDesyncKind::TlsRecordMulti => {
+                write_tls_record_split(&mut stream, &hello, split_chunk_len, true).await?;
+            }
         }
 
         let mut head = [0u8; 5];
@@ -321,15 +400,27 @@ async fn probe_single_target(
 
 async fn probe_single_dc(dc: u8, addr: String, timeout: Duration) -> TelegramDcStatus {
     let connect_addr = normalize_connect_target(&addr);
+    let sni_host = format!("kws{dc}.web.telegram.org");
     let started = Instant::now();
-    let reached = tokio::time::timeout(timeout, async {
-        let stream = TcpStream::connect(&connect_addr).await?;
-        let _ = protect_socket_for_vpn(&stream);
-        Ok::<_, std::io::Error>(())
+    let res = tokio::time::timeout(timeout, async {
+        let mut stream = connect_protected_tcp(&connect_addr, timeout).await?;
+        let _ = stream.set_nodelay(true);
+        let hello = build_probe_client_hello(&sni_host);
+        write_tls_record_split(&mut stream, &hello, 2, false).await?;
+        let mut head = [0u8; 5];
+        let n = stream.read(&mut head).await?;
+        if n >= 2 && head[0] == 0x16 && head[1] == 0x03 {
+            Ok::<_, std::io::Error>(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Telegram WS host did not return TLS ServerHello",
+            ))
+        }
     })
     .await;
 
-    match reached {
+    match res {
         Ok(Ok(())) => TelegramDcStatus {
             dc,
             host: connect_addr,
@@ -345,17 +436,34 @@ async fn probe_single_dc(dc: u8, addr: String, timeout: Duration) -> TelegramDcS
     }
 }
 
-/// Probes mobile candidates and Telegram `DC1..DC5` using rootless TCP sockets.
+/// Probes mobile candidates and Telegram `DC1..DC5` using rootless pre-protected TCP sockets.
 pub fn run_mobile_auto_probe(req: &MobileProbeRequest) -> Result<MobileProbeReport, MobileError> {
-    let targets: Vec<(String, String)> = match &req.targets {
+    let default_targets = match req.mode {
+        MobileProbeMode::Fast => DEFAULT_PROBE_TARGETS,
+        MobileProbeMode::Full => FULL_PROBE_TARGETS,
+    };
+
+    let targets: Vec<(String, String, String)> = match &req.targets {
         Some(list) if !list.is_empty() => list
             .iter()
             .filter(|s| !s.trim().is_empty())
-            .map(|raw| (normalize_connect_target(raw), effective_sni_host(raw)))
+            .map(|raw| {
+                (
+                    normalize_connect_target(raw),
+                    effective_sni_host(raw),
+                    display_host_label(raw),
+                )
+            })
             .collect(),
-        _ => DEFAULT_PROBE_TARGETS
+        _ => default_targets
             .iter()
-            .map(|raw| (normalize_connect_target(raw), effective_sni_host(raw)))
+            .map(|raw| {
+                (
+                    normalize_connect_target(raw),
+                    effective_sni_host(raw),
+                    display_host_label(raw),
+                )
+            })
             .collect(),
     };
 
@@ -393,27 +501,48 @@ pub fn run_mobile_auto_probe(req: &MobileProbeRequest) -> Result<MobileProbeRepo
         .map_err(|e| MobileError::Runtime(format!("failed to build probe runtime: {e}")))?;
 
     let (mut candidates, mut telegram_dcs) = rt.block_on(async move {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CANDIDATES));
         let mut cand_handles = Vec::with_capacity(specs.len());
         for spec in specs {
             let tgts = targets.clone();
+            let permit_sem = Arc::clone(&sem);
             cand_handles.push(tokio::spawn(async move {
+                let _permit = permit_sem.acquire().await.ok();
                 let mut target_handles = Vec::with_capacity(tgts.len());
-                for (connect_addr, sni_host) in tgts {
-                    target_handles.push(tokio::spawn(probe_single_target(
-                        connect_addr,
-                        sni_host,
-                        spec.split_chunk_len,
-                        spec.fake_ttl,
-                        timeout,
-                    )));
+                for (connect_addr, sni_host, label) in tgts {
+                    target_handles.push((
+                        label,
+                        tokio::spawn(probe_single_target(
+                            connect_addr,
+                            sni_host,
+                            spec.split_chunk_len,
+                            spec.desync_kind,
+                            timeout,
+                        )),
+                    ));
                 }
                 let mut passed = 0usize;
                 let mut lat_sum = 0u64;
                 let total = target_handles.len();
-                for h in target_handles {
-                    if let Ok(Some(ms)) = h.await {
-                        passed += 1;
-                        lat_sum += ms;
+                let mut domain_results = Vec::with_capacity(total);
+                for (label, h) in target_handles {
+                    match h.await {
+                        Ok(Some(ms)) => {
+                            passed += 1;
+                            lat_sum += ms;
+                            domain_results.push(MobileDomainProbeResult {
+                                host: label,
+                                passed: true,
+                                latency_ms: Some(ms),
+                            });
+                        }
+                        _ => {
+                            domain_results.push(MobileDomainProbeResult {
+                                host: label,
+                                passed: false,
+                                latency_ms: None,
+                            });
+                        }
                     }
                 }
                 let success_ratio = if total == 0 {
@@ -431,10 +560,12 @@ pub fn run_mobile_auto_probe(req: &MobileProbeRequest) -> Result<MobileProbeRepo
                     name: spec.name,
                     split_chunk_len: spec.split_chunk_len,
                     fake_ttl: spec.fake_ttl,
+                    desync_kind: spec.desync_kind,
                     passed,
                     total,
                     success_ratio,
                     avg_latency_ms,
+                    domain_results,
                 }
             }));
         }
@@ -464,7 +595,10 @@ pub fn run_mobile_auto_probe(req: &MobileProbeRequest) -> Result<MobileProbeRepo
         b.success_ratio
             .partial_cmp(&a.success_ratio)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| (b.split_chunk_len > 0).cmp(&(a.split_chunk_len > 0)))
+            .then_with(|| {
+                (b.desync_kind != MobileDesyncKind::Direct)
+                    .cmp(&(a.desync_kind != MobileDesyncKind::Direct))
+            })
             .then_with(|| a.avg_latency_ms.cmp(&b.avg_latency_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -475,12 +609,18 @@ pub fn run_mobile_auto_probe(req: &MobileProbeRequest) -> Result<MobileProbeRepo
         .filter(|c| c.passed > 0)
         .map(|c| c.id.clone());
 
+    let best_domain_results = candidates
+        .first()
+        .map(|c| c.domain_results.clone())
+        .unwrap_or_default();
+
     Ok(MobileProbeReport {
         mode: req.mode,
         targets_tested,
         best_candidate_id,
         candidates,
         telegram_dcs,
+        best_domain_results,
     })
 }
 
@@ -492,22 +632,53 @@ mod tests {
     use std::thread;
     use zerodpi_tgproxy::{find_sni_offset, is_tls_client_hello};
 
+    use crate::socket_desync::build_tls_record_split;
+
+    fn reassemble_tls_handshake_records(buf: &[u8]) -> Option<Vec<u8>> {
+        let mut pos = 0usize;
+        let mut hs_bytes = Vec::new();
+        while pos + 5 <= buf.len() {
+            if buf[pos] != 0x16 || buf[pos + 1] != 0x03 {
+                return None;
+            }
+            let rec_len = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+            let end = pos.checked_add(5 + rec_len)?;
+            if end > buf.len() {
+                return None;
+            }
+            hs_bytes.extend_from_slice(&buf[pos + 5..end]);
+            pos = end;
+        }
+        if hs_bytes.len() < 4 || hs_bytes[0] != 0x01 {
+            return None;
+        }
+        let mut synthetic = Vec::with_capacity(5 + hs_bytes.len());
+        synthetic.push(0x16);
+        synthetic.extend_from_slice(&[0x03, 0x01]);
+        synthetic.extend_from_slice(&(hs_bytes.len() as u16).to_be_bytes());
+        synthetic.extend_from_slice(&hs_bytes);
+        Some(synthetic)
+    }
+
     fn spawn_tls_handshake_mock(expected_conns: usize) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls mock");
         let addr = listener.local_addr().expect("local addr").to_string();
         let handle = thread::spawn(move || {
             for stream in listener.incoming().take(expected_conns) {
                 let Ok(mut sock) = stream else { break };
-                let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
                 thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 256];
-                    for _ in 0..8 {
+                    for _ in 0..16 {
                         match sock.read(&mut chunk) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 buf.extend_from_slice(&chunk[..n]);
-                                if is_tls_client_hello(&buf) && find_sni_offset(&buf).is_some() {
+                                if let Some(merged) = reassemble_tls_handshake_records(&buf)
+                                    && is_tls_client_hello(&merged)
+                                    && find_sni_offset(&merged).is_some()
+                                {
                                     let _ =
                                         sock.write_all(&[0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00]);
                                     return;
@@ -535,9 +706,26 @@ mod tests {
 
     #[test]
     fn probe_client_hello_is_valid_tls_with_sni() {
-        let hello = build_probe_client_hello("youtube.com");
+        let hello = build_probe_client_hello("www.youtube.com");
         assert!(is_tls_client_hello(&hello));
         assert!(find_sni_offset(&hello).is_some());
+    }
+
+    #[test]
+    fn tls_record_split_reassembles_handshake_and_cuts_sni() {
+        let hello = build_probe_client_hello("www.youtube.com");
+        let sni_off = find_sni_offset(&hello).expect("sni offset");
+        let records = build_tls_record_split(&hello, &[7, sni_off + 4]).expect("split records");
+        assert!(records.len() >= 3);
+        for rec in &records {
+            assert_eq!(rec[0], 0x16);
+            assert_eq!(rec[1], 0x03);
+            let declared = u16::from_be_bytes([rec[3], rec[4]]) as usize;
+            assert_eq!(rec.len(), 5 + declared);
+        }
+        let joined: Vec<u8> = records.concat();
+        let reassembled = reassemble_tls_handshake_records(&joined).expect("valid TLS records");
+        assert_eq!(reassembled, hello);
     }
 
     #[test]
@@ -546,7 +734,8 @@ mod tests {
         let full = default_mobile_candidates(MobileProbeMode::Full);
         assert_eq!(fast.len(), 5);
         assert_eq!(full.len(), 9);
-        assert_eq!(fast[0].id, "tls-split2-autottl");
+        assert_eq!(fast[0].id, "tls-rec-sni-mid");
+        assert!(fast.iter().all(|c| c.fake_ttl.is_none()));
         assert_eq!(full.last().unwrap().id, "direct-baseline");
     }
 
@@ -563,8 +752,35 @@ mod tests {
             .map(|(dc, l)| (*dc, l.local_addr().unwrap().to_string()))
             .collect();
         let dc_thread = thread::spawn(move || {
+            let mut dc_workers = Vec::new();
             for (_dc, l) in dc_listeners {
-                let _ = l.accept();
+                dc_workers.push(thread::spawn(move || {
+                    if let Ok((mut sock, _)) = l.accept() {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 256];
+                        for _ in 0..16 {
+                            match sock.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if let Some(merged) = reassemble_tls_handshake_records(&buf)
+                                        && is_tls_client_hello(&merged)
+                                        && find_sni_offset(&merged).is_some()
+                                    {
+                                        let _ = sock
+                                            .write_all(&[0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00]);
+                                        let _ = sock.flush();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for w in dc_workers {
+                let _ = w.join();
             }
         });
 
@@ -585,6 +801,9 @@ mod tests {
         assert_eq!(report.candidates[0].passed, 1);
         assert_eq!(report.candidates[0].total, 2);
         assert!((report.candidates[0].success_ratio - 0.5).abs() < 1e-6);
+        assert_eq!(report.best_domain_results.len(), 2);
+        assert!(report.best_domain_results[0].passed);
+        assert!(!report.best_domain_results[1].passed);
 
         assert_eq!(report.telegram_dcs.len(), 5);
         assert!(report.telegram_dcs.iter().all(|dc| dc.reachable));
@@ -607,6 +826,8 @@ mod tests {
 
         assert!(report.best_candidate_id.is_none());
         assert!(report.candidates.iter().all(|c| c.passed == 0));
+        assert_eq!(report.best_domain_results.len(), 1);
+        assert!(!report.best_domain_results[0].passed);
         assert!(!report.telegram_dcs[0].reachable);
     }
 }

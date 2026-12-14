@@ -18,25 +18,25 @@ ZeroDPI автоматически подбирает и эволюционир�
 | **Переключение без разрыва** | Перезапуск процесса и сброс соединений | **Hot-Swap за < 0.1 мс** через `ArcSwap` + автооткат при росте обрывов |
 | **Самовосстановление и рефлекс** | Нужно вручную менять листы | Live-рефлекс подхватывает новые блокируемые домены, локальный DoH и автопроверка на своей линии |
 | **Telegram** | Только если попал в общий фильтр | Встроенный кроссплатформенный `tg-ws-proxy` + поддержка релея |
-| **Интерфейс и экосистема** | Только консоль `.bat` | **Desktop GUI (7 вкладок)**, иконка в трее + расширение браузера, Android APK и сборка для OpenWrt/Keenetic |
+| **Интерфейс и экосистема** | Только консоль `.bat` | **Desktop GUI (5 вкладок)**, иконка в трее + расширение браузера, Android APK и сборка для OpenWrt/Keenetic |
 | **Перенос на телефон / роутер** | Настройка с нуля на каждом устройстве | Перенос профиля, `tg-ws-proxy` и маршрутов по одному **QR-коду** (`zdpi-sync1:`) |
 
 ---
 
 ## Быстрый старт (3 шага)
 
-### Windows (рекомендуемый способ — Desktop GUI)
-1. Скачайте готовый архив `ZeroDPI-win64.zip` на [zerodpi.space](https://zerodpi.space) или во вкладке **Releases**.
-2. Распакуйте в любую папку **без кириллицы и пробелов** в пути (например, `C:\ZeroDPI\`).
-3. Запустите **`ZeroDPI-GUI.bat`** (подтвердите запрос прав администратора — откроется панель **ZeroDPI Desktop**) или классический консольный мастер **`ZeroDPI.bat`**.
+### Windows (рекомендуемый способ — установщик или Portable)
+1. Скачайте **`ZeroDPI-Setup-v<версия>-win64.exe`** (установщик) или **`ZeroDPI-v<версия>-win64-portable.zip`** / **`ZeroDPI-v<версия>-win64-cli-portable.zip`** на [zerodpi.space](https://zerodpi.space) или во вкладке **Releases**.
+2. Для Portable-архива распакуйте его в любую папку **без кириллицы и пробелов** в пути (например, `C:\ZeroDPI\`).
+3. Запустите **`ZeroDPI-GUI.bat`** / `zerodpi-gui.exe` (подтвердите запрос прав администратора — откроется панель **ZeroDPI Desktop**) или классический консольный мастер **`ZeroDPI.bat`**.
 
 ### Дополнительно на Windows
 - **Трей-менеджер + Расширение браузера:** запустите `zerodpi-tray.exe` и установите расширение из папки `extensions/browser` (в один клик отправляйте проблемный сайт в обход или прямой канал).
 - **Обновление без VPN:** клиент автоматически проверяет подпись Ed25519 и берёт свежие стратегии и релизы с зеркала `zerodpi.space` (GitHub — резерв).
 
 ### Android и Роутеры
-- **Android (`v1.0.0`):** установите `ZeroDPI-android.apk`, поддерживается режим без root, встроенный `tg-ws-proxy`, 3 режима совместимости с VPN `Happ / sing-box` и импорт настроек с ПК по **QR-коду**.
-- **Роутеры (OpenWrt / Keenetic Entware):** готовые статические `musl`-сборки (`aarch64` и `mipsel`) поверх `NFQUEUE` + `nftables` публикуются в Releases (`zerodpi-linux-router-*`). Если ваш роутер не перешивается (например, TP-Link Archer C6 v4.0), включите на ПК режим **LAN Proxy**.
+- **Android (`v1.0.0`):** установите **`ZeroDPI-v<версия>-android-arm64.apk`**; работают режимы без root — **Mode A** (локальный SOCKS5/MTProto-прокси) и **Mode C** (цепочка `Happ / sing-box`), а **Mode B (TUN)** временно отключён в UI. Поддерживаются встроенный `tg-ws-proxy`, импорт по **QR-коду** и загрузка личных VPN-подписок (`https://...`, `vless://`, `trojan://`, `hy2://`, `ss://`, `socks5://`, `wg://`).
+- **Роутеры (OpenWrt / Keenetic Entware):** готовые статические `musl`-сборки (`aarch64` и `mipsel`) поверх `NFQUEUE` + `nftables` публикуются в Releases (`zerodpi-linux-v<версия>-aarch64-unknown-linux-musl.tar.gz` и `zerodpi-linux-v<версия>-mipsel-unknown-linux-musl.tar.gz`). Если ваш роутер не перешивается (например, TP-Link Archer C6 v4.0), включите на ПК режим **LAN Proxy**.
 
 ---
 
@@ -44,8 +44,8 @@ ZeroDPI автоматически подбирает и эволюционир�
 
 ZeroDPI принципиально не обманывает пользователя:
 - **Блокировки по содержимому / SNI / обрыв на 16 КБ / ТСПУ:** полностью решаются локальным DPI-движком без VPN и потери скорости.
-- **Подмена DNS:** решается встроенным локальным DoH (`--doh`).
-- **Жёсткая L3-блокировка по IP-адресу** *(пакет физически режется на магистрали до сервера)*: никакая локальная модификация пакетов не пробьёт заблокированный IP напрямую. ZeroDPI честно отделяет такие адреса в категорию **`IpBlocked (needs_tunnel)`** (отдельно от `DnsError`, `MtuBlackhole` и `BrokenIpv6`) и направляет **только их** через ваш личный VPN-ключ (`Happ / VLESS / SOCKS5`), Telegram WS-релей или запасной релей, оставляя весь остальной трафик (банки, госсайты, игры и YouTube/Discord) на максимальной скорости без VPN.
+- **Подмена DNS:** решается встроенным локальным DoH (`dns-proxy`).
+- **Жёсткая L3-блокировка по IP-адресу** *(пакет физически режется на магистрали до сервера)*: никакая локальная модификация пакетов не пробьёт заблокированный IP напрямую. ZeroDPI честно отделяет такие адреса в категорию **`IpBlocked (needs_tunnel)`** (отдельно от `DnsError`, `MtuBlackhole` и `BrokenIpv6`) и направляет **только их** через ваш личный VPN-ключ или HTTPS-подписку (`https://...` / `Happ / VLESS / Trojan / Hysteria2 / SS / SOCKS5 / WireGuard`), Telegram WS-релей или запасной релей, оставляя весь остальной трафик (банки, госсайты, игры и YouTube/Discord) на максимальной скорости без VPN.
 
 ---
 
@@ -64,21 +64,21 @@ zerodpi.exe evolve --pop 12 --gens 3 --dry-run
 zerodpi.exe evolve --pop 24 --gens 6
 
 # Установка и автовосстановление службы Windows с тройной защитой
-zerodpi.exe apply --id <STRATEGY_ID> --auto-start
+zerodpi.exe apply <STRATEGY_ID> --apply
 zerodpi.exe watch
 
 # Встроенный Telegram WS-proxy и гибридный роутер маршрутов (Direct / DPI / VPN)
 zerodpi.exe tg-proxy --listen 127.0.0.1:1080
-zerodpi.exe router --listen 127.0.0.1:1088
+zerodpi.exe router --listen 127.0.0.1:1090
 
 # Экспорт QR-кода синхронизации для Android и роутера
-zerodpi.exe sync-qr --svg-out sync_qr.svg
+zerodpi.exe sync-qr --svg sync_qr.svg
 ```
 
 </details>
 
 <details>
-<summary><b>Сборка из исходников (Rust 1.100.1)</b></summary>
+<summary><b>Сборка из исходников</b></summary>
 
 ```powershell
 git clone https://github.com/Darirok2/ZeroDPI.git

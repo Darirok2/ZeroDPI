@@ -57,6 +57,7 @@ use zerodpi_tgproxy::{
 
 use backup::{create_backup, execute_rollback, restore_original_zapret_config_only};
 use watcher::{WatchOptions, parse_duration_str, run_watch_loop};
+use win::acl::PathAclGuard;
 use win::ipc_pipe::{IpcResponse, query_service_stats, request_service_reload};
 use win::net_watch::{detect_active_network_snapshot, resolve_isp_profile_key};
 use win::process::{is_elevated_admin, wait_for_games_to_exit};
@@ -687,7 +688,25 @@ async fn main() -> Result<()> {
         Commands::Watchdog { .. } => "watchdog",
     };
 
-    let audit = AuditLogger::new(&cli.logs_dir, action_name)?;
+    let is_json_output = matches!(
+        &command,
+        Commands::Scan { json: true, .. }
+            | Commands::Seeds { json: true, .. }
+            | Commands::Evolve { json: true, .. }
+            | Commands::CheckUpdate { json: true, .. }
+            | Commands::SelfUpdate { json: true, .. }
+            | Commands::Fingerprint { json: true, .. }
+            | Commands::DnsProxy { json: true, .. }
+            | Commands::TgProxy { json: true, .. }
+            | Commands::Stats { json: true, .. }
+            | Commands::Reload { json: true, .. }
+            | Commands::Relay { json: true, .. }
+            | Commands::Router { json: true, .. }
+            | Commands::SyncQr { json: true, .. }
+            | Commands::ImportSync { json: true, .. }
+    );
+    let resolved_logs_dir = resolve_writable_logs_dir(&cli.logs_dir);
+    let audit = AuditLogger::new(&resolved_logs_dir, action_name)?;
 
     match command {
         Commands::Scan {
@@ -1509,15 +1528,48 @@ async fn main() -> Result<()> {
     );
     audit.flush();
 
-    println!(
+    let footer = format!(
         "\nAudit log: {} | Elapsed: {} ms | RAM: {:.2} MB (peak {:.2} MB)",
         audit.path().display(),
         elapsed_ms,
         mem.working_set_mb(),
         mem.peak_working_set_mb()
     );
+    if is_json_output {
+        eprintln!("{footer}");
+    } else {
+        println!("{footer}");
+    }
 
     Ok(())
+}
+
+fn resolve_writable_logs_dir(requested: &Path) -> PathBuf {
+    let probes = [requested.to_path_buf()]
+        .into_iter()
+        .chain(
+            (requested == Path::new("logs"))
+                .then(|| {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(|p| PathBuf::from(p).join("ZeroDPI").join("logs"))
+                })
+                .flatten(),
+        )
+        .chain(
+            (requested == Path::new("logs"))
+                .then(|| std::env::temp_dir().join("ZeroDPI").join("logs")),
+        );
+
+    for candidate in probes {
+        if fs::create_dir_all(&candidate).is_ok() {
+            let probe = candidate.join(format!(".zdpi_write_probe_{}", std::process::id()));
+            if fs::write(&probe, b"").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return candidate;
+            }
+        }
+    }
+    requested.to_path_buf()
 }
 
 struct LiveWinDivertEvaluator {
@@ -1532,8 +1584,11 @@ impl StrategyEvaluator for LiveWinDivertEvaluator {
     fn evaluate(&mut self, genome: &StrategyGenome, targets: &[TargetSpec]) -> ScanReport {
         match CompiledPolicy::compile(genome, &self.app_cfg.zapret_dir) {
             Ok(compiled) => {
+                let proc_cfg = win::service_host::build_process_policy_config(&self.app_cfg);
                 self.hot_swap.swap(Arc::new(
-                    compiled.with_reflex_enabled(self.app_cfg.safety.live_reflex),
+                    compiled
+                        .with_process_policy(proc_cfg)
+                        .with_reflex_enabled(self.app_cfg.safety.live_reflex),
                 ));
             }
             Err(err) => {
@@ -2004,6 +2059,14 @@ fn resolve_strategy_by_selector(
     }) {
         return Ok(g);
     }
+    if let Some(g) = zerodpi_engine::builtin_fallback_seeds(&[])
+        .into_iter()
+        .find(|g| {
+            g.id == id || g.name.eq_ignore_ascii_case(id) || g.canonical_hash().starts_with(id)
+        })
+    {
+        return Ok(g);
+    }
     bail!(
         "strategy '{id}' not found in SQLite cache ({}) or zapret seeds",
         db_path.display()
@@ -2161,6 +2224,10 @@ pub(crate) async fn run_apply_command(
 
     status_inline_step("Копирование и защита файлов службы (%ProgramFiles% / %ProgramData%)...");
     let (pf_root, pd_root) = win::acl::default_service_roots();
+    let prev_cfg_path = pd_root.join("config.yaml");
+    let prev_pol_path = pd_root.join("data").join("active_policy.json");
+    let prev_cfg_bytes = fs::read(&prev_cfg_path).ok();
+    let prev_pol_bytes = fs::read(&prev_pol_path).ok();
     let staged = win::acl::stage_service_files_with_roots(
         &pf_root,
         &pd_root,
@@ -2225,6 +2292,14 @@ pub(crate) async fn run_apply_command(
         eprintln!(
             "[ZeroDPI] Не удалось запустить `{ZERODPI_SERVICE_NAME}` ({err}). Восстанавливаю исходное состояние служб..."
         );
+        if let Some(ref bytes) = prev_cfg_bytes {
+            let _ = zerodpi_core::atomic_write(&prev_cfg_path, bytes);
+            let _ = win::acl::Win32AclGuard.apply_admin_only_dacl(&prev_cfg_path, false);
+        }
+        if let Some(ref bytes) = prev_pol_bytes {
+            let _ = zerodpi_core::atomic_write(&prev_pol_path, bytes);
+            let _ = win::acl::Win32AclGuard.apply_admin_only_dacl(&prev_pol_path, false);
+        }
         drop(restore_guard);
         return Err(err);
     }
@@ -3123,6 +3198,10 @@ async fn run_tg_proxy_cli(
         .parse()
         .with_context(|| format!("некорректный адрес --listen '{listen}'"))?;
     let (tg_link, https_link) = build_tg_socks_links(bind_addr);
+    let (mtproto_link, mtproto_https) = zerodpi_tgproxy::build_tg_mtproto_links(
+        bind_addr,
+        zerodpi_tgproxy::DEFAULT_LOCAL_MTPROTO_SECRET_HEX,
+    );
     let config = TgProxyConfig {
         bind_addr,
         split_client_hello,
@@ -3137,6 +3216,8 @@ async fn run_tg_proxy_cli(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "listen": bind_addr.to_string(),
+                "mtproto_link": mtproto_link,
+                "mtproto_https": mtproto_https,
                 "tg_link": tg_link,
                 "https_link": https_link,
                 "split_client_hello": split_client_hello,
@@ -3145,10 +3226,10 @@ async fn run_tg_proxy_cli(
         );
     } else {
         println!("========================================================================");
-        println!("  ZeroDPI Telegram WebSocket Proxy (чистый Rust, без WinDivert)");
-        println!("  SOCKS5 адрес : {bind_addr}");
+        println!("  ZeroDPI Telegram WebSocket Proxy (MTProto + SOCKS5, чистый Rust)");
+        println!("  Локальный адрес : {bind_addr}");
         println!(
-            "  TLS Split    : {}",
+            "  TLS Split       : {}",
             if split_client_hello {
                 "ВКЛ"
             } else {
@@ -3156,10 +3237,10 @@ async fn run_tg_proxy_cli(
             }
         );
         if let Some(ref r) = relay {
-            println!("  Relay URL    : {r}");
+            println!("  Relay URL       : {r}");
         }
-        println!("  Ссылка в TG  : {tg_link}");
-        println!("  Браузер TG   : {https_link}");
+        println!("  MTProto (рек.)  : {mtproto_link}");
+        println!("  SOCKS5          : {tg_link}");
         println!("  Нажмите Ctrl+C для остановки...");
         println!("========================================================================");
     }
@@ -3774,6 +3855,12 @@ pub(crate) async fn run_router_cli(
             _ => None,
         },
     };
+
+    if export_singbox.is_none() && vpn_profile.is_some() && upstream_cfg.is_none() {
+        bail!(
+            "В режиме live SOCKS5 маршрутизатор поддерживает VLESS/Shadowsocks/WireGuard --vpn-uri только через локальный апстрим --upstream-socks (например `--upstream-socks 127.0.0.1:2080`), либо используйте `--export-singbox` для генерации конфига Happ/sing-box."
+        );
+    }
 
     let tg_addr: Option<std::net::SocketAddr> = tg_proxy
         .map(str::trim)

@@ -40,14 +40,19 @@ jobs:
           - target: aarch64-unknown-linux-musl
             toolchain: stable
             needs_build_std: false
+            musl_cross: aarch64-linux-musl-cross
+            allow_failure: false
           # Tier 3 musl target (Keenetic Entware / MT7621 MIPS32EL routers):
-          # requires nightly rust-src (-Z build-std) + cross musl C toolchain for ring/libc.
+          # requires nightly rust-src (-Z build-std) + musl C cross toolchain.
           - target: mipsel-unknown-linux-musl
             toolchain: nightly
             needs_build_std: true
+            musl_cross: mipsel-linux-musl-cross
+            allow_failure: true
+    continue-on-error: ${{ matrix.allow_failure }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install toolchain and cross
+      - name: Install Rust toolchain and musl cross compiler
         shell: bash
         run: |
           set -euo pipefail
@@ -56,29 +61,28 @@ jobs:
           else
             rustup target add "${{ matrix.target }}"
           fi
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          # Install cross for C/asm musl sysroots (required by transitive ring crate on aarch64/mipsel)
-          cargo install cross --locked || true
+          CROSS_NAME="${{ matrix.musl_cross }}"
+          curl -fsSL "https://musl.cc/${CROSS_NAME}.tgz" -o "/tmp/${CROSS_NAME}.tgz"
+          sudo mkdir -p /opt
+          sudo tar -xzf "/tmp/${CROSS_NAME}.tgz" -C /opt
+          CROSS_BIN="/opt/${CROSS_NAME}/bin"
+          PREFIX="${CROSS_NAME%-cross}"
+          TARGET_UPPER=$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
+          TARGET_UNDERSCORE=$(echo "${{ matrix.target }}" | tr '-' '_')
+          echo "${CROSS_BIN}" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CROSS_BIN}/${PREFIX}-gcc" >> "$GITHUB_ENV"
+          echo "CC_${TARGET_UNDERSCORE}=${CROSS_BIN}/${PREFIX}-gcc" >> "$GITHUB_ENV"
+          echo "AR_${TARGET_UNDERSCORE}=${CROSS_BIN}/${PREFIX}-ar" >> "$GITHUB_ENV"
       - name: Build static musl binary
         shell: bash
         run: |
           set -euo pipefail
           TARGET="${{ matrix.target }}"
           if [ "${{ matrix.needs_build_std }}" = "true" ]; then
-            if command -v cross >/dev/null 2>&1; then
-              cross +nightly build --release -p zerodpi-linux --target "$TARGET" \
-                -Z build-std=core,alloc,std,panic_abort --locked
-            else
-              cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
-                -Z build-std=core,alloc,std,panic_abort --locked
-            fi
+            cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
+              -Z build-std=core,alloc,std,panic_unwind
           else
-            if command -v cross >/dev/null 2>&1; then
-              cross build --release -p zerodpi-linux --target "$TARGET" --locked
-            else
-              cargo build --release -p zerodpi-linux --target "$TARGET" --locked
-            fi
+            cargo build --release -p zerodpi-linux --target "$TARGET" --locked
           fi
       - name: Package router tarball and SHA256SUMS
         shell: bash

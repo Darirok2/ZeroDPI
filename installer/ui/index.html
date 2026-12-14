@@ -118,8 +118,8 @@
       <div class="step-pill mono" data-step-dot="4">04 // ГОТОВО</div>
     </div>
 
-    <div id="errorBox" class="error-toast hidden"></div>
-    <div id="infoBox" class="info-toast hidden"></div>
+    <div id="errorBox" class="error-toast hidden" role="alert"><span class="toast-msg"></span><button type="button" class="toast-close" aria-label="Закрыть">×</button></div>
+    <div id="infoBox" class="info-toast hidden" role="status"><span class="toast-msg"></span><button type="button" class="toast-close" aria-label="Закрыть">×</button></div>
 
     <!-- Pages Container -->
     <main class="stage">
@@ -211,7 +211,7 @@
           </div>
 
           <div class="av-row">
-            <span class="av-row-text">Защитник Windows блокирует WinDivert / ZeroDPI? По кнопке добавим папку установки и %ProgramData%\ZeroDPI в исключения (запрос UAC).</span>
+            <span class="av-row-text">Защитник Windows блокирует WinDivert / ZeroDPI? По кнопке добавим папку установки, %ProgramFiles%\ZeroDPI и %ProgramData%\ZeroDPI в исключения (запрос UAC).</span>
             <div class="av-row-actions">
               <button id="avExcludeBtn" class="btn btn-secondary btn-compact" type="button">В исключения</button>
               <button id="avOpenDefenderBtn" class="btn btn-secondary btn-compact" type="button">Защитник…</button>

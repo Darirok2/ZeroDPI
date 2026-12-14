@@ -87,10 +87,12 @@ fn resolve_v4_dc(ip: Ipv4Addr) -> Option<u8> {
     }
 
     if (a, b, c) == (149, 154, 167) {
-        return Some(match d {
-            91 | 92 | 164..=166 => 4, // DC4 hosts inside 149.154.167.0/24
-            _ => 2,                   // DC2 production & test DC2 (.40)
-        });
+        return match d {
+            // Public HTTP/HTTPS web frontends (telegram.org / t.me), NOT binary MTProto DC sockets.
+            99 | 220 => None,
+            91 | 92 | 164..=166 => Some(4), // DC4 hosts inside 149.154.167.0/24
+            _ => Some(2),                   // DC2 production & test DC2 (.40)
+        };
     }
 
     // 149.154.160.0/20 (AS62041 primary block)

@@ -335,7 +335,6 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     actions: vec![
                         DesyncAction::Fake,
                         DesyncAction::Multisplit,
-                        DesyncAction::TlsRecordSplit,
                         DesyncAction::InboundRstShield,
                         DesyncAction::YoutubeWs {
                             window: 1,
@@ -434,7 +433,6 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     actions: vec![
                         DesyncAction::Fake,
                         DesyncAction::Multidisorder,
-                        DesyncAction::TlsRecordSplit,
                         DesyncAction::InboundRstShield,
                     ],
                     fooling: vec![FoolingMode::Ts],
@@ -456,7 +454,6 @@ pub fn builtin_fallback_seeds(payloads: &[String]) -> Vec<StrategyGenome> {
                     actions: vec![
                         DesyncAction::Fake,
                         DesyncAction::Multidisorder,
-                        DesyncAction::TlsRecordSplit,
                         DesyncAction::InboundRstShield,
                     ],
                     fooling: vec![FoolingMode::Ts],

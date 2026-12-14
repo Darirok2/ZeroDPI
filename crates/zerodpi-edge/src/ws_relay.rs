@@ -26,6 +26,7 @@ use crate::policy::{RelayEndpoint, RelayEndpointKind};
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FRAG_BUF_BYTES: usize = 4 * 1024 * 1024;
 const CLIENT_READ_BUF_BYTES: usize = 16 * 1024;
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -233,12 +234,13 @@ pub fn parse_relay_endpoint_url(
     };
 
     let target_authority = format_target_authority(target_host, target_port);
+    let encoded_target = target_authority.replace('[', "%5B").replace(']', "%5D");
     let path_and_query = if base_path.contains("target=") {
         base_path
     } else if base_path.contains('?') {
-        format!("{base_path}&target={target_authority}")
+        format!("{base_path}&target={encoded_target}")
     } else {
-        format!("{base_path}?target={target_authority}")
+        format!("{base_path}?target={encoded_target}")
     };
 
     Ok(ParsedRelayUrl {
@@ -497,104 +499,156 @@ where
     let (ws_inner, mut ws_read_buf, rng) = ws.into_parts();
     let (mut ws_r, mut ws_w) = tokio::io::split(ws_inner);
 
-    let mut bytes_tx: u64 = 0;
-    let mut bytes_rx: u64 = 0;
-
     if !initial_client_bytes.is_empty() {
         write_masked_frame(&mut ws_w, OPCODE_BINARY, initial_client_bytes, &rng).await?;
-        bytes_tx += initial_client_bytes.len() as u64;
+    }
+    let initial_tx = initial_client_bytes.len() as u64;
+
+    enum CtrlMsg {
+        Pong(Vec<u8>),
+        Close,
     }
 
-    let mut client_buf = vec![0u8; CLIENT_READ_BUF_BYTES];
-    let mut frag_buf: Option<Vec<u8>> = None;
-    let mut client_eof = false;
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<CtrlMsg>(16);
+    let (eof_tx, mut eof_rx) = tokio::sync::oneshot::channel::<()>();
 
-    loop {
-        while let Some(frame) = try_decode_frame(&mut ws_read_buf)? {
-            match frame.opcode {
-                OPCODE_BINARY | OPCODE_TEXT => {
-                    if frame.fin {
-                        if let Some(mut acc) = frag_buf.take() {
-                            acc.extend_from_slice(&frame.payload);
-                            client_w.write_all(&acc).await?;
-                            bytes_rx += acc.len() as u64;
-                        } else if !frame.payload.is_empty() {
-                            client_w.write_all(&frame.payload).await?;
-                            bytes_rx += frame.payload.len() as u64;
+    let ws_to_client = async {
+        let mut frag_buf: Option<Vec<u8>> = None;
+        let mut bytes_rx: u64 = 0;
+        let mut client_eof = false;
+
+        loop {
+            while let Some(frame) = try_decode_frame(&mut ws_read_buf)? {
+                match frame.opcode {
+                    OPCODE_BINARY | OPCODE_TEXT => {
+                        if frame.fin {
+                            if let Some(mut acc) = frag_buf.take() {
+                                if acc.len().saturating_add(frame.payload.len())
+                                    > MAX_FRAG_BUF_BYTES
+                                {
+                                    return Err(EdgeError::Protocol(format!(
+                                        "fragmented WebSocket message exceeds {MAX_FRAG_BUF_BYTES} byte limit"
+                                    )));
+                                }
+                                acc.extend_from_slice(&frame.payload);
+                                client_w.write_all(&acc).await?;
+                                bytes_rx += acc.len() as u64;
+                            } else if !frame.payload.is_empty() {
+                                client_w.write_all(&frame.payload).await?;
+                                bytes_rx += frame.payload.len() as u64;
+                            }
+                        } else {
+                            if frame.payload.len() > MAX_FRAG_BUF_BYTES {
+                                return Err(EdgeError::Protocol(format!(
+                                    "fragmented WebSocket message exceeds {MAX_FRAG_BUF_BYTES} byte limit"
+                                )));
+                            }
+                            frag_buf = Some(frame.payload);
                         }
-                    } else {
-                        frag_buf = Some(frame.payload);
                     }
-                }
-                OPCODE_CONTINUATION => {
-                    let Some(acc) = frag_buf.as_mut() else {
-                        return Err(EdgeError::Protocol(
-                            "unexpected continuation frame without initial fragment".into(),
-                        ));
-                    };
-                    acc.extend_from_slice(&frame.payload);
-                    if frame.fin {
-                        let full = frag_buf.take().unwrap_or_default();
-                        if !full.is_empty() {
-                            client_w.write_all(&full).await?;
-                            bytes_rx += full.len() as u64;
+                    OPCODE_CONTINUATION => {
+                        let Some(acc) = frag_buf.as_mut() else {
+                            return Err(EdgeError::Protocol(
+                                "unexpected continuation frame without initial fragment".into(),
+                            ));
+                        };
+                        if acc.len().saturating_add(frame.payload.len()) > MAX_FRAG_BUF_BYTES {
+                            return Err(EdgeError::Protocol(format!(
+                                "fragmented WebSocket message exceeds {MAX_FRAG_BUF_BYTES} byte limit"
+                            )));
+                        }
+                        acc.extend_from_slice(&frame.payload);
+                        if frame.fin {
+                            let full = frag_buf.take().unwrap_or_default();
+                            if !full.is_empty() {
+                                client_w.write_all(&full).await?;
+                                bytes_rx += full.len() as u64;
+                            }
                         }
                     }
-                }
-                OPCODE_PING => {
-                    write_masked_frame(&mut ws_w, OPCODE_PONG, &frame.payload, &rng).await?;
-                }
-                OPCODE_PONG => {}
-                OPCODE_CLOSE => {
-                    if !client_eof {
-                        let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
+                    OPCODE_PING => {
+                        let _ = ctrl_tx.send(CtrlMsg::Pong(frame.payload)).await;
                     }
-                    let _ = ws_w.shutdown().await;
-                    let _ = client_w.shutdown().await;
-                    return Ok((bytes_tx, bytes_rx));
+                    OPCODE_PONG => {}
+                    OPCODE_CLOSE => {
+                        let _ = ctrl_tx.send(CtrlMsg::Close).await;
+                        let _ = client_w.shutdown().await;
+                        return Ok::<u64, EdgeError>(bytes_rx);
+                    }
+                    other => {
+                        return Err(EdgeError::Protocol(format!(
+                            "unsupported WebSocket opcode: 0x{other:02x}"
+                        )));
+                    }
                 }
-                other => {
-                    return Err(EdgeError::Protocol(format!(
-                        "unsupported WebSocket opcode: 0x{other:02x}"
-                    )));
+            }
+
+            if client_eof {
+                match tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, ws_r.read_buf(&mut ws_read_buf))
+                    .await
+                {
+                    Ok(Ok(0)) | Err(_) => {
+                        let _ = client_w.shutdown().await;
+                        return Ok::<u64, EdgeError>(bytes_rx);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => return Err(EdgeError::Io(err)),
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut eof_rx => {
+                        client_eof = true;
+                    }
+                    res = ws_r.read_buf(&mut ws_read_buf) => {
+                        let n = res?;
+                        if n == 0 {
+                            let _ = ctrl_tx.send(CtrlMsg::Close).await;
+                            let _ = client_w.shutdown().await;
+                            return Ok::<u64, EdgeError>(bytes_rx);
+                        }
+                    }
                 }
             }
         }
+    };
 
-        if client_eof {
-            match tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, ws_r.read_buf(&mut ws_read_buf)).await {
-                Ok(Ok(0)) | Err(_) => {
-                    let _ = ws_w.shutdown().await;
-                    let _ = client_w.shutdown().await;
-                    break;
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => return Err(EdgeError::Io(err)),
-            }
-        } else {
+    let client_to_ws = async {
+        let mut client_buf = vec![0u8; CLIENT_READ_BUF_BYTES];
+        let mut bytes_tx: u64 = 0;
+
+        loop {
             tokio::select! {
+                ctrl = ctrl_rx.recv() => {
+                    match ctrl {
+                        Some(CtrlMsg::Pong(data)) => {
+                            write_masked_frame(&mut ws_w, OPCODE_PONG, &data, &rng).await?;
+                        }
+                        Some(CtrlMsg::Close) | None => {
+                            let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
+                            let _ = ws_w.shutdown().await;
+                            return Ok::<u64, EdgeError>(bytes_tx);
+                        }
+                    }
+                }
                 res = client_r.read(&mut client_buf) => {
                     let n = res?;
                     if n == 0 {
-                        client_eof = true;
                         let _ = write_masked_frame(&mut ws_w, OPCODE_CLOSE, &[], &rng).await;
-                    } else {
-                        write_masked_frame(&mut ws_w, OPCODE_BINARY, &client_buf[..n], &rng).await?;
-                        bytes_tx += n as u64;
+                        let _ = ws_w.shutdown().await;
+                        let _ = eof_tx.send(());
+                        return Ok::<u64, EdgeError>(bytes_tx);
                     }
-                }
-                res = ws_r.read_buf(&mut ws_read_buf) => {
-                    let n = res?;
-                    if n == 0 {
-                        let _ = client_w.shutdown().await;
-                        break;
-                    }
+                    write_masked_frame(&mut ws_w, OPCODE_BINARY, &client_buf[..n], &rng).await?;
+                    bytes_tx += n as u64;
                 }
             }
         }
-    }
+    };
 
-    Ok((bytes_tx, bytes_rx))
+    let (rx_res, tx_res) = tokio::join!(ws_to_client, client_to_ws);
+    let rx_total = rx_res?;
+    let tx_total = initial_tx.saturating_add(tx_res?);
+    Ok((tx_total, rx_total))
 }
 
 pub(crate) fn find_double_crlf(buf: &[u8]) -> Option<usize> {

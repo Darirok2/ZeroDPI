@@ -34,11 +34,9 @@ safety:
   live_reflex: true
   blocked_game_processes:
     - "VALORANT-Win64-Shipping.exe"
-    - "RiotClientServices.exe"
     - "cs2.exe"
     - "dota2.exe"
     - "EasyAntiCheat_EOS.exe"
-    - "BEService.exe"
     - "FACEITClient.exe"
 
 evolution:
@@ -55,13 +53,12 @@ evolution:
 storage:
   cache_db_path: "data/cache.db"
   offline_asn: false
-  # Определение ASN по умолчанию отключено (manual), чтобы не делать лишние внешние запросы без вашего согласия.
-  isp_lookup: "manual"
+  # Определение ASN по умолчанию включено (auto) для корректного подбора и телеметрии по провайдеру.
+  isp_lookup: "auto"
 
 hub:
-  # Opt-in: по умолчанию отключено (ничего не отправляется без явного согласия в мастере/GUI или флага).
-  # При включении отправляет только обезличенные метрики и рабочую стратегию на zerodpi.space.
-  auto_report: false
+  # Анонимная телеметрия по умолчанию включена (отправляет только обезличенные метрики и рабочую стратегию на zerodpi.space).
+  auto_report: true
   # Проверять наличие новых релизов на GitHub при запуске интерактивного меню
   # (только чтение тега версии, ничего не скачивает и не устанавливает автоматически).
   check_updates: true

@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 zerodpi-engine = { path = "../zerodpi-engine" }
 zerodpi-core = { path = "../zerodpi-core" }
+zerodpi-router = { path = "../zerodpi-router" }
 zerodpi-tgproxy = { path = "../zerodpi-tgproxy" }
 tokio.workspace = true
 socket2.workspace = true

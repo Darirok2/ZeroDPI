@@ -47,7 +47,7 @@ pub fn build_status_icon_buffers(state: TrafficLightState) -> ([u8; 32], [u8; 10
 /// Formats a concise Win32 tray tooltip (max 127 UTF-16 code units for `NOTIFYICONDATAW::szTip`).
 pub fn format_tray_tooltip(snapshot: &ServiceSnapshot) -> String {
     let raw = if snapshot.running {
-        let strat = snapshot.strategy_name.as_deref().unwrap_or("active");
+        let strat = snapshot.strategy_name.as_deref().unwrap_or("активен");
         format!(
             "ZeroDPI [{}]: {} (desync {})",
             snapshot.light.as_str(),
@@ -55,7 +55,7 @@ pub fn format_tray_tooltip(snapshot: &ServiceSnapshot) -> String {
             snapshot.packets_desynced
         )
     } else {
-        "ZeroDPI [red]: service offline".to_string()
+        "ZeroDPI [красный]: служба остановлена".to_string()
     };
     raw.chars().take(120).collect()
 }
@@ -76,7 +76,8 @@ mod win_impl {
 
     use super::{ZERODPI_WEBSITE_URL, build_status_icon_buffers, format_tray_tooltip};
     use crate::ipc_client::{
-        IpcRequest, ServiceSnapshot, TrafficLightState, query_service_snapshot, send_ipc_request,
+        IpcRequest, IpcResponse, ServiceSnapshot, TrafficLightState, query_service_snapshot,
+        send_ipc_request,
     };
 
     type Hicon = *mut c_void;
@@ -86,6 +87,8 @@ mod win_impl {
     const WM_NULL: u32 = 0x0000;
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     const WM_COMMAND: u32 = 0x0111;
     const WM_CONTEXTMENU: u32 = 0x007B;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -100,6 +103,10 @@ mod win_impl {
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
+    const NIF_INFO: u32 = 0x0000_0010;
+    const NIIF_INFO: u32 = 0x0000_0001;
+    const NIIF_ERROR: u32 = 0x0000_0003;
+    const MSGFLT_ALLOW: u32 = 1;
 
     const MF_STRING: u32 = 0x0000_0000;
     const MF_GRAYED: u32 = 0x0000_0001;
@@ -118,6 +125,11 @@ mod win_impl {
     const IDM_RELOAD: usize = 1002;
     const IDM_OPEN_SITE: usize = 1003;
     const IDM_EXIT: usize = 1004;
+    const IDM_OPEN_GUI: usize = 1005;
+    const IDM_COPY_TOKEN: usize = 1006;
+
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
 
     type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
@@ -247,6 +259,25 @@ mod win_impl {
         fn DestroyMenu(h_menu: Hmenu) -> i32;
         fn SetForegroundWindow(h_wnd: HWND) -> i32;
         fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+        fn OpenClipboard(h_wnd_new_owner: HWND) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+        fn ChangeWindowMessageFilterEx(
+            h_wnd: HWND,
+            message: u32,
+            action: u32,
+            p_change_filter_struct: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "shell32")]
@@ -277,6 +308,54 @@ mod win_impl {
             .zip(s.encode_utf16())
         {
             *slot = ch;
+        }
+    }
+
+    fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+        let wide = to_wide(text);
+        let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+        unsafe {
+            if OpenClipboard(hwnd) == 0 {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return false;
+            }
+            let _ = CloseClipboard();
+            true
+        }
+    }
+
+    fn launch_sibling_gui() {
+        let Ok(cur) = std::env::current_exe() else {
+            return;
+        };
+        let Some(dir) = cur.parent() else {
+            return;
+        };
+        let gui_exe = dir.join("zerodpi-gui.exe");
+        if gui_exe.is_file() {
+            let _ = std::process::Command::new(&gui_exe)
+                .arg("--zapret-dir")
+                .arg(dir)
+                .current_dir(dir)
+                .spawn();
         }
     }
 
@@ -312,7 +391,10 @@ mod win_impl {
 
     struct TrayState {
         pipe_name: Option<String>,
+        bearer_token: Option<String>,
+        taskbar_created_msg: u32,
         snapshot: Arc<Mutex<ServiceSnapshot>>,
+        pending_balloon: Arc<Mutex<Option<(String, bool)>>>,
         icon_green: IconGuard,
         icon_yellow: IconGuard,
         icon_red: IconGuard,
@@ -362,7 +444,15 @@ mod win_impl {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| ServiceSnapshot::offline(None));
-            let nid = self.build_nid(hwnd, &snap);
+            let mut nid = self.build_nid(hwnd, &snap);
+            if let Ok(mut b) = self.pending_balloon.lock()
+                && let Some((msg, is_err)) = b.take()
+            {
+                nid.u_flags |= NIF_INFO;
+                write_wide_fixed(&mut nid.sz_info_title, "ZeroDPI");
+                write_wide_fixed(&mut nid.sz_info, &msg);
+                nid.dw_info_flags = if is_err { NIIF_ERROR } else { NIIF_INFO };
+            }
             let cmd = if self.tray_added { NIM_MODIFY } else { NIM_ADD };
             let ok = unsafe { Shell_NotifyIconW(cmd, &nid) };
             if ok != 0 {
@@ -397,21 +487,34 @@ mod win_impl {
             .unwrap_or_else(|_| ServiceSnapshot::offline(None));
 
         let status_label = if snap.running {
-            let strat = snap.strategy_name.as_deref().unwrap_or("active");
-            format!("Status: {} ({strat})", snap.light.as_str())
+            let strat = snap.strategy_name.as_deref().unwrap_or("активен");
+            format!("Статус: {} ({strat})", snap.light.as_str())
         } else {
-            "Status: Red (service offline)".to_string()
+            "Статус: Red (служба не запущена)".to_string()
         };
 
         let status_w = to_wide(&status_label);
-        let reload_w = to_wide("Hot-Reload Lists");
-        let site_w = to_wide("Open https://zerodpi.space");
-        let exit_w = to_wide("Exit");
+        let open_gui_w = to_wide("Открыть ZeroDPI Desktop");
+        let reload_w = to_wide("Обновить списки службы");
+        let copy_tok_w = to_wide("Копировать токен расширения");
+        let site_w = to_wide("Открыть zerodpi.space");
+        let exit_w = to_wide("Выход");
 
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_w.as_ptr());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, open_gui_w.as_ptr());
             let _ = AppendMenuW(menu, MF_STRING, IDM_RELOAD, reload_w.as_ptr());
+            if state.bearer_token.as_deref().is_some_and(|t| !t.is_empty()) {
+                let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_TOKEN, copy_tok_w.as_ptr());
+            } else {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    IDM_COPY_TOKEN,
+                    copy_tok_w.as_ptr(),
+                );
+            }
             let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_SITE, site_w.as_ptr());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_w.as_ptr());
@@ -440,10 +543,40 @@ mod win_impl {
         l_param: LPARAM,
     ) -> LRESULT {
         let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState };
+        if msg == WM_DESTROY {
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.remove_notify_icon(hwnd);
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+            }
+            unsafe {
+                PostQuitMessage(0);
+            }
+            return 0;
+        }
+        if msg == WM_QUERYENDSESSION {
+            return 1;
+        }
+        if msg == WM_ENDSESSION {
+            if w_param != 0 {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            return 0;
+        }
         if state_ptr.is_null() {
             return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
         }
         let state = unsafe { &mut *state_ptr };
+
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            state.tray_added = false;
+            state.sync_notify_icon(hwnd);
+            return 0;
+        }
 
         match msg {
             WM_TRAY_REFRESH => {
@@ -452,7 +585,9 @@ mod win_impl {
             }
             WM_TRAYICON => {
                 let event = (l_param as u32) & 0xFFFF;
-                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONDBLCLK {
+                if event == WM_LBUTTONDBLCLK {
+                    launch_sibling_gui();
+                } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     show_context_menu(hwnd, state);
                 }
                 0
@@ -460,16 +595,41 @@ mod win_impl {
             WM_COMMAND => {
                 let cmd_id = w_param & 0xFFFF;
                 match cmd_id {
+                    IDM_OPEN_GUI => {
+                        launch_sibling_gui();
+                    }
+                    IDM_COPY_TOKEN => {
+                        if let Some(ref tok) = state.bearer_token
+                            && !tok.is_empty()
+                        {
+                            let _ = copy_text_to_clipboard(hwnd, tok);
+                        }
+                    }
                     IDM_RELOAD => {
                         let pipe = state.pipe_name.clone();
                         let snap_ref = Arc::clone(&state.snapshot);
+                        let balloon_ref = Arc::clone(&state.pending_balloon);
                         let hwnd_raw = hwnd as isize;
                         std::thread::spawn(move || {
-                            let _ = send_ipc_request(
+                            let res = send_ipc_request(
                                 pipe.as_deref(),
                                 &IpcRequest::ReloadLists,
                                 Duration::from_secs(2),
                             );
+                            let balloon = match res {
+                                Ok(IpcResponse::Reloaded { generation, .. }) => (
+                                    format!("Списки службы обновлены (поколение #{generation})."),
+                                    false,
+                                ),
+                                Ok(IpcResponse::Error { message }) => {
+                                    (format!("Ошибка обновления списков: {message}"), true)
+                                }
+                                Ok(other) => (format!("Ответ службы: {other:?}"), false),
+                                Err(err) => (format!("Не удалось обновить списки: {err}"), true),
+                            };
+                            if let Ok(mut b) = balloon_ref.lock() {
+                                *b = Some(balloon);
+                            }
                             let fresh = query_service_snapshot(pipe.as_deref());
                             if let Ok(mut guard) = snap_ref.lock() {
                                 *guard = fresh;
@@ -501,18 +661,8 @@ mod win_impl {
                 0
             }
             WM_CLOSE => {
-                state.remove_notify_icon(hwnd);
                 unsafe {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
-                }
-                0
-            }
-            WM_DESTROY => {
-                state.remove_notify_icon(hwnd);
-                unsafe {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    PostQuitMessage(0);
                 }
                 0
             }
@@ -556,11 +706,14 @@ mod win_impl {
     /// Runs the Win32 system tray event loop until `Exit` is clicked or `shutdown_handle.request_close()` is called.
     pub fn run_tray_loop(
         pipe_name: Option<String>,
+        bearer_token: Option<String>,
         shutdown_handle: TrayShutdownHandle,
     ) -> Result<()> {
         let h_instance = unsafe { GetModuleHandleW(null()) } as Hinstance;
         let class_name = to_wide("ZeroDPITrayHiddenWindowClass");
         let window_title = to_wide("ZeroDPI Tray");
+        let taskbar_created_w = to_wide("TaskbarCreated");
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_created_w.as_ptr()) };
 
         let wc = WndClassExW {
             cb_size: size_of::<WndClassExW>() as u32,
@@ -608,6 +761,17 @@ mod win_impl {
             );
         }
 
+        if taskbar_created_msg != 0 {
+            unsafe {
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    taskbar_created_msg,
+                    MSGFLT_ALLOW,
+                    null_mut(),
+                );
+            }
+        }
+
         shutdown_handle.set_hwnd(hwnd);
 
         let initial_snapshot = query_service_snapshot(pipe_name.as_deref());
@@ -615,7 +779,10 @@ mod win_impl {
 
         let mut tray_state = Box::new(TrayState {
             pipe_name: pipe_name.clone(),
+            bearer_token,
+            taskbar_created_msg,
             snapshot: Arc::clone(&snapshot_arc),
+            pending_balloon: Arc::new(Mutex::new(None)),
             icon_green: create_status_icon(TrafficLightState::Green)?,
             icon_yellow: create_status_icon(TrafficLightState::Yellow)?,
             icon_red: create_status_icon(TrafficLightState::Red)?,

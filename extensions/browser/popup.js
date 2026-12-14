@@ -27,9 +27,9 @@ function setTrafficLight(light, running) {
   const normalized = ["green", "yellow", "red"].includes(light) ? light : "red";
   els.badge.className = `badge badge-${normalized}`;
   const labels = {
-    green: running ? "Green" : "Offline",
-    yellow: "Yellow",
-    red: running ? "Red" : "Offline",
+    green: running ? "Активен" : "Оффлайн",
+    yellow: running ? "Ожидание" : "Оффлайн",
+    red: running ? "Ошибка" : "Оффлайн",
   };
   els.badgeText.textContent = labels[normalized];
 }
@@ -70,7 +70,21 @@ async function bridgeFetch(path, method = "GET", bodyObj = null) {
     init.body = JSON.stringify(bodyObj);
   }
 
-  const resp = await fetch(`${bridgeUrl}${path}`, init);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3500);
+  init.signal = controller.signal;
+
+  let resp;
+  try {
+    resp = await fetch(`${bridgeUrl}${path}`, init);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Таймаут подключения к zerodpi-tray (127.0.0.1)");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
   let data = null;
   try {
     data = await resp.json();
@@ -105,20 +119,25 @@ async function resolveActiveDomain() {
   }
 }
 
-async function refreshStatus() {
+async function refreshStatus(preserveFeedback = false) {
   try {
     const status = await bridgeFetch("/status", "GET");
     setTrafficLight(status.light, Boolean(status.running));
     els.strategyName.textContent = status.strategy_name || "—";
     els.statsSummary.textContent = `${status.packets_desynced ?? 0} / ${status.reflex_promoted_hosts ?? 0}`;
-    if (!status.running) {
+    if (!status.running && !preserveFeedback) {
       setFeedback("Служба ZeroDPI не запущена (обновление списков применится при старте).", "warn");
     }
   } catch (err) {
     setTrafficLight("red", false);
     els.strategyName.textContent = "—";
     els.statsSummary.textContent = "0 / 0";
-    setFeedback(err.message || "Мост zerodpi-tray недоступен", "err");
+    if (!preserveFeedback) {
+      const msg = err && err.name === "TypeError"
+        ? "Мост zerodpi-tray недоступен — убедитесь, что ZeroDPI Tray запущен"
+        : (err && err.message ? err.message : "Мост zerodpi-tray недоступен");
+      setFeedback(msg, "err");
+    }
   }
 }
 
@@ -133,11 +152,16 @@ async function handleDomainAction(endpoint, label) {
     const addedText = res.added ? "добавлен" : "уже был в списке";
     const reloadText = res.reloaded
       ? `списки обновлены (#${res.generation ?? "?"})`
-      : "будет применён при запуске службы";
-    setFeedback(`${res.domain}: ${addedText}, ${reloadText}.`, "ok");
-    await refreshStatus();
+      : res.reload_error
+        ? `ошибка применения (${res.reload_error})`
+        : "будет применён при запуске службы";
+    setFeedback(`${res.domain}: ${addedText}, ${reloadText}.`, res.reload_error ? "warn" : "ok");
+    await refreshStatus(true);
   } catch (err) {
-    setFeedback(`${label}: ${err.message}`, "err");
+    const msg = err && err.name === "TypeError"
+      ? "Мост zerodpi-tray недоступен — убедитесь, что ZeroDPI Tray запущен"
+      : (err && err.message ? err.message : "Ошибка запроса");
+    setFeedback(`${label}: ${msg}`, "err");
   } finally {
     const hasDomain = Boolean(currentDomain);
     els.btnBypass.disabled = !hasDomain;
@@ -150,9 +174,12 @@ async function handleReload() {
   try {
     const res = await bridgeFetch("/reload", "POST", {});
     setFeedback(`Списки службы обновлены (поколение #${res.generation ?? "?"}).`, "ok");
-    await refreshStatus();
+    await refreshStatus(true);
   } catch (err) {
-    setFeedback(`Reload: ${err.message}`, "err");
+    const msg = err && err.name === "TypeError"
+      ? "Мост zerodpi-tray недоступен — убедитесь, что ZeroDPI Tray запущен"
+      : (err && err.message ? err.message : "Ошибка обновления");
+    setFeedback(`Обновление: ${msg}`, "err");
   } finally {
     els.btnReload.disabled = false;
   }

@@ -217,14 +217,9 @@ impl Default for SafetyConfig {
                 "League of Legends.exe".to_string(),
                 "LeagueClient.exe".to_string(),
                 "LeagueClientUx.exe".to_string(),
-                "RiotClientServices.exe".to_string(),
-                "RiotClientUx.exe".to_string(),
-                "vgc.exe".to_string(),
-                "vgtray.exe".to_string(),
                 "cs2.exe".to_string(),
                 "dota2.exe".to_string(),
                 "EasyAntiCheat_EOS.exe".to_string(),
-                "BEService.exe".to_string(),
                 "FACEITClient.exe".to_string(),
             ],
             process_bypass: true,
@@ -364,11 +359,21 @@ impl Default for HubConfig {
 }
 
 fn default_auto_report() -> bool {
-    false
+    true
 }
 
 fn default_check_updates() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub personal_vpn_uri: Option<String>,
+    #[serde(default)]
+    pub personal_vpn_subscription_url: Option<String>,
+    #[serde(default)]
+    pub personal_vpn_node_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,6 +394,8 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     #[serde(default)]
     pub hub: HubConfig,
+    #[serde(default)]
+    pub routing: RoutingConfig,
 }
 
 fn default_zapret_dir() -> PathBuf {
@@ -406,46 +413,206 @@ impl Default for AppConfig {
             evolution: EvolutionConfig::default(),
             storage: StorageConfig::default(),
             hub: HubConfig::default(),
+            routing: RoutingConfig::default(),
         }
     }
 }
 
-pub fn set_hub_auto_report(config_path: &Path, enabled: bool) -> Result<()> {
-    let mut doc = if config_path.is_file() {
-        let raw = fs::read_to_string(config_path)?;
-        serde_yaml::from_str::<serde_yaml::Value>(&raw)
-            .unwrap_or_else(|_| serde_yaml::to_value(AppConfig::default()).unwrap())
+/// Atomically sets or inserts `<key>: <value>` inside a top-level YAML mapping section (`section`)
+/// while preserving existing YAML comments, blank lines, and unrelated keys (`zapret_dir: "auto"`, etc.).
+pub fn patch_yaml_section_key(
+    config_path: &Path,
+    section: &str,
+    key: &str,
+    yaml_value: &str,
+) -> Result<()> {
+    let existing = if config_path.is_file() {
+        fs::read_to_string(config_path)?
     } else {
-        serde_yaml::to_value(AppConfig::default())?
+        serde_yaml::to_string(&AppConfig::default())?
     };
 
-    let Some(root_map) = doc.as_mapping_mut() else {
-        let mut cfg = AppConfig::default();
-        cfg.hub.auto_report = enabled;
-        fs::write(config_path, serde_yaml::to_string(&cfg)?)?;
+    let updated = update_yaml_section_line(&existing, section, key, yaml_value);
+    if serde_yaml::from_str::<AppConfig>(&updated).is_ok() {
+        atomic_write(config_path, updated.as_bytes())?;
         return Ok(());
-    };
-
-    let hub_key = serde_yaml::Value::String("hub".to_string());
-    let auto_key = serde_yaml::Value::String("auto_report".to_string());
-    let entry = root_map
-        .entry(hub_key)
-        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
-    if let Some(hub_map) = entry.as_mapping_mut() {
-        hub_map.insert(auto_key, serde_yaml::Value::Bool(enabled));
-    } else {
-        let mut m = serde_yaml::Mapping::new();
-        m.insert(auto_key, serde_yaml::Value::Bool(enabled));
-        *entry = serde_yaml::Value::Mapping(m);
     }
 
-    if let Some(parent) = config_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    // Fallback: structured patch when source YAML wasn't standard indented lines
+    let mut doc = serde_yaml::from_str::<serde_yaml::Value>(&existing)
+        .or_else(|_| serde_yaml::to_value(AppConfig::default()))?;
+    if !doc.is_mapping() {
+        doc = serde_yaml::to_value(AppConfig::default())?;
     }
-    fs::write(config_path, serde_yaml::to_string(&doc)?)?;
+    let val: serde_yaml::Value = serde_yaml::from_str(yaml_value)
+        .unwrap_or_else(|_| serde_yaml::Value::String(yaml_value.to_string()));
+    if let Some(root_map) = doc.as_mapping_mut() {
+        let sec_key = serde_yaml::Value::String(section.to_string());
+        let field_key = serde_yaml::Value::String(key.to_string());
+        let entry = root_map
+            .entry(sec_key)
+            .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+        if let Some(sec_map) = entry.as_mapping_mut() {
+            sec_map.insert(field_key, val);
+        } else {
+            let mut m = serde_yaml::Mapping::new();
+            m.insert(field_key, val);
+            *entry = serde_yaml::Value::Mapping(m);
+        }
+    }
+    atomic_write(config_path, serde_yaml::to_string(&doc)?.as_bytes())?;
     Ok(())
+}
+
+fn strip_yaml_inline_comment(raw_line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in raw_line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch == '#'
+            && !in_single
+            && !in_double
+            && (idx == 0 || raw_line[..idx].ends_with(char::is_whitespace))
+        {
+            return &raw_line[..idx];
+        }
+    }
+    raw_line
+}
+
+fn update_yaml_section_line(raw: &str, section: &str, key: &str, yaml_value: &str) -> String {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    let section_header = format!("{section}:");
+    let mut sec_idx: Option<usize> = None;
+    let mut sec_end = lines.len();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let no_comment = strip_yaml_inline_comment(line).trim_end();
+        if !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && (no_comment == section_header
+                || no_comment
+                    .strip_prefix(&section_header)
+                    .is_some_and(|rest| rest.trim() == "{}"))
+        {
+            sec_idx = Some(idx);
+            continue;
+        }
+        if let Some(start) = sec_idx
+            && idx > start
+        {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+            {
+                sec_end = idx;
+                break;
+            }
+        }
+    }
+
+    if let Some(start) = sec_idx {
+        // Normalize `section: {}` to `section:` before appending/updating child keys.
+        let header_no_comment = strip_yaml_inline_comment(&lines[start]).trim_end();
+        if header_no_comment
+            .strip_prefix(&section_header)
+            .is_some_and(|rest| rest.trim() == "{}")
+        {
+            let comment_suffix = &lines[start][header_no_comment.len()..];
+            lines[start] = format!("{section_header}{comment_suffix}");
+        }
+
+        let min_indent_len = ((start + 1)..sec_end)
+            .filter_map(|idx| {
+                let line = &lines[idx];
+                let trimmed = line.trim_start();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    return None;
+                }
+                let ws_len = line.len() - trimmed.len();
+                if ws_len > 0 { Some(ws_len) } else { None }
+            })
+            .min();
+
+        let indent = if let Some(min_ws) = min_indent_len {
+            ((start + 1)..sec_end)
+                .find_map(|idx| {
+                    let line = &lines[idx];
+                    let trimmed = line.trim_start();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with('#')
+                        && line.len() - trimmed.len() == min_ws
+                    {
+                        Some(line[..min_ws].to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "  ".to_string())
+        } else {
+            "  ".to_string()
+        };
+
+        for idx in (start + 1)..sec_end {
+            let line = &lines[idx];
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let ws_len = line.len() - trimmed.len();
+            if min_indent_len.is_some_and(|min_ws| ws_len != min_ws) {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(key)
+                && rest.trim_start().starts_with(':')
+            {
+                lines[idx] = format!("{indent}{key}: {yaml_value}");
+                let mut out = lines.join(eol);
+                if raw.ends_with('\n') || out.is_empty() {
+                    out.push_str(eol);
+                }
+                return out;
+            }
+        }
+        lines.insert(sec_end, format!("{indent}{key}: {yaml_value}"));
+    } else {
+        lines.push(format!("{section}:"));
+        lines.push(format!("  {key}: {yaml_value}"));
+    }
+
+    let mut out = lines.join(eol);
+    if raw.ends_with('\n') || !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out
+}
+
+pub fn set_hub_auto_report(config_path: &Path, enabled: bool) -> Result<()> {
+    patch_yaml_section_key(
+        config_path,
+        "hub",
+        "auto_report",
+        if enabled { "true" } else { "false" },
+    )
 }
 
 pub fn is_valid_zapret_dir(dir: &Path) -> bool {
@@ -1083,7 +1250,7 @@ mod tests {
     #[test]
     fn test_hub_auto_report_default_and_toggle() {
         let cfg = AppConfig::default();
-        assert!(!cfg.hub.auto_report);
+        assert!(cfg.hub.auto_report);
         assert!(cfg.hub.check_updates);
         assert!(!cfg.storage.offline_asn);
         assert_eq!(cfg.storage.isp_lookup, IspLookupMode::Manual);
@@ -1096,14 +1263,17 @@ mod tests {
             "zapret_dir: \"auto\"\nsafety:\n  game_filter_locked_port: 12\n",
         )
         .unwrap();
-        set_hub_auto_report(&tmp, true).expect("enable auto_report");
-        let reloaded = AppConfig::load(&tmp).expect("reload enabled");
-        assert!(reloaded.hub.auto_report);
-        assert_eq!(reloaded.safety.game_filter_locked_port, 12);
+        let initial = AppConfig::load(&tmp).expect("load default");
+        assert!(initial.hub.auto_report);
 
         set_hub_auto_report(&tmp, false).expect("disable auto_report");
-        let reloaded2 = AppConfig::load(&tmp).expect("reload disabled");
-        assert!(!reloaded2.hub.auto_report);
+        let reloaded = AppConfig::load(&tmp).expect("reload disabled");
+        assert!(!reloaded.hub.auto_report);
+        assert_eq!(reloaded.safety.game_filter_locked_port, 12);
+
+        set_hub_auto_report(&tmp, true).expect("enable auto_report");
+        let reloaded2 = AppConfig::load(&tmp).expect("reload enabled");
+        assert!(reloaded2.hub.auto_report);
 
         let _ = fs::remove_file(&tmp);
     }
@@ -1138,5 +1308,36 @@ mod tests {
         t_cfg.save_yaml_atomic(&t_path).unwrap();
         let reloaded = TargetsConfig::load(&t_path).unwrap();
         assert_eq!(reloaded.targets.len(), t_cfg.targets.len());
+    }
+
+    #[test]
+    fn test_patch_yaml_section_key_handles_empty_map_comments_and_nested_indent() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let cfg_path = tmp_dir.path().join("config.yaml");
+        fs::write(
+            &cfg_path,
+            "zapret_dir: \"auto\"\n\
+             routing: {} # empty inline section\n\
+             hub: # hub settings\n\
+               nested_only:\n\
+                   deep_key: 1\n\
+               auto_report: true\n",
+        )
+        .unwrap();
+
+        patch_yaml_section_key(
+            &cfg_path,
+            "routing",
+            "personal_vpn_uri",
+            "\"vless://00000000-0000-0000-0000-000000000000@example.com:443\"",
+        )
+        .unwrap();
+        patch_yaml_section_key(&cfg_path, "hub", "auto_report", "false").unwrap();
+        patch_yaml_section_key(&cfg_path, "hub", "check_updates", "false").unwrap();
+
+        let loaded = AppConfig::load(&cfg_path).expect("patched config must deserialize cleanly");
+        assert!(loaded.routing.personal_vpn_uri.is_some());
+        assert!(!loaded.hub.auto_report);
+        assert!(!loaded.hub.check_updates);
     }
 }

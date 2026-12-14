@@ -3,7 +3,7 @@
 //! Supports `zerodpi://import/<zdpi1_share_code>` without requiring Administrator privileges
 //! for registration (`HKEY_CURRENT_USER\Software\Classes\zerodpi`) or share-code import.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use zerodpi_engine::StrategyGenome;
@@ -84,7 +84,26 @@ const ZERODPI_CLASSES_SUBKEY: &str = "Software\\Classes\\zerodpi";
 /// Builds the command string stored in `shell\open\command` for `zerodpi://` links.
 pub fn build_uri_open_command(exe_path: &Path) -> String {
     let clean = crate::win::service_host::strip_verbatim_prefix(exe_path);
-    format!("\"{}\" handle-uri \"%1\"", clean.display())
+    let base_dir = if let Some(parent) = clean.parent() {
+        let lower = parent.to_string_lossy().to_ascii_lowercase();
+        if lower.contains(r"\program files\") || lower.ends_with(r"\program files\zerodpi") {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| PathBuf::from(p).join("ZeroDPI"))
+                .unwrap_or_else(|| parent.to_path_buf())
+        } else {
+            parent.to_path_buf()
+        }
+    } else {
+        PathBuf::from(".")
+    };
+    let logs_dir = base_dir.join("logs");
+    let config_path = base_dir.join("config.yaml");
+    format!(
+        "\"{}\" --logs-dir \"{}\" handle-uri --config \"{}\" \"%1\"",
+        clean.display(),
+        logs_dir.display(),
+        config_path.display()
+    )
 }
 
 /// Registers `zerodpi://` under `HKCU\Software\Classes\zerodpi` (no admin required).
@@ -253,6 +272,9 @@ mod tests {
     fn build_open_command_strips_verbatim_prefix() {
         let p = Path::new(r"\\?\C:\Tools\ZeroDPI\zerodpi.exe");
         let cmd = build_uri_open_command(p);
-        assert_eq!(cmd, r#""C:\Tools\ZeroDPI\zerodpi.exe" handle-uri "%1""#);
+        assert_eq!(
+            cmd,
+            r#""C:\Tools\ZeroDPI\zerodpi.exe" --logs-dir "C:\Tools\ZeroDPI\logs" handle-uri --config "C:\Tools\ZeroDPI\config.yaml" "%1""#
+        );
     }
 }

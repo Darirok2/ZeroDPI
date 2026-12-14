@@ -290,7 +290,7 @@ fn test_icon_buffers_and_tooltip_formatting() {
 
     let offline_tip =
         format_tray_tooltip(&zerodpi_tray::ipc_client::ServiceSnapshot::offline(None));
-    assert!(offline_tip.contains("red"));
+    assert!(offline_tip.contains("красный"));
 }
 
 #[tokio::test]
@@ -321,7 +321,7 @@ async fn test_loopback_bridge_http_routes_and_auth() {
     let health_json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health_json["ok"], Value::Bool(true));
 
-    // 2. CORS preflight for extension origin
+    // 2. CORS preflight for extension origin + strict rejection of evil localhost subdomains
     let (code, head, _) = send_raw_http(
         addr,
         "OPTIONS /add-bypass HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://testext\r\nConnection: close\r\n\r\n",
@@ -329,6 +329,14 @@ async fn test_loopback_bridge_http_routes_and_auth() {
     .await;
     assert_eq!(code, 204);
     assert!(head.contains("Access-Control-Allow-Origin: chrome-extension://testext"));
+
+    let (code, head_evil, _) = send_raw_http(
+        addr,
+        "OPTIONS /add-bypass HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost.evil.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, 204);
+    assert!(!head_evil.contains("Access-Control-Allow-Origin"));
 
     // 3. Unauthorized rejection -> 401
     let (code, _, _) = send_raw_http(
@@ -398,7 +406,7 @@ async fn test_loopback_bridge_http_routes_and_auth() {
     let exclude_file = fs::read_to_string(tmp.path().join("lists/list-exclude-user.txt")).unwrap();
     assert_eq!(exclude_file, "intranet.example\n");
 
-    // 7. Invalid domain rejected with 400
+    // 7. Invalid domain rejected with 400; Bank/Gov domain rejected with 403
     let bad_body = r#"{"domain":"bad domain/path"}"#;
     let (code, _, _) = send_raw_http(
         addr,
@@ -409,6 +417,18 @@ async fn test_loopback_bridge_http_routes_and_auth() {
     )
     .await;
     assert_eq!(code, 400);
+
+    let bank_body = r#"{"domain":"online.sberbank.ru"}"#;
+    let (code, _, body_bank) = send_raw_http(
+        addr,
+        &format!(
+            "POST /add-bypass HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bank_body}",
+            bank_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(code, 403);
+    assert!(body_bank.contains("LOCK"));
 
     let _ = shutdown_tx.send(());
     handle
@@ -461,8 +481,19 @@ fn test_browser_extension_manifest_and_files_valid() {
         "popup.js",
         "background.js",
         "README.md",
+        "icons/icon16.png",
+        "icons/icon48.png",
+        "icons/icon128.png",
     ] {
         assert!(ext_dir.join(file).is_file(), "missing {file}");
+    }
+    for sz in ["16", "48", "128"] {
+        let icon_bytes = fs::read(ext_dir.join(format!("icons/icon{sz}.png"))).unwrap();
+        assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            manifest["icons"][sz],
+            Value::String(format!("icons/icon{sz}.png"))
+        );
     }
 
     let popup_html = fs::read_to_string(ext_dir.join("popup.html")).unwrap();

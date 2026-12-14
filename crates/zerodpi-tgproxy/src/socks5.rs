@@ -41,7 +41,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::dc_map::{DcRoute, resolve_telegram_dc, ws_host_for_dc};
+use crate::dc_map::{DEFAULT_WS_PATH, DcRoute, resolve_telegram_dc, ws_host_for_dc};
+use crate::mtproto::{
+    DEFAULT_LOCAL_MTPROTO_SECRET_HEX, bridge_mtproto_ws, build_upstream_obfuscated2,
+    handshake_client_mtproto, parse_mtproto_secret,
+};
 use crate::ws_client::{WsConfig, WsError, WsStream, bridge_ws_stream, connect_telegram_ws};
 
 const SOCKS_VERSION: u8 = 0x05;
@@ -97,6 +101,8 @@ pub struct TgProxyConfig {
     pub dc_overrides: Vec<(u8, String)>,
     /// Optional SOCKS5 username/password authentication.
     pub auth: Option<Socks5Auth>,
+    /// Optional MTProto Obfuscated2 hex secret (`dd...` or 32-hex) accepted on the same port.
+    pub mtproto_secret: Option<String>,
     /// Upstream connect timeout in milliseconds.
     pub connect_timeout_ms: u64,
 }
@@ -111,6 +117,7 @@ impl Default for TgProxyConfig {
             allow_direct_passthrough: true,
             dc_overrides: Vec::new(),
             auth: None,
+            mtproto_secret: Some(DEFAULT_LOCAL_MTPROTO_SECRET_HEX.to_string()),
             connect_timeout_ms: 10_000,
         }
     }
@@ -122,10 +129,12 @@ pub struct TgProxyStats {
     pub active_connections: AtomicU64,
     pub total_connections: AtomicU64,
     pub tg_ws_tunneled: AtomicU64,
+    pub mtproto_tunneled: AtomicU64,
     pub direct_passthrough: AtomicU64,
     pub bytes_tx: AtomicU64,
     pub bytes_rx: AtomicU64,
     pub ws_errors: AtomicU64,
+    last_error: std::sync::Mutex<Option<String>>,
 }
 
 /// Serializable point-in-time snapshot of [`TgProxyStats`].
@@ -134,6 +143,7 @@ pub struct TgProxyStatsSnapshot {
     pub active_connections: u64,
     pub total_connections: u64,
     pub tg_ws_tunneled: u64,
+    pub mtproto_tunneled: u64,
     pub direct_passthrough: u64,
     pub bytes_tx: u64,
     pub bytes_rx: u64,
@@ -141,12 +151,25 @@ pub struct TgProxyStatsSnapshot {
 }
 
 impl TgProxyStats {
+    /// Records the most recent proxy/WebSocket error for diagnostics.
+    pub fn record_error(&self, msg: impl Into<String>) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = Some(msg.into());
+        }
+    }
+
+    /// Returns the most recent proxy/WebSocket error, if any.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
     /// Captures a consistent relaxed snapshot of all counters.
     pub fn snapshot(&self) -> TgProxyStatsSnapshot {
         TgProxyStatsSnapshot {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
             tg_ws_tunneled: self.tg_ws_tunneled.load(Ordering::Relaxed),
+            mtproto_tunneled: self.mtproto_tunneled.load(Ordering::Relaxed),
             direct_passthrough: self.direct_passthrough.load(Ordering::Relaxed),
             bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
             bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
@@ -279,14 +302,14 @@ where
     Fut: Future<Output = Result<WsStream<W>, WsError>> + Send + 'static,
     W: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // 1. Greeting: VER + NMETHODS + METHODS
+    // Peek protocol from the first 2 bytes:
+    // - SOCKS5 greeting has VER=0x05 and NMETHODS in 1..=8
+    // - MTProto Obfuscated2 starts with a 64-byte random header
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
-    if head[0] != SOCKS_VERSION {
-        return Err(TgProxyError::Protocol(format!(
-            "unsupported SOCKS version: {}",
-            head[0]
-        )));
+    let is_socks5 = head[0] == SOCKS_VERSION && (1..=8).contains(&head[1]);
+    if !is_socks5 {
+        return handle_mtproto_client(client, head, config, stats, dialer).await;
     }
 
     let nmethods = head[1] as usize;
@@ -344,6 +367,49 @@ where
     if let TargetAddr::Ip(sock_addr) = &target
         && let Some(mut route) = resolve_telegram_dc(sock_addr.ip(), sock_addr.port())
     {
+        if sock_addr.port() == 443 && config.allow_direct_passthrough {
+            send_socks_reply(&mut client, REP_SUCCEEDED).await?;
+            let mut peek_hdr = [0u8; 2];
+            let is_https_tls =
+                tokio::time::timeout(Duration::from_millis(300), client.peek(&mut peek_hdr))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some_and(|n| n >= 2 && peek_hdr == [0x16, 0x03]);
+            if is_https_tls {
+                let timeout = Duration::from_millis(config.connect_timeout_ms.max(1));
+                let mut upstream = tokio::time::timeout(timeout, TcpStream::connect(*sock_addr))
+                    .await
+                    .map_err(|_| TgProxyError::Ws(WsError::Timeout))??;
+                let _ = upstream.set_nodelay(true);
+                stats.direct_passthrough.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+                stats.bytes_tx.fetch_add(tx, Ordering::Relaxed);
+                stats.bytes_rx.fetch_add(rx, Ordering::Relaxed);
+                return Ok(());
+            }
+            route.ws_host = ws_host_for_dc(route.dc, false, &config.dc_overrides);
+            let ws_cfg = WsConfig {
+                split_client_hello: config.split_client_hello,
+                split_chunk_len: config.split_chunk_len,
+                relay_url: config.relay_url.clone(),
+                timeout_ms: config.connect_timeout_ms,
+            };
+            let ws = match dialer(route, ws_cfg).await {
+                Ok(ws) => ws,
+                Err(err) => {
+                    stats.ws_errors.fetch_add(1, Ordering::Relaxed);
+                    stats.record_error(format!("WS DC connect error: {err}"));
+                    return Err(TgProxyError::Ws(err));
+                }
+            };
+            stats.tg_ws_tunneled.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = bridge_ws_stream(client, ws).await?;
+            stats.bytes_tx.fetch_add(tx, Ordering::Relaxed);
+            stats.bytes_rx.fetch_add(rx, Ordering::Relaxed);
+            return Ok(());
+        }
+
         route.ws_host = ws_host_for_dc(route.dc, false, &config.dc_overrides);
         let ws_cfg = WsConfig {
             split_client_hello: config.split_client_hello,
@@ -356,6 +422,7 @@ where
             Ok(ws) => ws,
             Err(err) => {
                 stats.ws_errors.fetch_add(1, Ordering::Relaxed);
+                stats.record_error(format!("WS DC connect error: {err}"));
                 let _ = send_socks_reply(&mut client, REP_HOST_UNREACHABLE).await;
                 return Err(TgProxyError::Ws(err));
             }
@@ -401,6 +468,69 @@ where
     stats.direct_passthrough.fetch_add(1, Ordering::Relaxed);
 
     let (tx, rx) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    stats.bytes_tx.fetch_add(tx, Ordering::Relaxed);
+    stats.bytes_rx.fetch_add(rx, Ordering::Relaxed);
+    Ok(())
+}
+
+async fn handle_mtproto_client<F, Fut, W>(
+    mut client: TcpStream,
+    head2: [u8; 2],
+    config: Arc<TgProxyConfig>,
+    stats: Arc<TgProxyStats>,
+    dialer: Arc<F>,
+) -> Result<(), TgProxyError>
+where
+    F: Fn(DcRoute, WsConfig) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<WsStream<W>, WsError>> + Send + 'static,
+    W: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(secret_hex) = config.mtproto_secret.as_deref() else {
+        return Err(TgProxyError::Protocol(
+            "MTProto listener disabled (no secret configured)".into(),
+        ));
+    };
+    let secret = parse_mtproto_secret(secret_hex).map_err(TgProxyError::Protocol)?;
+
+    let mut init = [0u8; 64];
+    init[..2].copy_from_slice(&head2);
+    client.read_exact(&mut init[2..]).await?;
+
+    let state = handshake_client_mtproto(&init, &secret).map_err(|e| {
+        stats.ws_errors.fetch_add(1, Ordering::Relaxed);
+        stats.record_error(format!("MTProto handshake error: {e}"));
+        TgProxyError::Protocol(e)
+    })?;
+
+    let ws_host = ws_host_for_dc(state.dc, state.is_media, &config.dc_overrides);
+    let route = DcRoute {
+        dc: state.dc,
+        ws_host,
+        ws_path: DEFAULT_WS_PATH,
+        direct_port: 443,
+    };
+    let ws_cfg = WsConfig {
+        split_client_hello: config.split_client_hello,
+        split_chunk_len: config.split_chunk_len,
+        relay_url: config.relay_url.clone(),
+        timeout_ms: config.connect_timeout_ms,
+    };
+
+    let ws = match dialer(route, ws_cfg).await {
+        Ok(ws) => ws,
+        Err(err) => {
+            stats.ws_errors.fetch_add(1, Ordering::Relaxed);
+            stats.record_error(format!("MTProto WS connect error: {err}"));
+            return Err(TgProxyError::Ws(err));
+        }
+    };
+
+    let (up_init, up_enc, up_dec) = build_upstream_obfuscated2(state.protocol_tag, state.raw_dc)?;
+    stats.tg_ws_tunneled.fetch_add(1, Ordering::Relaxed);
+    stats.mtproto_tunneled.fetch_add(1, Ordering::Relaxed);
+
+    let (tx, rx) =
+        bridge_mtproto_ws(client, state.dec, state.enc, ws, up_init, up_enc, up_dec).await?;
     stats.bytes_tx.fetch_add(tx, Ordering::Relaxed);
     stats.bytes_rx.fetch_add(rx, Ordering::Relaxed);
     Ok(())
@@ -775,6 +905,189 @@ mod tests {
         assert_eq!(snap.direct_passthrough, 1);
         assert_eq!(snap.tg_ws_tunneled, 0);
         assert_eq!(snap.active_connections, 0);
+
+        let _ = shutdown_tx.send(true);
+        proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_mtproto_obfuscated2_to_websocket_tunnel() {
+        use crate::mtproto::{Aes256Ctr, DEFAULT_LOCAL_MTPROTO_SECRET_HEX, parse_mtproto_secret};
+        use ring::digest::{Context as DigestContext, SHA256};
+
+        // Spawn a mock Telegram DC WebSocket gateway that verifies upstream Obfuscated2 init,
+        // decrypts incoming frames with srv_dec, and re-encrypts echoes with srv_enc!
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_ws_addr = ws_listener.local_addr().unwrap();
+        let ws_server = tokio::spawn(async move {
+            let (mut sock, _) = ws_listener.accept().await.unwrap();
+            let mut req_buf = BytesMut::with_capacity(2048);
+            let header_end = loop {
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = sock.read_buf(&mut req_buf).await.unwrap();
+                assert!(n > 0);
+            };
+            let req = std::str::from_utf8(&req_buf[..header_end]).unwrap();
+            assert!(req.contains("Origin: https://web.telegram.org"));
+            assert!(req.contains("Host: kws2.web.telegram.org"));
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let accept = compute_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\
+                 \r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let mut frame_buf = req_buf.split_off(header_end);
+            let mut srv_ciphers: Option<(Aes256Ctr, Aes256Ctr)> = None;
+            loop {
+                while let Some(frame) = try_decode_frame(&mut frame_buf).unwrap() {
+                    if frame.opcode == OPCODE_CLOSE {
+                        let _ = sock.write_all(&[0x88, 0x00]).await;
+                        return;
+                    }
+                    if frame.opcode == OPCODE_BINARY {
+                        if let Some((ref mut srv_dec, ref mut srv_enc)) = srv_ciphers {
+                            let mut data = frame.payload.clone();
+                            srv_dec.apply_keystream(&mut data);
+                            srv_enc.apply_keystream(&mut data);
+                            let mut out = Vec::with_capacity(4 + data.len());
+                            out.push(0x82);
+                            out.push(data.len() as u8);
+                            out.extend_from_slice(&data);
+                            sock.write_all(&out).await.unwrap();
+                            sock.flush().await.unwrap();
+                        } else {
+                            assert_eq!(frame.payload.len(), 64);
+                            let up = &frame.payload;
+                            let mut dk = [0u8; 32];
+                            dk.copy_from_slice(&up[8..40]);
+                            let mut di = [0u8; 16];
+                            di.copy_from_slice(&up[40..56]);
+                            let mut rev = [0u8; 48];
+                            rev.copy_from_slice(&up[8..56]);
+                            rev.reverse();
+                            let mut ek = [0u8; 32];
+                            ek.copy_from_slice(&rev[..32]);
+                            let mut ei = [0u8; 16];
+                            ei.copy_from_slice(&rev[32..48]);
+                            let mut srv_dec = Aes256Ctr::new(dk, di);
+                            let mut dummy = [0u8; 64];
+                            dummy.copy_from_slice(up);
+                            srv_dec.apply_keystream(&mut dummy);
+                            assert_eq!(&dummy[56..60], &[0xdd; 4]);
+                            assert_eq!(i16::from_le_bytes([dummy[60], dummy[61]]), 2);
+                            let srv_enc = Aes256Ctr::new(ek, ei);
+                            srv_ciphers = Some((srv_dec, srv_enc));
+                        }
+                    }
+                }
+                if sock.read_buf(&mut frame_buf).await.unwrap() == 0 {
+                    break;
+                }
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let stats = Arc::new(TgProxyStats::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let cfg = TgProxyConfig {
+            bind_addr: proxy_addr,
+            allow_direct_passthrough: false,
+            ..Default::default()
+        };
+
+        let stats_srv = Arc::clone(&stats);
+        let proxy_task = tokio::spawn(async move {
+            run_tg_proxy_with_dialer(
+                proxy_listener,
+                cfg,
+                stats_srv,
+                shutdown_rx,
+                move |route, _| {
+                    let target_addr = mock_ws_addr;
+                    assert_eq!(route.dc, 2);
+                    assert_eq!(route.ws_host, "kws2.web.telegram.org");
+                    Box::pin(async move {
+                        let tcp = TcpStream::connect(target_addr).await?;
+                        WsStream::handshake(tcp, &route.ws_host, route.ws_path).await
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let secret = parse_mtproto_secret(DEFAULT_LOCAL_MTPROTO_SECRET_HEX).unwrap();
+        let mut client_init = [0x33u8; 64];
+        client_init[0] = 0x19;
+        client_init[56..60].copy_from_slice(&[0xdd; 4]);
+        client_init[60..62].copy_from_slice(&2i16.to_le_bytes());
+        client_init[62..64].copy_from_slice(&[0, 0]);
+
+        let mut enc_ctx = DigestContext::new(&SHA256);
+        enc_ctx.update(&client_init[8..40]);
+        enc_ctx.update(&secret);
+        let mut enc_key = [0u8; 32];
+        enc_key.copy_from_slice(enc_ctx.finish().as_ref());
+        let mut enc_iv = [0u8; 16];
+        enc_iv.copy_from_slice(&client_init[40..56]);
+
+        let mut rev = [0u8; 48];
+        rev.copy_from_slice(&client_init[8..56]);
+        rev.reverse();
+        let mut dec_ctx = DigestContext::new(&SHA256);
+        dec_ctx.update(&rev[..32]);
+        dec_ctx.update(&secret);
+        let mut dec_key = [0u8; 32];
+        dec_key.copy_from_slice(dec_ctx.finish().as_ref());
+        let mut dec_iv = [0u8; 16];
+        dec_iv.copy_from_slice(&rev[32..48]);
+
+        let mut c_enc = Aes256Ctr::new(enc_key, enc_iv);
+        let mut c_dec = Aes256Ctr::new(dec_key, dec_iv);
+        let mut encrypted_init = client_init;
+        c_enc.apply_keystream(&mut encrypted_init);
+        client_init[56..64].copy_from_slice(&encrypted_init[56..64]);
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(&client_init).await.unwrap();
+
+        let msg = b"HELLO_MTPROTO_WS_REALISTIC_DC";
+        let mut cipher_msg = *msg;
+        c_enc.apply_keystream(&mut cipher_msg);
+        client.write_all(&cipher_msg).await.unwrap();
+
+        let mut back = vec![0u8; msg.len()];
+        client.read_exact(&mut back).await.unwrap();
+        c_dec.apply_keystream(&mut back);
+        assert_eq!(&back, msg);
+
+        drop(client);
+        ws_server.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.mtproto_tunneled, 1);
+        assert_eq!(snap.tg_ws_tunneled, 1);
+        assert_eq!(snap.ws_errors, 0);
 
         let _ = shutdown_tx.send(true);
         proxy_task.await.unwrap();

@@ -33,7 +33,7 @@ use crate::progress::{
 };
 use crate::updater::{self, RELEASES_LATEST_URL, UpdateStatus};
 use crate::watcher::{WatchOptions, parse_duration_str, run_watch_loop};
-use crate::win::ipc_pipe::{IpcResponse, request_service_reload};
+use crate::win::ipc_pipe::IpcResponse;
 use crate::win::net_watch::resolve_isp_profile_key;
 use crate::win::process::{elevate_self_runas, find_running_processes, is_elevated_admin};
 use crate::win::scm::{
@@ -1355,48 +1355,100 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
             "3" => {
                 let dom = prompt_line("Добавить домен в list-general-user.txt: ")?;
                 if !dom.trim().is_empty() {
-                    match append_user_hostlist_domain(
+                    let (clean_dom, _) = match clean_domain_and_port(&dom) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            println!("[ERR] {e}");
+                            continue;
+                        }
+                    };
+                    if zerodpi_engine::is_hard_protected_domain(&clean_dom) {
+                        println!(
+                            "[ERR] Домен {clean_dom} защищён Bank/Gov/Riot LOCK — добавление в обход запрещено."
+                        );
+                        continue;
+                    }
+                    let ipc_res = crate::win::ipc_pipe::send_ipc_request(
+                        None,
+                        &crate::win::ipc_pipe::IpcRequest::AddUserDomain {
+                            domain: clean_dom.clone(),
+                            exclude: false,
+                        },
+                        std::time::Duration::from_secs(3),
+                    );
+                    let local_changed = append_user_hostlist_domain(
                         &app_cfg.zapret_dir,
                         "list-general-user.txt",
-                        &dom,
-                    )? {
-                        true => {
-                            if let Ok(IpcResponse::Reloaded { generation, .. }) =
-                                request_service_reload(None)
-                            {
+                        &clean_dom,
+                    )?;
+                    match ipc_res {
+                        Ok(crate::win::ipc_pipe::IpcResponse::DomainUpdated {
+                            generation, ..
+                        }) => {
+                            println!(
+                                "[OK] Домен {clean_dom} добавлен в службу ZeroDPI и применён (поколение #{generation})."
+                            );
+                        }
+                        Ok(IpcResponse::Error { message }) => {
+                            println!(
+                                "[WARN] IPC отклонил домен ({message}); локальный файл updated={local_changed}."
+                            );
+                        }
+                        _ => {
+                            if local_changed {
                                 println!(
-                                    "[OK] Домен добавлен и списки службы обновлены на лету (поколение #{generation})."
+                                    "[OK] Домен добавлен локально. При следующем запуске/перезапуске службы будет обходиться."
                                 );
                             } else {
-                                println!(
-                                    "[OK] Домен добавлен. При следующем запуске/перезапуске службы будет обходиться."
-                                );
+                                println!("[INFO] Этот домен уже есть в списке.");
                             }
                         }
-                        false => println!("[INFO] Этот домен уже есть в списке."),
                     }
                 }
             }
             "4" => {
                 let dom = prompt_line("Добавить домен в list-exclude-user.txt: ")?;
                 if !dom.trim().is_empty() {
-                    match append_user_hostlist_domain(
+                    let (clean_dom, _) = match clean_domain_and_port(&dom) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            println!("[ERR] {e}");
+                            continue;
+                        }
+                    };
+                    let ipc_res = crate::win::ipc_pipe::send_ipc_request(
+                        None,
+                        &crate::win::ipc_pipe::IpcRequest::AddUserDomain {
+                            domain: clean_dom.clone(),
+                            exclude: true,
+                        },
+                        std::time::Duration::from_secs(3),
+                    );
+                    let local_changed = append_user_hostlist_domain(
                         &app_cfg.zapret_dir,
                         "list-exclude-user.txt",
-                        &dom,
-                    )? {
-                        true => {
-                            if let Ok(IpcResponse::Reloaded { generation, .. }) =
-                                request_service_reload(None)
-                            {
-                                println!(
-                                    "[OK] Домен добавлен в исключения и применён на лету (поколение #{generation})."
-                                );
+                        &clean_dom,
+                    )?;
+                    match ipc_res {
+                        Ok(crate::win::ipc_pipe::IpcResponse::DomainUpdated {
+                            generation, ..
+                        }) => {
+                            println!(
+                                "[OK] Домен {clean_dom} добавлен в исключения службы и применён (поколение #{generation})."
+                            );
+                        }
+                        Ok(IpcResponse::Error { message }) => {
+                            println!(
+                                "[WARN] IPC отклонил домен ({message}); локальный файл updated={local_changed}."
+                            );
+                        }
+                        _ => {
+                            if local_changed {
+                                println!("[OK] Домен добавлен в локальные исключения.");
                             } else {
-                                println!("[OK] Домен добавлен в исключения.");
+                                println!("[INFO] Этот домен уже есть в исключениях.");
                             }
                         }
-                        false => println!("[INFO] Этот домен уже есть в исключениях."),
                     }
                 }
             }
@@ -1460,6 +1512,29 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                 } else {
                     Some(fallback_in.trim().to_string())
                 };
+                let (lan_user, lan_pass) = if lan_mode {
+                    let u_in = prompt_line("Логин для LAN-подключений [Enter=zerodpi]: ")?;
+                    let user = if u_in.trim().is_empty() {
+                        "zerodpi".to_string()
+                    } else {
+                        u_in.trim().to_string()
+                    };
+                    let p_in =
+                        prompt_line("Пароль для LAN-подключений (Enter=сгенерировать случайно): ")?;
+                    let pass = if p_in.trim().is_empty() {
+                        let generated: String = zerodpi_engine::generate_nonce_hex()
+                            .chars()
+                            .take(16)
+                            .collect();
+                        println!("[INFO] Сгенерирован LAN-пароль: {generated}");
+                        generated
+                    } else {
+                        p_in.trim().to_string()
+                    };
+                    (Some(user), Some(pass))
+                } else {
+                    (None, None)
+                };
                 if let Err(err) = run_relay_cli(
                     app_cfg,
                     None,
@@ -1470,8 +1545,8 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                     None,
                     &[],
                     lan_mode,
-                    None,
-                    None,
+                    lan_user.as_deref(),
+                    lan_pass.as_deref(),
                     true,
                     false,
                     audit,

@@ -370,7 +370,7 @@ impl ProcessSocketMap {
 
         match event.event {
             WINDIVERT_EVENT_SOCKET_CLOSE => {
-                let mut inner = self.inner.write().expect("process map rwlock poisoned");
+                let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
                 if event.endpoint_id != 0
                     && let Some(key) = inner.endpoints_by_id.remove(&event.endpoint_id)
                 {
@@ -412,7 +412,7 @@ impl ProcessSocketMap {
                     local_addr: event.local_addr,
                     local_port: event.local_port,
                 };
-                let mut inner = self.inner.write().expect("process map rwlock poisoned");
+                let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
                 let seq = inner.next_seq();
                 inner.cache_pid(event.pid, exe_name.clone(), role, seq);
                 inner.insert_socket(
@@ -445,7 +445,7 @@ impl ProcessSocketMap {
         // Resolve uncached PIDs before taking the write lock.
         let mut resolved: HashMap<u32, (String, ProcessRole)> = HashMap::new();
         {
-            let inner = self.inner.read().expect("process map rwlock poisoned");
+            let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
             for &(_, pid) in &rows {
                 if let Some(cached) = inner.pid_cache.get(&pid) {
                     resolved.insert(pid, (cached.exe_name.clone(), cached.role));
@@ -460,7 +460,7 @@ impl ProcessSocketMap {
             });
         }
 
-        let mut inner = self.inner.write().expect("process map rwlock poisoned");
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         let mut count = 0usize;
         for (key, pid) in rows {
             if let Some((exe_name, role)) = resolved.get(&pid) {
@@ -496,7 +496,7 @@ impl ProcessSocketMap {
             return None;
         }
         let exact_key = SocketEndpointKey::from_slice(proto, is_ipv6, src_addr, src_port)?;
-        let inner = self.inner.read().expect("process map rwlock poisoned");
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
         if let Some(found) = inner.sockets.get(&exact_key) {
             return Some(found.entry.role);
         }
@@ -532,7 +532,7 @@ impl ProcessSocketMap {
             local_addr,
             local_port,
         };
-        let mut inner = self.inner.write().expect("process map rwlock poisoned");
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         let seq = inner.next_seq();
         inner.cache_pid(pid, norm.clone(), role, seq);
         inner.insert_socket(
@@ -551,7 +551,7 @@ impl ProcessSocketMap {
     pub fn socket_count(&self) -> usize {
         self.inner
             .read()
-            .expect("process map rwlock poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .sockets
             .len()
     }
@@ -559,7 +559,7 @@ impl ProcessSocketMap {
     pub fn pid_cache_count(&self) -> usize {
         self.inner
             .read()
-            .expect("process map rwlock poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .pid_cache
             .len()
     }
@@ -568,7 +568,7 @@ impl ProcessSocketMap {
         if let Some(hit) = self
             .inner
             .read()
-            .expect("process map rwlock poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .pid_cache
             .get(&pid)
             .cloned()

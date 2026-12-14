@@ -132,12 +132,13 @@ jobs:
           if ($pUninst.ExitCode -ne 0) { throw "Uninstaller exited with $($pUninst.ExitCode)" }
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpInstall
 
-          @(
+          $sumLines = @(
             "$setupHash  ZeroDPI-Setup-$tag-win64.exe",
             "$hash  ZeroDPI-$tag-win64-portable.zip",
             "$cliZipHash  ZeroDPI-$tag-win64-cli-portable.zip",
             "$exeHash  zerodpi.exe"
-          ) | Set-Content dist/SHA256SUMS.txt -Encoding UTF8
+          )
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path dist).Path "SHA256SUMS.txt"), [string[]]$sumLines, (New-Object System.Text.UTF8Encoding($false)))
           $ver = $tag.TrimStart('v', 'V')
           $repoUrl = if ($env:GITHUB_REPOSITORY) { "https://github.com/$($env:GITHUB_REPOSITORY)" } else { "https://github.com/Darirok2/ZeroDPI" }
           [ordered]@{
@@ -214,14 +215,42 @@ jobs:
           gradle-version: '8.10.2'
       - name: Build & package Android APK
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          gradle -p android assembleDebug --no-daemon
           TAG="${GITHUB_REF_NAME:-dev}"
           if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then TAG="dev"; fi
+          VER_RAW="${TAG#v}"
+          VER_RAW="${VER_RAW#V}"
+          if [[ "$VER_RAW" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            VERSION_NAME="$VER_RAW"
+            VERSION_CODE=$(( ${BASH_REMATCH[1]} * 10000 + ${BASH_REMATCH[2]} * 100 + ${BASH_REMATCH[3]} ))
+          else
+            VERSION_NAME="1.0.0-dev"
+            VERSION_CODE=10
+          fi
+          export VERSION_NAME VERSION_CODE
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/zerodpi-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+            gradle -p android assembleRelease --no-daemon
+            APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' ! -name '*unsigned*' | head -n 1)
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret is required for tagged release APKs" >&2
+            exit 1
+          else
+            gradle -p android assembleDebug --no-daemon
+            APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)
+          fi
+
           mkdir -p dist
-          APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)
-          test -n "$APK_SRC" || { echo "No built APK found"; exit 1; }
+          test -n "${APK_SRC:-}" || { echo "No built APK found"; exit 1; }
           cp "$APK_SRC" "dist/ZeroDPI-${TAG}-android-arm64.apk"
           (cd dist && sha256sum "ZeroDPI-${TAG}-android-arm64.apk" > SHA256SUMS-android-arm64.txt)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -241,12 +270,17 @@ jobs:
           - target: aarch64-unknown-linux-musl
             toolchain: stable
             needs_build_std: false
+            musl_cross: aarch64-linux-musl-cross
+            allow_failure: false
           - target: mipsel-unknown-linux-musl
             toolchain: nightly
             needs_build_std: true
+            musl_cross: mipsel-linux-musl-cross
+            allow_failure: true
+    continue-on-error: ${{ matrix.allow_failure }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install toolchain and cross
+      - name: Install Rust toolchain and musl cross compiler
         shell: bash
         run: |
           set -euo pipefail
@@ -255,28 +289,28 @@ jobs:
           else
             rustup target add "${{ matrix.target }}"
           fi
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          cargo install cross --locked || true
+          CROSS_NAME="${{ matrix.musl_cross }}"
+          curl -fsSL "https://musl.cc/${CROSS_NAME}.tgz" -o "/tmp/${CROSS_NAME}.tgz"
+          sudo mkdir -p /opt
+          sudo tar -xzf "/tmp/${CROSS_NAME}.tgz" -C /opt
+          CROSS_BIN="/opt/${CROSS_NAME}/bin"
+          PREFIX="${CROSS_NAME%-cross}"
+          TARGET_UPPER=$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
+          TARGET_UNDERSCORE=$(echo "${{ matrix.target }}" | tr '-' '_')
+          echo "${CROSS_BIN}" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_${TARGET_UPPER}_LINKER=${CROSS_BIN}/${PREFIX}-gcc" >> "$GITHUB_ENV"
+          echo "CC_${TARGET_UNDERSCORE}=${CROSS_BIN}/${PREFIX}-gcc" >> "$GITHUB_ENV"
+          echo "AR_${TARGET_UNDERSCORE}=${CROSS_BIN}/${PREFIX}-ar" >> "$GITHUB_ENV"
       - name: Build static musl binary
         shell: bash
         run: |
           set -euo pipefail
           TARGET="${{ matrix.target }}"
           if [ "${{ matrix.needs_build_std }}" = "true" ]; then
-            if command -v cross >/dev/null 2>&1; then
-              cross +nightly build --release -p zerodpi-linux --target "$TARGET" \
-                -Z build-std=core,alloc,std,panic_abort --locked
-            else
-              cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
-                -Z build-std=core,alloc,std,panic_abort --locked
-            fi
+            cargo +nightly build --release -p zerodpi-linux --target "$TARGET" \
+              -Z build-std=core,alloc,std,panic_unwind
           else
-            if command -v cross >/dev/null 2>&1; then
-              cross build --release -p zerodpi-linux --target "$TARGET" --locked
-            else
-              cargo build --release -p zerodpi-linux --target "$TARGET" --locked
-            fi
+            cargo build --release -p zerodpi-linux --target "$TARGET" --locked
           fi
       - name: Package router tarball and SHA256SUMS
         shell: bash
@@ -321,6 +355,7 @@ jobs:
           name: zerodpi-linux-aarch64-unknown-linux-musl
           path: dist
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
         with:
           name: zerodpi-linux-mipsel-unknown-linux-musl
           path: dist
@@ -342,7 +377,7 @@ jobs:
               Get-Content $sf | Where-Object { $_.Trim() -ne "" } | ForEach-Object { $sumLines.Add($_.Trim()) }
             }
           }
-          $sumLines | Set-Content dist/SHA256SUMS.txt -Encoding UTF8
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path dist).Path "SHA256SUMS.txt"), [string[]]$sumLines, (New-Object System.Text.UTF8Encoding($false)))
 
           $assets = @(
             "dist/ZeroDPI-Setup-$tag-win64.exe",
@@ -351,7 +386,6 @@ jobs:
             "dist/zerodpi.exe",
             "dist/ZeroDPI-$tag-android-arm64.apk",
             "dist/zerodpi-linux-$tag-aarch64-unknown-linux-musl.tar.gz",
-            "dist/zerodpi-linux-$tag-mipsel-unknown-linux-musl.tar.gz",
             "dist/SHA256SUMS.txt",
             "dist/release-manifest.json"
           )
@@ -359,6 +393,12 @@ jobs:
             if (-not (Test-Path $a)) {
               throw "Missing expected release asset: $a"
             }
+          }
+          $mipselAsset = "dist/zerodpi-linux-$tag-mipsel-unknown-linux-musl.tar.gz"
+          if (Test-Path $mipselAsset) {
+            $assets += $mipselAsset
+          } else {
+            Write-Warning "Optional Tier-3 asset missing: $mipselAsset"
           }
 
           $releaseTitle = if (Test-Path dist/RELEASE_TITLE.txt) { (Get-Content dist/RELEASE_TITLE.txt -Raw).Trim() } else { "ZeroDPI $tag" }
@@ -380,19 +420,31 @@ jobs:
             throw "gh release create failed with exit code $LASTEXITCODE"
           }
       - name: Mirror release to ZeroDPI Hub (if HUB_ADMIN_TOKEN configured)
-        if: env.HUB_ADMIN_TOKEN != ''
         shell: pwsh
         env:
           HUB_ADMIN_TOKEN: ${{ secrets.HUB_ADMIN_TOKEN }}
           HUB_URL: https://zerodpi.space
         run: |
+          if (-not $env:HUB_ADMIN_TOKEN -or [string]::IsNullOrWhiteSpace($env:HUB_ADMIN_TOKEN)) {
+            Write-Host "HUB_ADMIN_TOKEN is not configured; skipping ZeroDPI Hub release mirror."
+            exit 0
+          }
           $tag = $env:GITHUB_REF_NAME
           $ver = $tag.TrimStart('v', 'V')
           $uploads = @(
-            @{ File = "dist/zerodpi.exe"; Name = "zerodpi.exe" },
-            @{ File = "dist/ZeroDPI-$tag-win64-portable.zip"; Name = "ZeroDPI-latest-win64-portable.zip" },
-            @{ File = "dist/SHA256SUMS.txt"; Name = "SHA256SUMS.txt" }
+            @{ File = "dist/SHA256SUMS.txt"; Name = "SHA256SUMS.txt" },
+            @{ File = "dist/ZeroDPI-Setup-$tag-win64.exe"; Name = "ZeroDPI-Setup-$tag-win64.exe" },
+            @{ File = "dist/ZeroDPI-$tag-win64-portable.zip"; Name = "ZeroDPI-$tag-win64-portable.zip" },
+            @{ File = "dist/ZeroDPI-$tag-win64-cli-portable.zip"; Name = "ZeroDPI-$tag-win64-cli-portable.zip" },
+            @{ File = "dist/ZeroDPI-$tag-android-arm64.apk"; Name = "ZeroDPI-$tag-android-arm64.apk" },
+            @{ File = "dist/zerodpi-linux-$tag-aarch64-unknown-linux-musl.tar.gz"; Name = "zerodpi-linux-$tag-aarch64-unknown-linux-musl.tar.gz" }
           )
+          $mipselAsset = "dist/zerodpi-linux-$tag-mipsel-unknown-linux-musl.tar.gz"
+          if (Test-Path $mipselAsset) {
+            $uploads += @{ File = $mipselAsset; Name = "zerodpi-linux-$tag-mipsel-unknown-linux-musl.tar.gz" }
+          }
+          # Upload zerodpi.exe last so /api/release/latest never points to a tag before SHA256SUMS.txt and sibling assets are published.
+          $uploads += @{ File = "dist/zerodpi.exe"; Name = "zerodpi.exe" }
           foreach ($u in $uploads) {
             curl.exe -fsS --retry 2 --max-time 60 `
               -X POST "$($env:HUB_URL)/api/admin/publish-release" `

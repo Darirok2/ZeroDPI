@@ -206,9 +206,9 @@ fn push_unique_candidate(out: &mut Vec<(String, String)>, label: &str, url: &str
 }
 
 /// Builds deduplicated download candidates in fallback priority order:
-/// 1. Direct GitHub Releases URL
-/// 2. Public GitHub mirror proxies + manifest `mirror_urls`
-/// 3. Direct copy hosted on `zerodpi.space` (`server_download_url` / `{hub_base}/downloads/{asset}`)
+/// 1. Direct copy hosted on `zerodpi.space` (`server_download_url` / `{hub_base}/downloads/{asset}`)
+/// 2. Direct GitHub Releases URL
+/// 3. Public GitHub mirror proxies + manifest `mirror_urls`
 pub fn build_download_candidates(
     manifest: &ReleaseManifest,
     hub_base_url: Option<&str>,
@@ -217,6 +217,16 @@ pub fn build_download_candidates(
     let asset = asset_filename_from_url(&manifest.download_url);
     let tag = manifest.tag.trim();
     let base = resolve_release_hub_base(hub_base_url);
+
+    if let Some(ref srv) = manifest.server_download_url {
+        push_unique_candidate(&mut out, "hub-server", srv);
+    }
+    if !manifest.download_url.starts_with("https://github.com/") {
+        push_unique_candidate(&mut out, "hub-server", &manifest.download_url);
+    }
+    if !asset.is_empty() {
+        push_unique_candidate(&mut out, "hub-server", &format!("{base}/downloads/{asset}"));
+    }
 
     let github_url = if manifest.download_url.starts_with("https://github.com/") {
         Some(manifest.download_url.trim().to_string())
@@ -237,16 +247,6 @@ pub fn build_download_candidates(
 
     for extra in &manifest.mirror_urls {
         push_unique_candidate(&mut out, "github-mirror", extra);
-    }
-
-    if let Some(ref srv) = manifest.server_download_url {
-        push_unique_candidate(&mut out, "hub-server", srv);
-    }
-    if !manifest.download_url.starts_with("https://github.com/") {
-        push_unique_candidate(&mut out, "hub-server", &manifest.download_url);
-    }
-    if !asset.is_empty() {
-        push_unique_candidate(&mut out, "hub-server", &format!("{base}/downloads/{asset}"));
     }
 
     out
@@ -904,6 +904,31 @@ pub async fn run_self_update(
         Ok(())
     });
 
+    if bak_res.is_ok() {
+        let (pf_root, _) = crate::win::acl::default_service_roots();
+        let staged_svc_exe = pf_root.join("zerodpi.exe");
+        if staged_svc_exe.is_file() && staged_svc_exe != current_exe {
+            let bytes = fs::read(&current_exe).with_context(|| {
+                format!("failed to read updated binary {}", current_exe.display())
+            })?;
+            zerodpi_core::atomic_write(&staged_svc_exe, &bytes).with_context(|| {
+                format!(
+                    "failed to update installed service binary {} (run as Administrator)",
+                    staged_svc_exe.display()
+                )
+            })?;
+            use crate::win::acl::PathAclGuard;
+            crate::win::acl::Win32AclGuard
+                .apply_admin_only_dacl(&staged_svc_exe, true)
+                .with_context(|| {
+                    format!(
+                        "failed to apply admin-only ACL on service binary {}",
+                        staged_svc_exe.display()
+                    )
+                })?;
+        }
+    }
+
     drop(pause_guard);
 
     let bak_path = match bak_res {
@@ -966,17 +991,46 @@ fn extract_exe_from_zip(zip_path: &Path, dest_exe: &Path) -> Result<()> {
     let _ = fs::remove_dir_all(&extract_dir);
     fs::create_dir_all(&extract_dir)?;
 
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
-        ])
-        .arg(zip_path)
-        .arg(&extract_dir)
+    // PowerShell 5.1 Expand-Archive requires an explicit `.zip` file extension.
+    let (zip_for_expand, temp_zip_cleanup): (PathBuf, Option<PathBuf>) = if zip_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        (zip_path.to_path_buf(), None)
+    } else {
+        let tmp_zip = parent.join(format!("zerodpi-extract-{}.zip", std::process::id()));
+        fs::copy(zip_path, &tmp_zip).with_context(|| {
+            format!(
+                "failed to prepare .zip staging copy {} -> {}",
+                zip_path.display(),
+                tmp_zip.display()
+            )
+        })?;
+        (tmp_zip.clone(), Some(tmp_zip))
+    };
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Expand-Archive -LiteralPath $env:ZDPI_ZIP_PATH -DestinationPath $env:ZDPI_OUT_DIR -Force",
+    ])
+    .env("ZDPI_ZIP_PATH", &zip_for_expand)
+    .env("ZDPI_OUT_DIR", &extract_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let status_res = cmd
         .status()
-        .context("failed to run PowerShell Expand-Archive")?;
+        .context("failed to run PowerShell Expand-Archive");
+    if let Some(tmp_zip) = temp_zip_cleanup {
+        let _ = fs::remove_file(tmp_zip);
+    }
+    let status = status_res?;
     if !status.success() {
         let _ = fs::remove_dir_all(&extract_dir);
         bail!("Expand-Archive failed with status {status}");
@@ -1223,20 +1277,48 @@ mod tests {
             source: "hub".to_string(),
         };
         let candidates = build_download_candidates(&manifest, Some("https://zerodpi.space"));
-        assert_eq!(candidates[0], ("github".to_string(), gh_url.to_string()));
-        for i in 0..GITHUB_MIRROR_PREFIXES.len() {
-            assert_eq!(candidates[1 + i].0, "github-mirror");
-            assert_eq!(candidates[1 + i].1, mirrors[i]);
-        }
         assert_eq!(
-            candidates.last().unwrap(),
-            &(
+            candidates[0],
+            (
                 "hub-server".to_string(),
                 "https://zerodpi.space/downloads/zerodpi.exe".to_string()
             )
         );
+        assert_eq!(candidates[1], ("github".to_string(), gh_url.to_string()));
+        for i in 0..GITHUB_MIRROR_PREFIXES.len() {
+            assert_eq!(candidates[2 + i].0, "github-mirror");
+            assert_eq!(candidates[2 + i].1, mirrors[i]);
+        }
         // Duplicates across manifest.mirror_urls and server_download_url must be removed
-        assert_eq!(candidates.len(), 1 + GITHUB_MIRROR_PREFIXES.len() + 1);
+        assert_eq!(candidates.len(), 1 + 1 + GITHUB_MIRROR_PREFIXES.len());
+    }
+
+    #[test]
+    fn extract_exe_from_zip_handles_tmp_extension_and_nested_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::write(src_dir.join("nested").join("zerodpi.exe"), b"MZ-dummy-exe").unwrap();
+
+        let archive_zip = dir.path().join("pack.zip");
+        let tmp_archive = dir.path().join("zerodpi-update-test.download.tmp");
+        let status = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Compress-Archive -Path $env:ZDPI_SRC -DestinationPath $env:ZDPI_DST -Force",
+            ])
+            .env("ZDPI_SRC", src_dir.join("*"))
+            .env("ZDPI_DST", &archive_zip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::rename(&archive_zip, &tmp_archive).unwrap();
+
+        let out_exe = dir.path().join("zerodpi-update-test.staged.exe");
+        extract_exe_from_zip(&tmp_archive, &out_exe).unwrap();
+        assert_eq!(fs::read(&out_exe).unwrap(), b"MZ-dummy-exe");
     }
 
     #[tokio::test]

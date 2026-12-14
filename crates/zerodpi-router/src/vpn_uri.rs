@@ -2,11 +2,20 @@
 //!
 //! Supports:
 //! - `vless://<uuid>@<host>:<port>?...#<remark>`
+//! - `trojan://<password>@<host>:<port>?...#<remark>`
+//! - `hy2://` / `hysteria2://<password>@<host>:<port>?...#<remark>`
 //! - `ss://` (legacy base64, SIP002 base64url, and URL-encoded `method:password`)
 //! - WireGuard INI (`[Interface]` / `[Peer]`) and `wg://` / `wireguard://` URIs
 //! - Upstream proxy URIs (`socks5://[user:pass@]host:port`, `http://[user:pass@]host:port`)
+//! - HTTPS subscription URLs (`https://sub.example.com/...`) & Base64 / URI-list / sing-box JSON bodies
+
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use zerodpi_core::https_fetch::{
+    HttpsFetchOptions, fetch_https_text_ssrf_safe, validate_https_url,
+};
 
 use crate::RouterError;
 
@@ -23,6 +32,11 @@ pub struct VlessConfig {
     pub sid: Option<String>,
     pub network: Option<String>,
     pub fp: Option<String>,
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub service_name: Option<String>,
+    pub alpn: Vec<String>,
+    pub allow_insecure: bool,
     pub remark: Option<String>,
 }
 
@@ -61,8 +75,12 @@ impl VlessConfig {
         let mut sni = None;
         let mut pbk = None;
         let mut sid = None;
-        let mut network = None;
         let mut fp = None;
+        let mut path = None;
+        let mut host = None;
+        let mut service_name = None;
+        let mut alpn = Vec::new();
+        let mut allow_insecure = false;
         let mut type_param = None;
         let mut network_param = None;
 
@@ -80,11 +98,18 @@ impl VlessConfig {
                     "type" => type_param = Some(value),
                     "network" => network_param = Some(value),
                     "fp" => fp = Some(value),
+                    "path" => path = Some(value),
+                    "host" => host = Some(value),
+                    "servicename" | "service_name" => service_name = Some(value),
+                    "alpn" => extend_csv(&mut alpn, &value),
+                    "allowinsecure" | "allow_insecure" | "insecure" => {
+                        allow_insecure = parse_bool_flag(&value);
+                    }
                     _ => {}
                 }
             }
         }
-        network = network.or(type_param).or(network_param);
+        let network = type_param.or(network_param);
 
         Ok(Self {
             uuid: uuid.to_ascii_lowercase(),
@@ -97,6 +122,11 @@ impl VlessConfig {
             sid,
             network,
             fp,
+            path,
+            host,
+            service_name,
+            alpn,
+            allow_insecure,
             remark,
         })
     }
@@ -122,6 +152,297 @@ impl VlessConfig {
         }
         parts.join(" ")
     }
+}
+
+/// Parsed Trojan configuration extracted from a `trojan://` URI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrojanConfig {
+    pub password: String,
+    pub server: String,
+    pub port: u16,
+    pub sni: Option<String>,
+    pub security: Option<String>,
+    pub network: Option<String>,
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub service_name: Option<String>,
+    pub alpn: Vec<String>,
+    pub fp: Option<String>,
+    pub allow_insecure: bool,
+    pub remark: Option<String>,
+}
+
+impl TrojanConfig {
+    /// Parses and validates a `trojan://<password>@<host>:<port>?...#<remark>` URI.
+    pub fn parse(uri: &str) -> Result<Self, RouterError> {
+        let trimmed = uri.trim();
+        let rest = strip_scheme_ascii(trimmed, "trojan://")
+            .ok_or_else(|| RouterError::InvalidVpnUri("expected trojan:// scheme".into()))?;
+
+        let (before_frag, remark) = split_fragment(rest)?;
+        let (authority, query) = split_query(before_frag);
+        let (pass_raw, host_port_raw) = authority
+            .rsplit_once('@')
+            .ok_or_else(|| RouterError::InvalidVpnUri("trojan URI missing '@' separator".into()))?;
+        let password = percent_decode(pass_raw)?;
+        if password.is_empty() {
+            return Err(RouterError::InvalidVpnUri(
+                "trojan password cannot be empty".into(),
+            ));
+        }
+        let (server, port) = parse_host_port(host_port_raw.trim_end_matches('/'))?;
+
+        let mut sni = None;
+        let mut security = None;
+        let mut type_param = None;
+        let mut network_param = None;
+        let mut path = None;
+        let mut host = None;
+        let mut service_name = None;
+        let mut alpn = Vec::new();
+        let mut fp = None;
+        let mut allow_insecure = false;
+
+        if let Some(q) = query {
+            for (key, value) in parse_query_pairs(q)? {
+                if value.is_empty() {
+                    continue;
+                }
+                match key.to_ascii_lowercase().as_str() {
+                    "sni" | "peer" => sni = Some(value),
+                    "security" => security = Some(value),
+                    "type" => type_param = Some(value),
+                    "network" => network_param = Some(value),
+                    "path" => path = Some(value),
+                    "host" => host = Some(value),
+                    "servicename" | "service_name" => service_name = Some(value),
+                    "alpn" => extend_csv(&mut alpn, &value),
+                    "fp" => fp = Some(value),
+                    "allowinsecure" | "allow_insecure" | "insecure" => {
+                        allow_insecure = parse_bool_flag(&value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(Self {
+            password,
+            server,
+            port,
+            sni,
+            security,
+            network: type_param.or(network_param),
+            path,
+            host,
+            service_name,
+            alpn,
+            fp,
+            allow_insecure,
+            remark,
+        })
+    }
+
+    /// Returns a redacted summary that NEVER exposes the Trojan password.
+    pub fn redacted_summary(&self) -> String {
+        let mut parts = vec![format!(
+            "trojan://<redacted>@{}:{}",
+            format_host(&self.server),
+            self.port
+        )];
+        if let Some(net) = &self.network {
+            parts.push(format!("network={net}"));
+        }
+        if let Some(sni) = &self.sni {
+            parts.push(format!("sni={sni}"));
+        }
+        if let Some(remark) = &self.remark {
+            parts.push(format!("remark={remark}"));
+        }
+        parts.join(" ")
+    }
+}
+
+/// Parsed Hysteria2 configuration extracted from `hy2://` or `hysteria2://`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hysteria2Config {
+    pub password: String,
+    pub server: String,
+    pub port: u16,
+    pub sni: Option<String>,
+    pub obfs: Option<String>,
+    pub obfs_password: Option<String>,
+    pub alpn: Vec<String>,
+    pub insecure: bool,
+    pub remark: Option<String>,
+}
+
+impl Hysteria2Config {
+    /// Parses and validates a `hy2://` or `hysteria2://` URI.
+    pub fn parse(uri: &str) -> Result<Self, RouterError> {
+        let trimmed = uri.trim();
+        let rest = strip_scheme_ascii(trimmed, "hy2://")
+            .or_else(|| strip_scheme_ascii(trimmed, "hysteria2://"))
+            .ok_or_else(|| {
+                RouterError::InvalidVpnUri("expected hy2:// or hysteria2:// scheme".into())
+            })?;
+
+        let (before_frag, remark) = split_fragment(rest)?;
+        let (authority, query) = split_query(before_frag);
+
+        let (mut password, host_port_raw) = if let Some((pw, hp)) = authority.rsplit_once('@') {
+            (Some(percent_decode(pw)?), hp)
+        } else {
+            (None, authority)
+        };
+        let (server, port) = parse_hy2_host_port(host_port_raw.trim_end_matches('/'))?;
+
+        let mut sni = None;
+        let mut obfs = None;
+        let mut obfs_password = None;
+        let mut alpn = Vec::new();
+        let mut insecure = false;
+
+        if let Some(q) = query {
+            for (key, value) in parse_query_pairs(q)? {
+                if value.is_empty() {
+                    continue;
+                }
+                match key.to_ascii_lowercase().as_str() {
+                    "auth" | "password" => {
+                        if password.is_none() {
+                            password = Some(value);
+                        }
+                    }
+                    "sni" | "peer" => sni = Some(value),
+                    "obfs" => obfs = Some(value),
+                    "obfs-password" | "obfs_password" => obfs_password = Some(value),
+                    "alpn" => extend_csv(&mut alpn, &value),
+                    "insecure" | "allowinsecure" | "allow_insecure" => {
+                        insecure = parse_bool_flag(&value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let password = password.filter(|p| !p.is_empty()).ok_or_else(|| {
+            RouterError::InvalidVpnUri("hysteria2 password cannot be empty".into())
+        })?;
+
+        Ok(Self {
+            password,
+            server,
+            port,
+            sni,
+            obfs,
+            obfs_password,
+            alpn,
+            insecure,
+            remark,
+        })
+    }
+
+    /// Returns a redacted summary that NEVER exposes password or obfuscation secrets.
+    pub fn redacted_summary(&self) -> String {
+        let mut parts = vec![format!(
+            "hy2://<redacted>@{}:{}",
+            format_host(&self.server),
+            self.port
+        )];
+        if let Some(sni) = &self.sni {
+            parts.push(format!("sni={sni}"));
+        }
+        if let Some(remark) = &self.remark {
+            parts.push(format!("remark={remark}"));
+        }
+        parts.join(" ")
+    }
+}
+
+/// Validated HTTPS VPN subscription link (`https://sub.example.com/...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnSubscriptionConfig {
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    pub remark: Option<String>,
+}
+
+impl VpnSubscriptionConfig {
+    /// Parses and validates an `https://` subscription URL (rejects local/private targets).
+    pub fn parse(uri: &str) -> Result<Self, RouterError> {
+        let trimmed = uri.trim();
+        let rest = strip_scheme_ascii(trimmed, "https://").ok_or_else(|| {
+            RouterError::InvalidVpnUri("subscription URL must use https://".into())
+        })?;
+        let (_, remark) = split_fragment(rest)?;
+        let without_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        let (host, port, _) = validate_https_url(without_frag)
+            .map_err(|e| RouterError::InvalidVpnUri(e.to_string()))?;
+
+        Ok(Self {
+            url: without_frag.to_string(),
+            host,
+            port,
+            remark,
+        })
+    }
+
+    /// Returns a redacted summary that NEVER leaks subscription path tokens.
+    pub fn redacted_summary(&self) -> String {
+        let host_disp = format_host(&self.host);
+        let mut base = if self.port == 443 {
+            format!("sub://{host_disp}/<redacted>")
+        } else {
+            format!("sub://{host_disp}:{}/<redacted>", self.port)
+        };
+        if let Some(remark) = &self.remark {
+            base.push_str(&format!(" ({remark})"));
+        }
+        base
+    }
+}
+
+fn parse_hy2_host_port(raw: &str) -> Result<(String, u16), RouterError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RouterError::InvalidVpnUri("missing host in hy2 URI".into()));
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        let close = after_bracket
+            .find(']')
+            .ok_or_else(|| RouterError::InvalidVpnUri("unclosed IPv6 bracket".into()))?;
+        let host = after_bracket[..close].trim();
+        validate_host(host)?;
+        let rest = &after_bracket[close + 1..];
+        if rest.is_empty() {
+            return Ok((host.to_string(), 443));
+        }
+        let port_raw = rest
+            .strip_prefix(':')
+            .ok_or_else(|| RouterError::InvalidVpnUri("invalid authority after IPv6".into()))?;
+        let first_port = port_raw.split([',', '-']).next().unwrap_or(port_raw);
+        let port = parse_nonzero_port(first_port)?;
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port_raw)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(RouterError::InvalidVpnUri(
+                "unbracketed IPv6 address in hy2 URI".into(),
+            ));
+        }
+        validate_host(host)?;
+        let first_port = port_raw.split([',', '-']).next().unwrap_or(port_raw);
+        let port = parse_nonzero_port(first_port)?;
+        return Ok((host.to_string(), port));
+    }
+    validate_host(trimmed)?;
+    Ok((trimmed.to_string(), 443))
+}
+
+fn parse_bool_flag(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
 /// Parsed Shadowsocks configuration extracted from an `ss://` URI.
@@ -542,17 +863,27 @@ impl UpstreamProxyConfig {
 #[serde(tag = "protocol", rename_all = "snake_case")]
 pub enum PersonalVpnProfile {
     Vless(VlessConfig),
+    Trojan(TrojanConfig),
+    Hysteria2(Hysteria2Config),
     Shadowsocks(ShadowsocksConfig),
     WireGuard(WireGuardConfig),
     UpstreamProxy(UpstreamProxyConfig),
+    Subscription(VpnSubscriptionConfig),
 }
 
 impl PersonalVpnProfile {
-    /// Auto-detects and parses a VLESS, Shadowsocks, WireGuard, or upstream proxy config.
+    /// Auto-detects and parses a VLESS, Trojan, Hysteria2, Shadowsocks, WireGuard,
+    /// upstream proxy, or HTTPS subscription URL.
     pub fn parse(input: &str) -> Result<Self, RouterError> {
         let trimmed = input.trim();
         if strip_scheme_ascii(trimmed, "vless://").is_some() {
             Ok(Self::Vless(VlessConfig::parse(trimmed)?))
+        } else if strip_scheme_ascii(trimmed, "trojan://").is_some() {
+            Ok(Self::Trojan(TrojanConfig::parse(trimmed)?))
+        } else if strip_scheme_ascii(trimmed, "hy2://").is_some()
+            || strip_scheme_ascii(trimmed, "hysteria2://").is_some()
+        {
+            Ok(Self::Hysteria2(Hysteria2Config::parse(trimmed)?))
         } else if strip_scheme_ascii(trimmed, "ss://").is_some() {
             Ok(Self::Shadowsocks(ShadowsocksConfig::parse(trimmed)?))
         } else if strip_scheme_ascii(trimmed, "wg://").is_some()
@@ -561,6 +892,8 @@ impl PersonalVpnProfile {
             || trimmed.contains("[interface]")
         {
             Ok(Self::WireGuard(WireGuardConfig::parse(trimmed)?))
+        } else if strip_scheme_ascii(trimmed, "https://").is_some() {
+            Ok(Self::Subscription(VpnSubscriptionConfig::parse(trimmed)?))
         } else if strip_scheme_ascii(trimmed, "socks5://").is_some()
             || strip_scheme_ascii(trimmed, "socks5h://").is_some()
             || strip_scheme_ascii(trimmed, "http://").is_some()
@@ -573,13 +906,42 @@ impl PersonalVpnProfile {
         }
     }
 
-    /// Returns a redacted summary that NEVER exposes UUIDs, passwords, or private keys.
+    /// Short protocol identifier suitable for UI badges.
+    pub fn protocol_name(&self) -> &'static str {
+        match self {
+            Self::Vless(_) => "vless",
+            Self::Trojan(_) => "trojan",
+            Self::Hysteria2(_) => "hysteria2",
+            Self::Shadowsocks(_) => "shadowsocks",
+            Self::WireGuard(_) => "wireguard",
+            Self::UpstreamProxy(_) => "proxy",
+            Self::Subscription(_) => "subscription",
+        }
+    }
+
+    /// Optional remark/display tag extracted from the profile.
+    pub fn remark(&self) -> Option<&str> {
+        match self {
+            Self::Vless(c) => c.remark.as_deref(),
+            Self::Trojan(c) => c.remark.as_deref(),
+            Self::Hysteria2(c) => c.remark.as_deref(),
+            Self::Shadowsocks(c) => c.remark.as_deref(),
+            Self::WireGuard(c) => c.remark.as_deref(),
+            Self::UpstreamProxy(_) => None,
+            Self::Subscription(c) => c.remark.as_deref(),
+        }
+    }
+
+    /// Returns a redacted summary that NEVER exposes UUIDs, passwords, tokens, or private keys.
     pub fn redacted_summary(&self) -> String {
         match self {
             Self::Vless(cfg) => cfg.redacted_summary(),
+            Self::Trojan(cfg) => cfg.redacted_summary(),
+            Self::Hysteria2(cfg) => cfg.redacted_summary(),
             Self::Shadowsocks(cfg) => cfg.redacted_summary(),
             Self::WireGuard(cfg) => cfg.redacted_summary(),
             Self::UpstreamProxy(cfg) => cfg.redacted_summary(),
+            Self::Subscription(cfg) => cfg.redacted_summary(),
         }
     }
 
@@ -587,15 +949,364 @@ impl PersonalVpnProfile {
     pub fn endpoint(&self) -> (&str, u16) {
         match self {
             Self::Vless(cfg) => (&cfg.server, cfg.port),
+            Self::Trojan(cfg) => (&cfg.server, cfg.port),
+            Self::Hysteria2(cfg) => (&cfg.server, cfg.port),
             Self::Shadowsocks(cfg) => (&cfg.server, cfg.port),
             Self::WireGuard(cfg) => (&cfg.endpoint_host, cfg.endpoint_port),
             Self::UpstreamProxy(cfg) => (&cfg.host, cfg.port),
+            Self::Subscription(cfg) => (&cfg.host, cfg.port),
         }
     }
 }
 
+/// Redacted metadata plus concrete tunnel URI for one node from a subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionNode {
+    pub name: String,
+    pub protocol: String,
+    pub summary: String,
+    pub uri: String,
+}
+
+/// Resolved HTTPS subscription payload and parsed tunnel nodes.
+#[derive(Debug, Clone)]
+pub struct ResolvedSubscription {
+    pub url: String,
+    pub title: Option<String>,
+    pub userinfo: Option<String>,
+    pub nodes: Vec<(SubscriptionNode, PersonalVpnProfile)>,
+}
+
+/// Fetches an `https://` VPN subscription URL (SSRF-safe, `User-Agent: Happ/1.0`)
+/// and parses all supported nodes (`vless://`, `trojan://`, `hy2://`, `ss://`, `wg://`, `socks5://`).
+pub async fn resolve_subscription_url(url: &str) -> Result<ResolvedSubscription, RouterError> {
+    let sub = VpnSubscriptionConfig::parse(url)?;
+    let resp = fetch_https_text_ssrf_safe(&sub.url, &HttpsFetchOptions::default())
+        .await
+        .map_err(|e| RouterError::InvalidVpnUri(format!("subscription fetch failed: {e}")))?;
+    let nodes = parse_subscription_body(&resp.body)?;
+    Ok(ResolvedSubscription {
+        url: resp.final_url,
+        title: resp.profile_title.or(sub.remark),
+        userinfo: resp.subscription_userinfo,
+        nodes,
+    })
+}
+
+/// Parses a VPN subscription body in plaintext URI list, Base64/Base64URL-encoded list,
+/// or `sing-box` JSON `outbounds` format.
+pub fn parse_subscription_body(
+    body: &str,
+) -> Result<Vec<(SubscriptionNode, PersonalVpnProfile)>, RouterError> {
+    let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(RouterError::InvalidVpnUri(
+            "empty VPN subscription response".into(),
+        ));
+    }
+
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        let json_nodes = parse_singbox_subscription_json(&val);
+        if !json_nodes.is_empty() {
+            return Ok(json_nodes);
+        }
+    }
+
+    let direct_nodes = parse_uri_lines(trimmed);
+    if !direct_nodes.is_empty() {
+        return Ok(direct_nodes);
+    }
+
+    if let Ok(decoded_bytes) = decode_base64_flexible(trimmed)
+        && let Ok(decoded_str) = String::from_utf8(decoded_bytes)
+    {
+        let b64_nodes = parse_uri_lines(&decoded_str);
+        if !b64_nodes.is_empty() {
+            return Ok(b64_nodes);
+        }
+    }
+
+    Err(RouterError::InvalidVpnUri(
+        "subscription contains no supported VPN nodes (vless/trojan/hy2/ss/wg/socks5)".into(),
+    ))
+}
+
+fn parse_uri_lines(text: &str) -> Vec<(SubscriptionNode, PersonalVpnProfile)> {
+    let mut nodes = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        // Ignore nested https:// subscription URLs and unsupported schemes cleanly.
+        if strip_scheme_ascii(line, "https://").is_some() {
+            continue;
+        }
+        let is_supported = strip_scheme_ascii(line, "vless://").is_some()
+            || strip_scheme_ascii(line, "trojan://").is_some()
+            || strip_scheme_ascii(line, "hy2://").is_some()
+            || strip_scheme_ascii(line, "hysteria2://").is_some()
+            || strip_scheme_ascii(line, "ss://").is_some()
+            || strip_scheme_ascii(line, "wg://").is_some()
+            || strip_scheme_ascii(line, "wireguard://").is_some()
+            || strip_scheme_ascii(line, "socks5://").is_some()
+            || strip_scheme_ascii(line, "socks5h://").is_some()
+            || strip_scheme_ascii(line, "http://").is_some();
+        if !is_supported {
+            continue;
+        }
+        if let Ok(profile) = PersonalVpnProfile::parse(line) {
+            let name = profile
+                .remark()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    let (host, port) = profile.endpoint();
+                    format!("{} {}:{port}", profile.protocol_name(), format_host(host))
+                });
+            let node = SubscriptionNode {
+                name,
+                protocol: profile.protocol_name().to_string(),
+                summary: profile.redacted_summary(),
+                uri: line.to_string(),
+            };
+            nodes.push((node, profile));
+        }
+    }
+    nodes
+}
+
+fn parse_singbox_subscription_json(val: &Value) -> Vec<(SubscriptionNode, PersonalVpnProfile)> {
+    let arr = val
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut nodes = Vec::new();
+    for ob in items {
+        let Some(kind) = ob.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "direct" | "block" | "dns" | "selector" | "urltest"
+        ) {
+            continue;
+        }
+        let Some(uri) = singbox_outbound_to_uri(ob) else {
+            continue;
+        };
+        if let Ok(profile) = PersonalVpnProfile::parse(&uri) {
+            let tag = ob
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name = tag
+                .map(ToString::to_string)
+                .or_else(|| profile.remark().map(ToString::to_string))
+                .unwrap_or_else(|| {
+                    let (h, p) = profile.endpoint();
+                    format!("{} {}:{p}", profile.protocol_name(), format_host(h))
+                });
+            nodes.push((
+                SubscriptionNode {
+                    name,
+                    protocol: profile.protocol_name().to_string(),
+                    summary: profile.redacted_summary(),
+                    uri,
+                },
+                profile,
+            ));
+        }
+    }
+    nodes
+}
+
+fn singbox_outbound_to_uri(ob: &Value) -> Option<String> {
+    let kind = ob.get("type")?.as_str()?.to_ascii_lowercase();
+    let tag = ob
+        .get("tag")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let server = ob.get("server").and_then(Value::as_str)?;
+    let port = ob.get("server_port").and_then(Value::as_u64)? as u16;
+    if port == 0 {
+        return None;
+    }
+    let host_disp = format_host(server);
+    let mut uri = String::new();
+    let mut params: Vec<(&str, String)> = Vec::new();
+
+    match kind.as_str() {
+        "vless" => {
+            let uuid = ob.get("uuid").and_then(Value::as_str)?;
+            let _ = write!(&mut uri, "vless://{uuid}@{host_disp}:{port}");
+            if let Some(flow) = ob.get("flow").and_then(Value::as_str) {
+                params.push(("flow", flow.to_string()));
+            }
+            append_singbox_tls_transport_params(ob, &mut params);
+        }
+        "trojan" => {
+            let pw = percent_encode(ob.get("password").and_then(Value::as_str)?);
+            let _ = write!(&mut uri, "trojan://{pw}@{host_disp}:{port}");
+            append_singbox_tls_transport_params(ob, &mut params);
+        }
+        "hysteria2" => {
+            let pw = percent_encode(ob.get("password").and_then(Value::as_str)?);
+            let _ = write!(&mut uri, "hy2://{pw}@{host_disp}:{port}");
+            if let Some(obfs) = ob.get("obfs") {
+                if let Some(t) = obfs.get("type").and_then(Value::as_str) {
+                    params.push(("obfs", t.to_string()));
+                }
+                if let Some(op) = obfs.get("password").and_then(Value::as_str) {
+                    params.push(("obfs-password", op.to_string()));
+                }
+            }
+            append_singbox_tls_transport_params(ob, &mut params);
+        }
+        "shadowsocks" => {
+            let method = percent_encode(ob.get("method").and_then(Value::as_str)?);
+            let pw = percent_encode(ob.get("password").and_then(Value::as_str)?);
+            let _ = write!(&mut uri, "ss://{method}:{pw}@{host_disp}:{port}");
+            if let Some(plugin) = ob.get("plugin").and_then(Value::as_str) {
+                let mut val = plugin.to_string();
+                if let Some(opts) = ob.get("plugin_opts").and_then(Value::as_str)
+                    && !opts.is_empty()
+                {
+                    val.push(';');
+                    val.push_str(opts);
+                }
+                params.push(("plugin", val));
+            }
+        }
+        "wireguard" => {
+            let priv_k = ob.get("private_key").and_then(Value::as_str)?;
+            let pub_k = ob.get("peer_public_key").and_then(Value::as_str)?;
+            let _ = write!(&mut uri, "wg://{host_disp}:{port}");
+            params.push(("private_key", priv_k.to_string()));
+            params.push(("public_key", pub_k.to_string()));
+            if let Some(psk) = ob.get("pre_shared_key").and_then(Value::as_str) {
+                params.push(("preshared_key", psk.to_string()));
+            }
+            if let Some(addrs) = ob.get("local_address").and_then(Value::as_array) {
+                let csv: Vec<&str> = addrs.iter().filter_map(Value::as_str).collect();
+                if !csv.is_empty() {
+                    params.push(("address", csv.join(",")));
+                }
+            }
+            if let Some(mtu) = ob.get("mtu").and_then(Value::as_u64) {
+                params.push(("mtu", mtu.to_string()));
+            }
+        }
+        "socks" | "http" => {
+            let scheme = if kind == "socks" { "socks5" } else { "http" };
+            let _ = write!(&mut uri, "{scheme}://");
+            if let Some(u) = ob.get("username").and_then(Value::as_str) {
+                let p = ob.get("password").and_then(Value::as_str).unwrap_or("");
+                let _ = write!(&mut uri, "{}:{}@", percent_encode(u), percent_encode(p));
+            }
+            let _ = write!(&mut uri, "{host_disp}:{port}");
+        }
+        _ => return None,
+    }
+
+    if !params.is_empty() {
+        uri.push('?');
+        for (i, (k, v)) in params.iter().enumerate() {
+            if i > 0 {
+                uri.push('&');
+            }
+            let _ = write!(&mut uri, "{k}={}", percent_encode(v));
+        }
+    }
+    if let Some(t) = tag {
+        uri.push('#');
+        uri.push_str(&percent_encode(t));
+    }
+    Some(uri)
+}
+
+fn append_singbox_tls_transport_params(ob: &Value, params: &mut Vec<(&'static str, String)>) {
+    if let Some(tls) = ob.get("tls")
+        && tls.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+    {
+        if let Some(sni) = tls.get("server_name").and_then(Value::as_str) {
+            params.push(("sni", sni.to_string()));
+        }
+        if tls.get("insecure").and_then(Value::as_bool) == Some(true) {
+            params.push(("allowInsecure", "1".to_string()));
+        }
+        if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+            let vals: Vec<&str> = alpn.iter().filter_map(Value::as_str).collect();
+            if !vals.is_empty() {
+                params.push(("alpn", vals.join(",")));
+            }
+        }
+        if let Some(fp) = tls
+            .get("utls")
+            .and_then(|u| u.get("fingerprint"))
+            .and_then(Value::as_str)
+        {
+            params.push(("fp", fp.to_string()));
+        }
+        if let Some(r) = tls.get("reality")
+            && r.get("enabled").and_then(Value::as_bool) == Some(true)
+        {
+            params.push(("security", "reality".to_string()));
+            if let Some(pbk) = r.get("public_key").and_then(Value::as_str) {
+                params.push(("pbk", pbk.to_string()));
+            }
+            if let Some(sid) = r.get("short_id").and_then(Value::as_str) {
+                params.push(("sid", sid.to_string()));
+            }
+        } else {
+            params.push(("security", "tls".to_string()));
+        }
+    }
+    if let Some(tr) = ob.get("transport")
+        && let Some(t) = tr.get("type").and_then(Value::as_str)
+    {
+        params.push(("type", t.to_string()));
+        if let Some(p) = tr.get("path").and_then(Value::as_str) {
+            params.push(("path", p.to_string()));
+        }
+        if let Some(h) = tr
+            .get("headers")
+            .and_then(|hdr| hdr.get("Host"))
+            .and_then(Value::as_str)
+            .or_else(|| tr.get("host").and_then(Value::as_str))
+        {
+            params.push(("host", h.to_string()));
+        }
+        if let Some(sn) = tr.get("service_name").and_then(Value::as_str) {
+            params.push(("serviceName", sn.to_string()));
+        }
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 fn strip_scheme_ascii<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
-    if input.len() >= scheme.len() && input[..scheme.len()].eq_ignore_ascii_case(scheme) {
+    if input
+        .get(..scheme.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    {
         Some(&input[scheme.len()..])
     } else {
         None
@@ -864,4 +1575,16 @@ pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_scheme_ascii;
+
+    #[test]
+    fn strip_scheme_ascii_does_not_panic_on_multibyte_utf8() {
+        assert_eq!(strip_scheme_ascii("абвгд", "vless://"), None);
+        assert_eq!(strip_scheme_ascii("🇩🇪🚀", "trojan://"), None);
+        assert_eq!(strip_scheme_ascii("VLESS://abc", "vless://"), Some("abc"));
+    }
 }

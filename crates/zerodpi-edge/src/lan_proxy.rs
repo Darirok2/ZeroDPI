@@ -196,7 +196,9 @@ impl EdgeProxyServer {
 
     /// Returns `true` when `peer_ip` satisfies the configured LAN ACL policy.
     pub fn is_peer_allowed(config: &EdgeProxyConfig, peer_ip: IpAddr) -> bool {
-        if config.lan_mode && config.lan_allow_private_only {
+        let enforce_private = (config.lan_mode || !config.listen_addr.ip().is_loopback())
+            && config.lan_allow_private_only;
+        if enforce_private {
             is_private_or_loopback_ip(peer_ip)
         } else {
             true
@@ -274,10 +276,11 @@ fn normalize_host(host: &str) -> String {
 
 fn decide_route(config: &EdgeProxyConfig, target_host: &str) -> RouteDecision {
     let normalized_target = normalize_host(target_host);
-    let is_relay_host = config
-        .relay_hosts
-        .iter()
-        .any(|host| normalize_host(host) == normalized_target);
+    let is_relay_host = config.relay_hosts.iter().any(|host| {
+        let rule = normalize_host(host);
+        !rule.is_empty()
+            && (normalized_target == rule || normalized_target.ends_with(&format!(".{rule}")))
+    });
 
     if is_relay_host {
         if config.whitelist_suspected {

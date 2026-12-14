@@ -522,7 +522,12 @@ pub async fn run_watch_loop(
         )
         .await;
         printer.finish();
-        store.record_watch_sample(&active_strategy, None, &isp_key, &report)?;
+        store.record_watch_sample(
+            &active_strategy,
+            active_hash_prefix.as_deref(),
+            &isp_key,
+            &report,
+        )?;
         if let Some(full_hash) =
             resolve_full_genome_hash(&store, &isp_key, active_hash_prefix.as_deref())
             && let Err(err) = store.record_bandit_outcome(
@@ -1100,19 +1105,86 @@ async fn handle_degradation(
         }
     };
 
+    struct WatchPreApplySnapshot {
+        program_data_cfg_path: PathBuf,
+        program_data_policy_path: PathBuf,
+        local_policy_path: PathBuf,
+        prev_cfg_bytes: Option<Vec<u8>>,
+        prev_policy_bytes: Option<Vec<u8>>,
+        prev_local_policy_bytes: Option<Vec<u8>>,
+        zerodpi_was_running: bool,
+        zerodpi_start_type: Option<u32>,
+        zapret_backup_ts: Option<String>,
+        backups_root: PathBuf,
+    }
+
+    impl WatchPreApplySnapshot {
+        fn capture(app_cfg: &AppConfig, backups_root: &Path, audit: &AuditLogger) -> Self {
+            let (_, pd_root) = crate::win::acl::default_service_roots();
+            let pd_cfg = pd_root.join("config.yaml");
+            let pd_pol = pd_root.join("data").join("active_policy.json");
+            let local_pol = PathBuf::from("data").join("active_policy.json");
+            let zdpi_snap = read_service_registry_snapshot(ZERODPI_SERVICE_NAME).ok();
+            let zapret_backup_ts = if query_service_running(ZAPRET_SERVICE_NAME).unwrap_or(false) {
+                create_backup(
+                    &app_cfg.zapret_dir,
+                    backups_root,
+                    ZAPRET_SERVICE_NAME,
+                    Some(audit),
+                )
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            } else {
+                None
+            };
+            Self {
+                prev_cfg_bytes: std::fs::read(&pd_cfg).ok(),
+                prev_policy_bytes: std::fs::read(&pd_pol).ok(),
+                prev_local_policy_bytes: std::fs::read(&local_pol).ok(),
+                program_data_cfg_path: pd_cfg,
+                program_data_policy_path: pd_pol,
+                local_policy_path: local_pol,
+                zerodpi_was_running: zdpi_snap.as_ref().is_some_and(|s| s.was_running),
+                zerodpi_start_type: zdpi_snap.map(|s| s.start_type),
+                zapret_backup_ts,
+                backups_root: backups_root.to_path_buf(),
+            }
+        }
+
+        fn restore(&self, audit: &AuditLogger) -> Result<()> {
+            use crate::win::acl::{PathAclGuard, Win32AclGuard};
+            let _ = crate::win::scm::stop_service(ZERODPI_SERVICE_NAME, Duration::from_secs(15));
+            if let Some(ref bytes) = self.prev_cfg_bytes {
+                zerodpi_core::atomic_write(&self.program_data_cfg_path, bytes)?;
+                let _ = Win32AclGuard.apply_admin_only_dacl(&self.program_data_cfg_path, false);
+            }
+            if let Some(ref bytes) = self.prev_policy_bytes {
+                zerodpi_core::atomic_write(&self.program_data_policy_path, bytes)?;
+                let _ = Win32AclGuard.apply_admin_only_dacl(&self.program_data_policy_path, false);
+            }
+            if let Some(ref bytes) = self.prev_local_policy_bytes {
+                let _ = zerodpi_core::atomic_write(&self.local_policy_path, bytes);
+            }
+            if let Some(st) = self.zerodpi_start_type {
+                let _ = crate::win::scm::set_service_start_type(ZERODPI_SERVICE_NAME, st);
+            }
+            if self.zerodpi_was_running {
+                crate::win::scm::start_service(ZERODPI_SERVICE_NAME, Duration::from_secs(15))?;
+                return Ok(());
+            }
+            if let Some(ref z_ts) = self.zapret_backup_ts {
+                execute_rollback(&self.backups_root, Some(z_ts), false, false, Some(audit))?;
+            }
+            Ok(())
+        }
+    }
+
     if let Some(best) = best_candidate {
         let hash12: String = best.hash.chars().take(12).collect();
         if app_cfg.safety.auto_apply && !opts.dry_run && is_elevated_admin() {
             let backups_root = Path::new("backups");
-            let pre_backup = create_backup(
-                &app_cfg.zapret_dir,
-                backups_root,
-                "watch_pre_apply",
-                Some(audit),
-            )?;
-            let pre_ts = pre_backup
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
+            let pre_snap = WatchPreApplySnapshot::capture(app_cfg, backups_root, audit);
+            let pre_ts = pre_snap.zapret_backup_ts.clone();
 
             audit.info(
                 "watch",
@@ -1210,13 +1282,7 @@ async fn handle_degradation(
                                     &format!("save_rolled_back_lease_failed err={err:#}"),
                                 );
                             }
-                            if let Err(rb_err) = execute_rollback(
-                                backups_root,
-                                pre_ts.as_deref(),
-                                false,
-                                false,
-                                Some(audit),
-                            ) {
+                            if let Err(rb_err) = pre_snap.restore(audit) {
                                 audit.error(
                                     "watch",
                                     &format!("auto_apply_rollback_failed: {rb_err:#}"),
@@ -1302,13 +1368,7 @@ async fn handle_degradation(
                 }
                 Err(apply_err) => {
                     audit.error("watch", &format!("auto_apply_failed: {apply_err:#}"));
-                    let _ = execute_rollback(
-                        backups_root,
-                        pre_ts.as_deref(),
-                        false,
-                        false,
-                        Some(audit),
-                    );
+                    let _ = pre_snap.restore(audit);
                 }
             }
         } else {

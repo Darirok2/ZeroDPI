@@ -20,11 +20,13 @@ use zerodpi_core::current_memory_stats;
 use zerodpi_engine::DesyncStats;
 
 pub const CONTROL_PIPE_NAME: &str = r"\\.\pipe\zerodpi_ctl";
+pub const STATUS_PIPE_NAME: &str = r"\\.\pipe\zerodpi_status";
 pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
 const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 const PIPE_WAIT: u32 = 0x0000_0000;
@@ -128,6 +130,14 @@ unsafe extern "system" {
         lp_number_of_bytes_written: *mut u32,
         lp_overlapped: *mut c_void,
     ) -> i32;
+    fn PeekNamedPipe(
+        h_named_pipe: HANDLE,
+        lp_buffer: *mut c_void,
+        n_buffer_size: u32,
+        lp_bytes_read: *mut u32,
+        lp_total_bytes_avail: *mut u32,
+        lp_bytes_left_this_message: *mut u32,
+    ) -> i32;
     fn GetProcessTimes(
         h_process: HANDLE,
         lp_creation_time: *mut FileTime,
@@ -195,6 +205,7 @@ fn to_wide(s: &str) -> Vec<u16> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeSecurityMode {
     AdminOnly,
+    AuthenticatedLocal,
     #[allow(dead_code)]
     CurrentOwnerForTests,
 }
@@ -203,6 +214,7 @@ pub enum PipeSecurityMode {
 pub fn sddl_for_pipe_mode(mode: PipeSecurityMode) -> &'static str {
     match mode {
         PipeSecurityMode::AdminOnly => "D:P(A;;GA;;;SY)(A;;GA;;;BA)",
+        PipeSecurityMode::AuthenticatedLocal => "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)",
         PipeSecurityMode::CurrentOwnerForTests => "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)",
     }
 }
@@ -214,6 +226,16 @@ pub enum IpcRequest {
     GetStats,
     ReloadLists,
     GetStatus,
+    AddUserDomain {
+        domain: String,
+        #[serde(default)]
+        exclude: bool,
+    },
+    RemoveUserDomain {
+        domain: String,
+        #[serde(default)]
+        exclude: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,6 +271,12 @@ pub enum IpcResponse {
         strategy_name: String,
         genome_hash: String,
         uptime_secs: u64,
+    },
+    DomainUpdated {
+        domain: String,
+        exclude: bool,
+        changed: bool,
+        generation: u64,
     },
     Error {
         message: String,
@@ -358,7 +386,11 @@ pub fn current_process_memory_mb() -> (f64, f64) {
     (current_memory_stats().working_set_mb(), 0.0)
 }
 
-fn create_pipe_instance(pipe_name: &str, mode: PipeSecurityMode) -> Result<HANDLE> {
+fn create_pipe_instance(
+    pipe_name: &str,
+    mode: PipeSecurityMode,
+    first_instance: bool,
+) -> Result<HANDLE> {
     let wide_sddl = to_wide(sddl_for_pipe_mode(mode));
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let ok = unsafe {
@@ -384,10 +416,15 @@ fn create_pipe_instance(pipe_name: &str, mode: PipeSecurityMode) -> Result<HANDL
     };
 
     let wide_name = to_wide(pipe_name);
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_BYTES,
@@ -406,10 +443,51 @@ fn create_pipe_instance(pipe_name: &str, mode: PipeSecurityMode) -> Result<HANDL
 }
 
 fn read_bounded_line(handle: HANDLE, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    read_bounded_line_with_stop(handle, max_bytes, None, None)
+}
+
+fn read_bounded_line_with_stop(
+    handle: HANDLE,
+    max_bytes: usize,
+    stop: Option<&AtomicBool>,
+    idle_timeout: Option<Duration>,
+) -> Result<Option<Vec<u8>>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
+    let started = Instant::now();
 
     loop {
+        if let Some(flag) = stop
+            && flag.load(Ordering::Acquire)
+        {
+            return Ok(None);
+        }
+
+        if idle_timeout.is_some() || stop.is_some() {
+            let mut avail: u32 = 0;
+            let peek_ok =
+                unsafe { PeekNamedPipe(handle, null_mut(), 0, null_mut(), &mut avail, null_mut()) };
+            if peek_ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                    break;
+                }
+                bail!(
+                    "PeekNamedPipe failed: {}",
+                    std::io::Error::from_raw_os_error(err as i32)
+                );
+            }
+            if avail == 0 {
+                if let Some(lim) = idle_timeout
+                    && started.elapsed() >= lim
+                {
+                    bail!("IPC request timed out waiting for client data");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        }
+
         let remaining = (max_bytes + 1).saturating_sub(buf.len());
         if remaining == 0 {
             bail!("IPC message exceeds {max_bytes} byte limit");
@@ -506,9 +584,15 @@ fn serialize_bounded_response(resp: &IpcResponse) -> Vec<u8> {
 
 fn handle_pipe_client(
     handle: HANDLE,
+    stop: &AtomicBool,
     handler: &Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>,
 ) {
-    let response = match read_bounded_line(handle, MAX_IPC_REQUEST_BYTES) {
+    let response = match read_bounded_line_with_stop(
+        handle,
+        MAX_IPC_REQUEST_BYTES,
+        Some(stop),
+        Some(Duration::from_secs(2)),
+    ) {
         Ok(None) => return,
         Ok(Some(raw)) => {
             let trimmed = raw.strip_suffix(b"\r").unwrap_or(&raw);
@@ -568,7 +652,7 @@ impl IpcPipeServer {
         handler: IpcRequestHandler,
     ) -> Result<Self> {
         let pipe_name = pipe_name.into();
-        let initial_handle = SendHandle(create_pipe_instance(&pipe_name, security_mode)?);
+        let initial_handle = SendHandle(create_pipe_instance(&pipe_name, security_mode, true)?);
         let exited = Arc::new(AtomicBool::new(false));
 
         let thread_pipe_name = pipe_name.clone();
@@ -584,7 +668,8 @@ impl IpcPipeServer {
                 while !thread_stop.load(Ordering::Acquire) {
                     let handle = match next_handle.take() {
                         Some(sh) => sh.into_raw(),
-                        None => match create_pipe_instance(&thread_pipe_name, security_mode) {
+                        None => match create_pipe_instance(&thread_pipe_name, security_mode, false)
+                        {
                             Ok(h) => h,
                             Err(_) => {
                                 if thread_stop.load(Ordering::Acquire) {
@@ -615,7 +700,7 @@ impl IpcPipeServer {
                         break;
                     }
 
-                    handle_pipe_client(handle, &handler);
+                    handle_pipe_client(handle, &thread_stop, &handler);
                     unsafe {
                         let _ = DisconnectNamedPipe(handle);
                     }
@@ -708,13 +793,24 @@ fn connect_pipe_client(pipe_name: &str, timeout: Duration) -> Result<HandleGuard
     }
 }
 
+fn is_unprivileged_status_or_domain_cmd(req: &IpcRequest) -> bool {
+    matches!(
+        req,
+        IpcRequest::Ping
+            | IpcRequest::GetStats
+            | IpcRequest::ReloadLists
+            | IpcRequest::GetStatus
+            | IpcRequest::AddUserDomain { .. }
+            | IpcRequest::RemoveUserDomain { .. }
+    )
+}
+
 #[allow(dead_code)]
 pub fn send_ipc_request(
     pipe_name: Option<&str>,
     req: &IpcRequest,
     timeout: Duration,
 ) -> Result<IpcResponse> {
-    let target = pipe_name.unwrap_or(CONTROL_PIPE_NAME);
     let mut encoded = serde_json::to_vec(req)?;
     encoded.push(b'\n');
     if encoded.len() > MAX_IPC_REQUEST_BYTES {
@@ -724,7 +820,18 @@ pub fn send_ipc_request(
         );
     }
 
-    let guard = connect_pipe_client(target, timeout)?;
+    let target = pipe_name.unwrap_or(CONTROL_PIPE_NAME);
+    let guard = match connect_pipe_client(target, timeout) {
+        Ok(g) => g,
+        Err(err)
+            if pipe_name.is_none()
+                && is_unprivileged_status_or_domain_cmd(req)
+                && err.to_string().contains("access denied") =>
+        {
+            connect_pipe_client(STATUS_PIPE_NAME, timeout)?
+        }
+        Err(err) => return Err(err),
+    };
     write_all_handle(guard.0, &encoded)?;
 
     let raw_line = read_bounded_line(guard.0, MAX_IPC_RESPONSE_BYTES)?
@@ -838,6 +945,16 @@ mod tests {
                 genome_hash: "cafebabe".to_string(),
                 uptime_secs: 43,
             },
+            IpcRequest::AddUserDomain { domain, exclude }
+            | IpcRequest::RemoveUserDomain { domain, exclude } => {
+                let next_gen = gen_for_handler.fetch_add(1, Ordering::AcqRel) + 1;
+                IpcResponse::DomainUpdated {
+                    domain,
+                    exclude,
+                    changed: true,
+                    generation: next_gen,
+                }
+            }
         });
 
         let mut server = IpcPipeServer::spawn(

@@ -348,6 +348,8 @@ pub fn stage_service_files_with_roots(
     save_validated_policy_atomic(&policy_path, genome, program_files_app_dir)?;
 
     acl.apply_admin_only_dacl(program_files_app_dir, true)?;
+    acl.apply_admin_only_dacl(&bin_dir, true)?;
+    acl.apply_admin_only_dacl(&lists_dir, false)?;
     acl.apply_admin_only_dacl(&dst_exe, true)?;
     acl.apply_admin_only_dacl(&dst_dll, true)?;
     acl.apply_admin_only_dacl(&dst_sys, true)?;
@@ -355,6 +357,8 @@ pub fn stage_service_files_with_roots(
     acl.apply_admin_only_dacl(&cfg_path, false)?;
     acl.apply_admin_only_dacl(&policy_path, false)?;
 
+    acl.verify_not_user_writable(&bin_dir)?;
+    acl.verify_not_user_writable(&lists_dir)?;
     acl.verify_not_user_writable(&dst_exe)?;
     acl.verify_not_user_writable(&dst_dll)?;
     acl.verify_not_user_writable(&dst_sys)?;

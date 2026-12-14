@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use zerodpi_core::TargetSpec;
 use zerodpi_core::probe::DomainStatus;
+use zerodpi_core::sync_bundle::{SyncTgProxyConfig, encode_compact_qr_code};
 use zerodpi_engine::genome::{BranchKind, BranchPolicy, DesyncAction, FoolingMode, StrategyGenome};
 use zerodpi_mobile::{
     AndroidCompatMode, DEFAULT_DISALLOWED_ANDROID_PACKAGES, MobileConfig, MobileStatsSnapshot,
@@ -14,7 +15,8 @@ use zerodpi_mobile::{
     zerodpi_mobile_default_disallowed_packages_json, zerodpi_mobile_export_happ_chain_json,
     zerodpi_mobile_free_string, zerodpi_mobile_import_sync_bundle_json,
     zerodpi_mobile_probe_candidates_json, zerodpi_mobile_start_json, zerodpi_mobile_stats_json,
-    zerodpi_mobile_stop, zerodpi_mobile_validate_config_json, zerodpi_mobile_version,
+    zerodpi_mobile_stop, zerodpi_mobile_validate_config_json, zerodpi_mobile_validate_vpn_uri_json,
+    zerodpi_mobile_version,
 };
 
 static FFI_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
@@ -102,6 +104,7 @@ fn all_three_modes_serialize_and_generate_happ_chain() {
         tg_proxy_addr: Some("127.0.0.1:1080".to_string()),
         upstream_vpn_socks: Some("127.0.0.1:10809".to_string()),
         strategy_share_code: Some(sample_share_code()),
+        needs_tunnel: vec!["instagram.com".to_string()],
         ..Default::default()
     };
 
@@ -115,7 +118,19 @@ fn all_three_modes_serialize_and_generate_happ_chain() {
     assert_eq!(primary["type"], "socks");
     assert_eq!(primary["server"], "127.0.0.1");
     assert_eq!(primary["server_port"], 10808);
-    assert_eq!(primary["detour"], "upstream-vpn-socks");
+    assert!(
+        primary.get("detour").is_none(),
+        "local zerodpi-socks must not detour all web traffic through upstream-vpn-socks"
+    );
+    assert_eq!(parsed["inbounds"][0]["address"][0], "172.19.0.1/30");
+    assert!(parsed["inbounds"][0].get("inet4_address").is_none());
+    let rules = parsed["route"]["rules"].as_array().expect("route rules");
+    assert_eq!(rules[0]["action"], "sniff");
+    assert!(
+        rules.iter().any(|r| r["outbound"] == "upstream-vpn-socks"
+            && r["domain_suffix"] == serde_json::json!(["instagram.com"])),
+        "needs_tunnel should route to upstream-vpn-socks: {happ_json}"
+    );
     assert_eq!(parsed["route"]["final"], "zerodpi-socks");
 }
 
@@ -384,6 +399,7 @@ fn android_project_structure_and_required_files_exist() {
         "android/app/src/main/java/com/zerodpi/mobile/MainActivity.kt",
         "android/app/src/main/java/com/zerodpi/mobile/ZeroDpiTheme.kt",
         "android/app/src/main/java/com/zerodpi/mobile/ZeroDpiVpnService.kt",
+        "android/app/src/main/java/com/zerodpi/mobile/ZeroDpiProxyService.kt",
         "android/app/src/main/java/com/zerodpi/mobile/NativeBridge.kt",
         "android/app/src/main/res/drawable/ic_launcher_background.xml",
         "android/app/src/main/res/drawable/ic_launcher_foreground.xml",
@@ -421,6 +437,106 @@ fn android_project_structure_and_required_files_exist() {
         repo_root.join("android/app/src/main/java/com/zerodpi/mobile/MainActivity.kt"),
     )
     .unwrap();
-    assert!(activity.contains("tg://socks?server=127.0.0.1&port=1080"));
+    assert!(manifest.contains("android.permission.CAMERA"));
+    assert!(activity.contains("tg://proxy?server=127.0.0.1&port=1080&secret="));
+    assert!(activity.contains("zdpi-qr1:"));
     assert!(activity.contains("zdpi-sync1:"));
+    assert!(activity.contains("ScanContract"));
+}
+
+#[test]
+fn compact_qr_vpn_validation_and_happ_personal_vpn_work() {
+    let _guard = FFI_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let genome = StrategyGenome {
+        id: "qr-test-v1".to_string(),
+        name: "Compact QR Strategy".to_string(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Multisplit],
+            fooling: vec![FoolingMode::None],
+            ..Default::default()
+        }],
+    };
+    let tg = SyncTgProxyConfig {
+        enabled: true,
+        listen_addr: "127.0.0.1:1080".to_string(),
+        relay_url: None,
+        split_client_hello: true,
+    };
+    let qr_code =
+        encode_compact_qr_code(&genome, &tg, &["instagram.com".to_string()]).expect("compact QR");
+    let qr_cstr = CString::new(qr_code).unwrap();
+    let qr_resp: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
+        zerodpi_mobile_import_sync_bundle_json(qr_cstr.as_ptr())
+    }))
+    .unwrap();
+    assert_eq!(qr_resp["ok"], true);
+    assert_eq!(qr_resp["bundle"]["strategy_name"], "Compact QR Strategy");
+    assert_eq!(qr_resp["bundle"]["needs_tunnel"][0], "instagram.com");
+
+    let valid_vless = "vless://11111111-2222-3333-4444-555555555555@vpn.example.com:443?security=tls&sni=cdn.example.com#Node1";
+    let vpn_cstr = CString::new(valid_vless).unwrap();
+    let vpn_resp: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
+        zerodpi_mobile_validate_vpn_uri_json(vpn_cstr.as_ptr())
+    }))
+    .unwrap();
+    assert_eq!(vpn_resp["ok"], true);
+    assert_eq!(vpn_resp["valid"], true);
+    let summary = vpn_resp["summary"].as_str().unwrap();
+    assert!(summary.contains("vpn.example.com:443"));
+    assert!(!summary.contains("11111111-2222-3333-4444-555555555555"));
+
+    let bad_cstr = CString::new("not-a-vpn-uri").unwrap();
+    let bad_resp: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
+        zerodpi_mobile_validate_vpn_uri_json(bad_cstr.as_ptr())
+    }))
+    .unwrap();
+    assert_eq!(bad_resp["ok"], false);
+
+    let cfg = MobileConfig {
+        mode: AndroidCompatMode::ModeCHappChain,
+        listen_addr: "127.0.0.1:10808".to_string(),
+        tg_proxy_addr: Some("127.0.0.1:1080".to_string()),
+        personal_vpn_uri: Some(valid_vless.to_string()),
+        ..Default::default()
+    };
+    let happ = generate_happ_chain_config(&cfg).expect("happ chain with personal vpn");
+    let happ_json: serde_json::Value = serde_json::from_str(&happ).unwrap();
+    let outbounds = happ_json["outbounds"].as_array().unwrap();
+    assert!(
+        outbounds
+            .iter()
+            .any(|o| o["tag"] == "personal-vpn" && o["type"] == "vless"),
+        "expected personal-vpn outbound in happ JSON: {happ}"
+    );
+    assert!(
+        happ_json["inbounds"][0]["exclude_package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "com.zerodpi.mobile"),
+        "expected com.zerodpi.mobile in exclude_package: {happ}"
+    );
+    assert_eq!(happ_json["route"]["auto_detect_interface"], true);
+    assert!(
+        happ_json["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["protocol"] == "dns" && r["action"] == "hijack-dns"),
+        "expected hijack-dns rule in happ JSON: {happ}"
+    );
+
+    let sub_cfg = MobileConfig {
+        mode: AndroidCompatMode::ModeCHappChain,
+        listen_addr: "127.0.0.1:10808".to_string(),
+        personal_vpn_uri: Some("https://sub.example.com/profile".to_string()),
+        ..Default::default()
+    };
+    assert!(
+        generate_happ_chain_config(&sub_cfg).is_err(),
+        "unresolved HTTPS subscription URL must not emit invalid outbound"
+    );
 }

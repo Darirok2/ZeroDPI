@@ -56,17 +56,26 @@
 
   function showInfo(msg) {
     if (!el.infoBox) return;
-    el.infoBox.textContent = msg || "";
+    const msgEl = el.infoBox.querySelector(".toast-msg");
+    if (msgEl) {
+      msgEl.textContent = msg || "";
+    } else {
+      el.infoBox.textContent = msg || "";
+    }
     el.infoBox.classList.toggle("hidden", !msg);
   }
 
   function showError(msg) {
+    if (!el.errorBox) return;
+    const msgEl = el.errorBox.querySelector(".toast-msg");
     if (!msg) {
       el.errorBox.classList.add("hidden");
-      el.errorBox.textContent = "";
+      if (msgEl) msgEl.textContent = "";
+      else el.errorBox.textContent = "";
       return;
     }
-    el.errorBox.textContent = msg;
+    if (msgEl) msgEl.textContent = msg;
+    else el.errorBox.textContent = msg;
     el.errorBox.classList.remove("hidden");
   }
 
@@ -148,7 +157,22 @@
         goToStep(4);
       }, 420);
     } catch (err) {
-      showError(String(err));
+      const errStr = String(err);
+      if (errStr.startsWith("NEEDS_ELEVATION:")) {
+        const cleanMsg = errStr.replace(/^NEEDS_ELEVATION:\s*/, "");
+        showInfo("Запрос прав администратора (UAC)…");
+        try {
+          const relaunched = await invoke("relaunch_installer_elevated");
+          if (relaunched) {
+            await invoke("window_close");
+            return;
+          }
+        } catch (_) {}
+        showInfo("");
+        showError(cleanMsg);
+      } else {
+        showError(errStr);
+      }
       goToStep(2);
     } finally {
       isInstalling = false;
@@ -283,5 +307,13 @@
     }
   }
 
-  window.addEventListener("DOMContentLoaded", init);
+  window.addEventListener("DOMContentLoaded", () => {
+    document.querySelectorAll(".toast-close").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const box = btn.closest("#errorBox, #infoBox");
+        if (box) box.classList.add("hidden");
+      });
+    });
+    init();
+  });
 })();

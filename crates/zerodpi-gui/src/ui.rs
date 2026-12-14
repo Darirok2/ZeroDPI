@@ -449,7 +449,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <div class="bot-2col">
           <section class="block">
             <div class="sec-head"><span>02 // ПРОВЕРКА ОБНОВЛЕНИЙ</span><span class="dim">ZERODPI.SPACE</span></div>
-            <div class="lane-row" style="margin-bottom:10px;"><span>Текущая версия</span><strong style="font-family:var(--mono);color:#4ADE80;" id="setVersion">v0.5.0</strong></div>
+            <div class="lane-row" style="margin-bottom:10px;"><span>Текущая версия</span><strong style="font-family:var(--mono);color:#4ADE80;" id="setVersion">v1.0.0</strong></div>
             <button class="btn btn-cta" id="btnCheckUpdates" style="width:100%;" type="button">Проверить обновления сейчас</button>
             <div class="code-line" id="updResult" style="display:none;"></div>
           </section>
@@ -560,7 +560,7 @@ async function loadStatus() {
     document.getElementById('homeStrategyName').textContent = strat;
     document.getElementById('homeSeen').textContent = String((s.service && s.service.packets_seen) || 0);
     document.getElementById('homeDesync').textContent = String((s.service && s.service.packets_desynced) || 0);
-    document.getElementById('topMeta').textContent = 'v' + (s.version || '0.5.0') + ' · Ed25519';
+    document.getElementById('topMeta').textContent = 'v' + (s.version || '1.0.0') + ' · Ed25519';
 
     const candsEl = document.getElementById('probeCandidates');
     candsEl.innerHTML = (s.builtin_strategies || []).map(function (c, idx) {
@@ -729,7 +729,7 @@ async function loadSettings() {
     document.getElementById('setAutoReportOff').className = 'sw-opt' + (!s.auto_report ? ' off-active' : '');
     document.getElementById('setCheckUpdOn').className = 'sw-opt' + (s.check_updates ? ' on' : '');
     document.getElementById('setCheckUpdOff').className = 'sw-opt' + (!s.check_updates ? ' off-active' : '');
-    document.getElementById('setVersion').textContent = 'v' + (s.version || '0.5.0');
+    document.getElementById('setVersion').textContent = 'v' + (s.version || '1.0.0');
   } catch (_) {}
 }
 

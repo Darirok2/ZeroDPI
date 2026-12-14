@@ -90,14 +90,22 @@ jobs:
             source = "github"
           } | ConvertTo-Json | Set-Content dist/release-manifest.json -Encoding UTF8
           $notes = "ZeroDPI $tag"
+          $releaseTitle = "ZeroDPI $tag"
           if (Test-Path CHANGELOG.md) {
             $cl = Get-Content CHANGELOG.md -Raw
-            $pattern = "(?ms)^## \[" + [regex]::Escape($ver) + "\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+            $pattern = "(?ms)^## \[" + [regex]::Escape($ver) + "\]([^\r\n]*)\r?\n(.*?)(?=^## \[|\z)"
             $m = [regex]::Match($cl, $pattern)
-            if ($m.Success -and $m.Groups[1].Value.Trim()) {
-              $notes = $m.Groups[1].Value.Trim()
+            if ($m.Success) {
+              $hdrParts = $m.Groups[1].Value -split "\s+[—-]\s+"
+              if ($hdrParts.Count -ge 3 -and $hdrParts[-1].Trim()) {
+                $releaseTitle = "ZeroDPI $tag — $($hdrParts[-1].Trim())"
+              }
+              if ($m.Groups[2].Value.Trim()) {
+                $notes = $m.Groups[2].Value.Trim()
+              }
             }
           }
+          $releaseTitle | Set-Content dist/RELEASE_TITLE.txt -Encoding UTF8
           $notes | Set-Content dist/RELEASE_NOTES.md -Encoding UTF8
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -108,6 +116,7 @@ jobs:
             dist/SHA256SUMS.txt
             dist/release-manifest.json
             dist/RELEASE_NOTES.md
+            dist/RELEASE_TITLE.txt
 
   publish-release:
     needs: build-and-test
@@ -131,12 +140,13 @@ jobs:
             Write-Host "Release $tag already exists, skipping creation."
             exit 0
           }
+          $releaseTitle = if (Test-Path dist/RELEASE_TITLE.txt) { (Get-Content dist/RELEASE_TITLE.txt -Raw).Trim() } else { "ZeroDPI $tag" }
           gh release create $tag `
             "dist/ZeroDPI-$tag-win64-portable.zip" `
             "dist/zerodpi.exe" `
             "dist/SHA256SUMS.txt" `
             "dist/release-manifest.json" `
-            --title "ZeroDPI $tag" `
+            --title "$releaseTitle" `
             --notes-file dist/RELEASE_NOTES.md `
             --latest
       - name: Mirror release to ZeroDPI Hub (if HUB_ADMIN_TOKEN configured)

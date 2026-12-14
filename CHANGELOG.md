@@ -2,6 +2,13 @@
 
 Все заметные изменения в **ZeroDPI** документируются в этом файле.
 
+## [1.0.1-beta.1] — 2026-12-15 — Beta Test Release
+### Что нового и исправлено для тестового бета-выпуска
+- **HTTPS VPN-подписки с защитой от SSRF:** в Desktop GUI (`03 МАРШРУТЫ`) и Android (`Маршруты`) поддержана загрузка подписок `https://...` (plaintext, base64, sing-box JSON, `Trojan`, `Hysteria2`/`hy2://`, `VLESS WS/gRPC/Reality`, `Shadowsocks`, `SOCKS5`, `WireGuard`) с выбором узла и кнопкой обновления подписки.
+- **Предрелизный харденинг ядра и роутера:** ограничение буфера фрагментов MTProto и устранение deadlock полнодуплексного WS-прокси (`tokio::try_join!`), трекинг `server_isn` по `SYN+ACK` для окна 16 КБ, ограничение `tg-ws` в `zerodpi-router` подсетями Telegram DC, правило `prerouting` ACK/RST в `zerodpi-linux` и исправленная `.NET ZipFile`-распаковка в `updater.rs`.
+- **Windows GUI, трей и установщик:** неадминский запуск `zerodpi-tray.exe`, корректный `WM_CLOSE`/`WM_DESTROY`/`TaskbarCreated`, owner-SID ACL на `tray-bridge.token`, 300 с idle-shutdown GUI, точная проверка Origin-порта, авто-UAC при `NEEDS_ELEVATION:` в установщике, `wait_for_service_stopped`, `unregister_tray_autostart()` и полная очистка при удалении.
+- **Android и CI/CD:** сериализованный lifecycle `ZeroDpiProxyService`, `exclude_package` + `auto_detect_interface` + `hijack-dns` в экспорте Happ, подсказка Mode A на пульте, кросс-сборка Linux-роутеров (`aarch64` и `mipsel`) в контейнерах `ghcr.io/cross-rs` и ссылка на бота `@ZeroDPIStatusAgent`.
+
 ## [1.0.0] — 2026-12-14 — Full Ecosystem
 ### Новое
 - **Desktop GUI (`Z-903`, `crates/zerodpi-gui`, `ZeroDPI-GUI.bat`):** лёгкий 7-вкладочный интерфейс в стиле **Tactical Deck** (`Пульт`, `Подбор`, `Маршруты`, `TG-WS`, `Диагностика`, `QR-Синхр.`, `Настройки`) на одноразовом loopback-коде обмена → `HttpOnly; SameSite=Strict` cookie + CSRF + строгом CSP (`script-src 'self'`), с безопасной остановкой службы (`stop-service`) без удаления и подтверждаемым rollback.

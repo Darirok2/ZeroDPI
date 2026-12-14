@@ -235,16 +235,21 @@ jobs:
           fi
           export VERSION_NAME VERSION_CODE
 
+          IS_PRERELEASE=0
+          if [[ "$TAG" == *-* ]]; then IS_PRERELEASE=1; fi
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             KEYSTORE_FILE="${RUNNER_TEMP}/zerodpi-release.jks"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
             export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
             gradle -p android assembleRelease --no-daemon
             APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' ! -name '*unsigned*' | head -n 1)
-          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "$IS_PRERELEASE" -eq 0 ]; then
             echo "ANDROID_KEYSTORE_BASE64 secret is required for tagged release APKs" >&2
             exit 1
           else
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              echo "::warning::ANDROID_KEYSTORE_BASE64 is not configured; building debug-signed APK for beta pre-release $TAG"
+            fi
             gradle -p android assembleDebug --no-daemon
             APK_SRC=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)
           fi
@@ -405,12 +410,14 @@ jobs:
             }
             exit 0
           }
+          $isPrerelease = $tag -match '-'
+          $releaseFlag = if ($isPrerelease) { "--prerelease" } else { "--latest" }
           gh release create $tag `
             --repo $repo `
             @assets `
             --title "$releaseTitle" `
             --notes-file dist/RELEASE_NOTES.md `
-            --latest
+            $releaseFlag
           if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed with exit code $LASTEXITCODE"
           }
@@ -425,6 +432,10 @@ jobs:
             exit 0
           }
           $tag = $env:GITHUB_REF_NAME
+          if ($tag -match '-') {
+            Write-Host "Pre-release tag ($tag): skipping production zerodpi.space mirror."
+            exit 0
+          }
           $ver = $tag.TrimStart('v', 'V')
           $uploads = @(
             @{ File = "dist/SHA256SUMS.txt"; Name = "SHA256SUMS.txt" },

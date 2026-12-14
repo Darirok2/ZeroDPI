@@ -2,7 +2,24 @@
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+#[cfg(not(target_has_atomic = "64"))]
+#[derive(Debug, Default)]
+pub struct AtomicU64(std::sync::Mutex<u64>);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl AtomicU64 {
+    pub fn load(&self, _order: Ordering) -> u64 {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn store(&self, val: u64, _order: Ordering) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = val;
+    }
+}
 
 use serde::{Deserialize, Serialize};
 

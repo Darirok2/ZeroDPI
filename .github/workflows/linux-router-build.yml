@@ -6,6 +6,9 @@ on:
     tags: [ 'v*' ]
     paths:
       - 'crates/zerodpi-linux/**'
+      - 'crates/zerodpi-engine/**'
+      - 'crates/zerodpi-core/**'
+      - 'crates/zerodpi-tgproxy/**'
       - '.github/workflows/linux-router-build.yml'
   workflow_dispatch:
 

@@ -2,12 +2,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+static ATOMIC_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Atomically writes `bytes` to `path` via a unique sibling temp file + `sync_all()` + rename.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

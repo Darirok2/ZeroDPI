@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, bail};
@@ -413,20 +413,20 @@ impl CompiledPolicy {
 
 /// Thread-safe policy publisher allowing 0-ms strategy hot-swap without restarting WinDivert.
 pub struct PolicyHotSwap {
-    generation: AtomicU64,
+    generation: AtomicUsize,
     current: RwLock<Arc<CompiledPolicy>>,
 }
 
 impl PolicyHotSwap {
     pub fn new(initial: Arc<CompiledPolicy>) -> Self {
         Self {
-            generation: AtomicU64::new(1),
+            generation: AtomicUsize::new(1),
             current: RwLock::new(initial),
         }
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.generation.load(Ordering::Acquire) as u64
     }
 
     pub fn snapshot(&self) -> Arc<CompiledPolicy> {
@@ -439,21 +439,23 @@ impl PolicyHotSwap {
             let mut guard = self.current.write().expect("policy rwlock poisoned");
             *guard = next;
         }
-        self.generation.fetch_add(1, Ordering::Release) + 1
+        self.generation
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1) as u64
     }
 }
 
 /// Worker-local cache that reads `PolicyHotSwap` with a single `Acquire` atomic load (~1 ns)
 /// and avoids lock acquisition in the packet hot-path unless generation actually changed.
 pub struct LocalPolicyCache {
-    local_gen: u64,
+    local_gen: usize,
     cached: Arc<CompiledPolicy>,
 }
 
 impl LocalPolicyCache {
     pub fn new(slot: &PolicyHotSwap) -> Self {
         Self {
-            local_gen: slot.generation(),
+            local_gen: slot.generation.load(Ordering::Acquire),
             cached: slot.snapshot(),
         }
     }

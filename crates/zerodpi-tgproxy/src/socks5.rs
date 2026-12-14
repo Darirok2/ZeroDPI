@@ -5,7 +5,34 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+#[cfg(not(target_has_atomic = "64"))]
+#[derive(Debug, Default)]
+pub struct AtomicU64(std::sync::Mutex<u64>);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl AtomicU64 {
+    pub fn load(&self, _order: Ordering) -> u64 {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn fetch_add(&self, val: u64, _order: Ordering) -> u64 {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *g;
+        *g = prev.wrapping_add(val);
+        prev
+    }
+
+    pub fn fetch_sub(&self, val: u64, _order: Ordering) -> u64 {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *g;
+        *g = prev.wrapping_sub(val);
+        prev
+    }
+}
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};

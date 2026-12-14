@@ -270,12 +270,10 @@ jobs:
           - target: aarch64-unknown-linux-musl
             toolchain: stable
             needs_build_std: false
-            musl_prefix: aarch64-linux-musl
             allow_failure: false
           - target: mipsel-unknown-linux-musl
             toolchain: nightly
             needs_build_std: true
-            musl_prefix: mipsel-linux-musl
             allow_failure: true
     continue-on-error: ${{ matrix.allow_failure }}
     steps:
@@ -287,37 +285,25 @@ jobs:
           TARGET="${{ matrix.target }}"
           TOOLCHAIN="${{ matrix.toolchain }}"
           NEEDS_BUILD_STD="${{ matrix.needs_build_std }}"
-          PREFIX="${{ matrix.musl_prefix }}"
-          TARGET_UPPER=$(echo "${TARGET}" | tr '[:lower:]-' '[:upper:]_')
-          TARGET_UNDERSCORE=$(echo "${TARGET}" | tr '-' '_')
           docker run --rm \
             -v "${{ github.workspace }}:/work" -w /work \
             -e TARGET="$TARGET" \
             -e TOOLCHAIN="$TOOLCHAIN" \
             -e NEEDS_BUILD_STD="$NEEDS_BUILD_STD" \
-            -e PREFIX="$PREFIX" \
-            -e TARGET_UPPER="$TARGET_UPPER" \
-            -e TARGET_UNDERSCORE="$TARGET_UNDERSCORE" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             "ghcr.io/cross-rs/${TARGET}:main" \
             bash -c '
               set -euo pipefail
               export RUSTUP_HOME=/tmp/.rustup CARGO_HOME=/tmp/.cargo
-              export PATH="$CARGO_HOME/bin:/usr/local/bin:$PATH"
+              export PATH="$CARGO_HOME/bin:$PATH"
               curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$TOOLCHAIN"
               if [ "$NEEDS_BUILD_STD" = "true" ]; then
-                rustup component add rust-src
+                rustup component add --toolchain "$TOOLCHAIN" rust-src
+                cargo +nightly build --release -p zerodpi-linux --target "$TARGET" -Z build-std=core,alloc,std,panic_unwind
               else
-                rustup target add "$TARGET"
-              fi
-              export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${PREFIX}-gcc"
-              export "CC_${TARGET_UNDERSCORE}=${PREFIX}-gcc"
-              export "AR_${TARGET_UNDERSCORE}=${PREFIX}-ar"
-              if [ "$NEEDS_BUILD_STD" = "true" ]; then
-                cargo build --release -p zerodpi-linux --target "$TARGET" -Z build-std=core,alloc,std,panic_unwind
-              else
-                cargo build --release -p zerodpi-linux --target "$TARGET" --locked
+                rustup target add --toolchain "$TOOLCHAIN" "$TARGET"
+                cargo +stable build --release -p zerodpi-linux --target "$TARGET" --locked
               fi
               chown -R "${HOST_UID}:${HOST_GID}" target
             '

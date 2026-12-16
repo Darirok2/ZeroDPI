@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ZeroDPI Quick Bypass",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Быстрое добавление текущего сайта в обход или исключения ZeroDPI через локальный мост 127.0.0.1.",
   "permissions": [
     "activeTab",

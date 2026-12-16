@@ -40,8 +40,9 @@ use zerodpi_tgproxy::{
 
 use super::acl::{PathAclGuard, Win32AclGuard};
 use super::ipc_pipe::{
-    CONTROL_PIPE_NAME, CpuPercentSampler, IpcPipeServer, IpcRequest, IpcResponse, IpcTgDcStats,
-    LiveServiceStats, PipeSecurityMode, STATUS_PIPE_NAME, current_process_memory_mb,
+    CONTROL_PIPE_NAME, CpuPercentSampler, IpcPipeServer, IpcRequest, IpcRequestHandler,
+    IpcResponse, IpcTgDcStats, LiveServiceStats, PipeSecurityMode, STATUS_PIPE_NAME,
+    current_process_memory_mb,
 };
 use super::process::detect_active_games;
 use super::turbo_guard::{GameTurboController, GameTurboTransition, build_game_turbo_genome};
@@ -1573,11 +1574,16 @@ fn run_engine_for_service(
         }
     };
 
+    let status_handler: IpcRequestHandler = {
+        let inner = Arc::clone(&ipc_handler);
+        Arc::new(move |req| filter_status_pipe_request(req, &inner))
+    };
+
     let mut status_ipc_server = match IpcPipeServer::spawn(
         STATUS_PIPE_NAME,
         PipeSecurityMode::AuthenticatedLocal,
         ipc_stop,
-        ipc_handler,
+        status_handler,
     ) {
         Ok(srv) => {
             if let Some(log) = audit {
@@ -1796,6 +1802,15 @@ pub fn run_policy_service(
     }
 
     bail!("StartServiceCtrlDispatcherW failed: {err}");
+}
+
+fn filter_status_pipe_request(req: IpcRequest, handler: &IpcRequestHandler) -> IpcResponse {
+    match req {
+        IpcRequest::Ping | IpcRequest::GetStatus | IpcRequest::GetStats => handler(req),
+        _ => IpcResponse::Error {
+            message: "unauthorized: administrative control pipe required".to_string(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -2110,6 +2125,69 @@ mod tests {
         assert!(matches!(
             mgr.status_response(),
             IpcResponse::TgProxyStatus { running: false, .. }
+        ));
+    }
+
+    #[test]
+    fn status_pipe_filter_rejects_mutating_and_trace_requests() {
+        let handler: IpcRequestHandler = Arc::new(|req| match req {
+            IpcRequest::Ping => IpcResponse::Pong {
+                version: "1.0.0".to_string(),
+                pid: 1,
+            },
+            IpcRequest::GetStatus => IpcResponse::Status {
+                running: true,
+                mode: "service".to_string(),
+                strategy_name: "ok".to_string(),
+                genome_hash: "abc".to_string(),
+                uptime_secs: 5,
+            },
+            IpcRequest::GetStats => IpcResponse::Error {
+                message: "stats_ok".to_string(),
+            },
+            _ => IpcResponse::Reloaded {
+                strategy_name: "mutated".to_string(),
+                genome_hash: "x".to_string(),
+                generation: 99,
+                reloaded_at_unix: 0,
+            },
+        });
+
+        assert!(matches!(
+            filter_status_pipe_request(IpcRequest::Ping, &handler),
+            IpcResponse::Pong { .. }
+        ));
+        assert!(matches!(
+            filter_status_pipe_request(IpcRequest::GetStatus, &handler),
+            IpcResponse::Status { .. }
+        ));
+        assert!(matches!(
+            filter_status_pipe_request(IpcRequest::ReloadLists, &handler),
+            IpcResponse::Error { ref message } if message.contains("unauthorized")
+        ));
+        assert!(matches!(
+            filter_status_pipe_request(
+                IpcRequest::AddUserDomain {
+                    domain: "example.com".to_string(),
+                    exclude: false,
+                },
+                &handler
+            ),
+            IpcResponse::Error { ref message } if message.contains("unauthorized")
+        ));
+        assert!(matches!(
+            filter_status_pipe_request(
+                IpcRequest::SetTrace {
+                    enabled: true,
+                    duration_secs: 60
+                },
+                &handler
+            ),
+            IpcResponse::Error { ref message } if message.contains("unauthorized")
+        ));
+        assert!(matches!(
+            filter_status_pipe_request(IpcRequest::DumpTrace, &handler),
+            IpcResponse::Error { ref message } if message.contains("unauthorized")
         ));
     }
 }

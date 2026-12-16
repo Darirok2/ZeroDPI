@@ -4,10 +4,16 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import java.util.concurrent.Executors
 
 class ZeroDpiTileService : TileService() {
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onStartListening() {
         super.onStartListening()
@@ -16,68 +22,93 @@ class ZeroDpiTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val stats = NativeBridge.stats()
-        if (stats.running) {
-            runCatching {
-                startService(
-                    Intent(this, ZeroDpiVpnService::class.java).apply {
-                        action = ZeroDpiVpnService.ACTION_STOP
-                        putExtra(ZeroDpiVpnService.EXTRA_STOP_NATIVE, false)
-                    },
-                )
+        if (executor.isShutdown) return
+        executor.execute {
+            val stats = runCatching { NativeBridge.stats() }.getOrDefault(MobileStats())
+            if (stats.running) {
+                mainHandler.post {
+                    runCatching {
+                        startService(
+                            Intent(this, ZeroDpiVpnService::class.java).apply {
+                                action = ZeroDpiVpnService.ACTION_STOP
+                                putExtra(ZeroDpiVpnService.EXTRA_STOP_NATIVE, false)
+                            },
+                        )
+                    }
+                    runCatching {
+                        startService(
+                            Intent(this, ZeroDpiProxyService::class.java).apply {
+                                action = ZeroDpiProxyService.ACTION_STOP
+                            },
+                        )
+                    }
+                    updateTile(running = false, modeWire = stats.mode)
+                }
+                runCatching { NativeBridge.stop() }
+                return@execute
             }
-            runCatching {
-                startService(
-                    Intent(this, ZeroDpiProxyService::class.java).apply {
-                        action = ZeroDpiProxyService.ACTION_STOP
-                    },
-                )
-            }
-            NativeBridge.stop()
-            updateTile(running = false, modeWire = stats.mode)
-            return
-        }
 
-        val prefs = getSharedPreferences("zerodpi_prefs", MODE_PRIVATE)
-        val modeWire = prefs.getString("selected_mode", "mode_a_standalone_proxy")
-            ?: "mode_a_standalone_proxy"
-        if (modeWire == "mode_b_unified_vpn") {
-            val prep = runCatching { VpnService.prepare(this) }.getOrNull()
-            if (prep != null) {
-                openMainUi()
-                return
+            val prefs = getSharedPreferences("zerodpi_prefs", MODE_PRIVATE)
+            val legacyPrefs = getSharedPreferences("zerodpi_mobile", MODE_PRIVATE)
+            val modeWire = prefs.getString("selected_mode", "mode_a_standalone_proxy")
+                ?: "mode_a_standalone_proxy"
+            if (modeWire == "mode_b_unified_vpn") {
+                val prep = runCatching { VpnService.prepare(this) }.getOrNull()
+                if (prep != null) {
+                    mainHandler.post { openMainUi() }
+                    return@execute
+                }
+                val cfg = prefs.getString("last_vpn_config_json", null)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { NativeBridge.migrateLegacyProxyPort(it) }
+                    ?: NativeBridge.buildConfigJson(
+                        mode = "mode_b_unified_vpn",
+                        tgProxyEnabled = prefs.getBoolean("tg_proxy_enabled", true),
+                        tgRelayUrl = prefs.getString("tg_relay_url", null),
+                        enableDoh = prefs.getBoolean("enable_doh", true),
+                    )
+                val intent = Intent(this, ZeroDpiVpnService::class.java).apply {
+                    action = ZeroDpiVpnService.ACTION_START
+                    putExtra(ZeroDpiVpnService.EXTRA_CONFIG_JSON, cfg)
+                }
+                mainHandler.post {
+                    val launched = runCatching { startForegroundService(intent) }.isSuccess
+                    if (launched) {
+                        updateTile(running = true, modeWire = modeWire)
+                    } else {
+                        openMainUi()
+                    }
+                }
+            } else {
+                val rawSaved = prefs.getString("last_proxy_config_json", null)
+                    ?: legacyPrefs.getString("last_proxy_config_json", null)
+                val cfg = rawSaved
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { NativeBridge.migrateLegacyProxyPort(it) }
+                    ?: NativeBridge.buildConfigJson(
+                        mode = modeWire,
+                        tgProxyEnabled = prefs.getBoolean("tg_proxy_enabled", true),
+                        tgRelayUrl = prefs.getString("tg_relay_url", null),
+                        enableDoh = prefs.getBoolean("enable_doh", true),
+                    )
+                val intent = Intent(this, ZeroDpiProxyService::class.java).apply {
+                    putExtra(ZeroDpiProxyService.EXTRA_CONFIG_JSON, cfg)
+                }
+                mainHandler.post {
+                    val launched = runCatching { startForegroundService(intent) }.isSuccess
+                    if (launched) {
+                        updateTile(running = true, modeWire = modeWire)
+                    } else {
+                        openMainUi()
+                    }
+                }
             }
-            val cfg = prefs.getString("last_vpn_config_json", null)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { NativeBridge.migrateLegacyProxyPort(it) }
-                ?: NativeBridge.buildConfigJson(
-                    mode = "mode_b_unified_vpn",
-                    tgProxyEnabled = prefs.getBoolean("tg_proxy_enabled", true),
-                    tgRelayUrl = prefs.getString("tg_relay_url", null),
-                    enableDoh = prefs.getBoolean("enable_doh", true),
-                )
-            val intent = Intent(this, ZeroDpiVpnService::class.java).apply {
-                action = ZeroDpiVpnService.ACTION_START
-                putExtra(ZeroDpiVpnService.EXTRA_CONFIG_JSON, cfg)
-            }
-            startForegroundService(intent)
-            updateTile(running = true, modeWire = modeWire)
-        } else {
-            val cfg = prefs.getString("last_proxy_config_json", null)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { NativeBridge.migrateLegacyProxyPort(it) }
-                ?: NativeBridge.buildConfigJson(
-                    mode = modeWire,
-                    tgProxyEnabled = prefs.getBoolean("tg_proxy_enabled", true),
-                    tgRelayUrl = prefs.getString("tg_relay_url", null),
-                    enableDoh = prefs.getBoolean("enable_doh", true),
-                )
-            val intent = Intent(this, ZeroDpiProxyService::class.java).apply {
-                putExtra(ZeroDpiProxyService.EXTRA_CONFIG_JSON, cfg)
-            }
-            startForegroundService(intent)
-            updateTile(running = true, modeWire = modeWire)
         }
+    }
+
+    override fun onDestroy() {
+        executor.shutdown()
+        super.onDestroy()
     }
 
     private fun openMainUi() {
@@ -99,8 +130,13 @@ class ZeroDpiTileService : TileService() {
     }
 
     private fun syncTileUi() {
-        val stats = NativeBridge.stats()
-        updateTile(running = stats.running, modeWire = stats.mode)
+        if (executor.isShutdown) return
+        executor.execute {
+            val stats = runCatching { NativeBridge.stats() }.getOrDefault(MobileStats())
+            mainHandler.post {
+                updateTile(running = stats.running, modeWire = stats.mode)
+            }
+        }
     }
 
     private fun updateTile(running: Boolean, modeWire: String) {

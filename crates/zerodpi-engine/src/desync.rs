@@ -778,7 +778,8 @@ fn handle_outbound_tcp(
         None
     };
 
-    let mut out_packets = craft_tcp_desync_sequence(
+    let yt_win_override = clamp_yt_win.filter(|&win| parsed.window > win);
+    let out_packets = craft_tcp_desync_sequence(
         raw,
         parsed,
         payload,
@@ -786,22 +787,14 @@ fn handle_outbound_tcp(
         branch,
         effective_synack_ttl,
         is_continuation_chunk,
+        yt_win_override,
     );
 
     if out_packets.is_empty() {
         stats.packets_passed += 1;
         PacketAction::Pass
     } else {
-        if let Some(win) = clamp_yt_win
-            && parsed.window > win
-        {
-            for pkt in &mut out_packets {
-                if let Some(p_parsed) = ParsedPacket::parse(pkt)
-                    && let Some(clamped) = clamp_tcp_window(pkt, &p_parsed, win)
-                {
-                    *pkt = clamped;
-                }
-            }
+        if yt_win_override.is_some() {
             stats.youtube_ws_clamped += 1;
         }
         if used_subnet_autottl {
@@ -842,16 +835,10 @@ fn segment_stream_payload(
             } else {
                 Some(parsed.tcp_flags & !TCP_PSH)
             },
+            window_override: clamp_win.filter(|&win| parsed.window > win),
             ..Default::default()
         };
-        if let Some(mut pkt) = build_tcp_packet(raw, parsed, chunk, opts) {
-            if let Some(win) = clamp_win
-                && parsed.window > win
-                && let Some(p_parsed) = ParsedPacket::parse(&pkt)
-                && let Some(clamped) = clamp_tcp_window(&pkt, &p_parsed, win)
-            {
-                pkt = clamped;
-            }
+        if let Some(pkt) = build_tcp_packet(raw, parsed, chunk, opts) {
             out.push(pkt);
         } else {
             return Vec::new();
@@ -921,6 +908,7 @@ fn match_tcp_branch(
     (MatchDecision::NoMatch, BranchKind::TcpGeneral443)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn craft_tcp_desync_sequence(
     raw: &[u8],
     parsed: &ParsedPacket,
@@ -929,10 +917,12 @@ fn craft_tcp_desync_sequence(
     branch: &CompiledBranch,
     synack_ttl: Option<u8>,
     is_continuation_chunk: bool,
+    window_override: Option<u16>,
 ) -> Vec<Vec<u8>> {
     let mut out = Vec::with_capacity(8);
     let bp = &branch.policy;
-    let fake_opts = build_fake_opts(bp, parsed, synack_ttl);
+    let mut fake_opts = build_fake_opts(bp, parsed, synack_ttl);
+    fake_opts.window_override = window_override;
 
     // Determine split strategy before emitting initial fakes so badseq repeat caps know the mode
     let has_hostfake = bp.actions.contains(&DesyncAction::Hostfakesplit);
@@ -996,22 +986,54 @@ fn craft_tcp_desync_sequence(
         fake_host_opts.seq_delta = fake_opts.seq_delta.wrapping_add(host_start as i64);
 
         if branch.fake_host_altorder {
-            push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
+            push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id, window_override);
             if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone()) {
                 out.push(p);
             }
-            push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
+            push_real_seg(
+                &mut out,
+                raw,
+                parsed,
+                seg_host,
+                host_start as i64,
+                bp.ip_id,
+                window_override,
+            );
             if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
                 out.push(p);
             }
-            push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
+            push_real_seg(
+                &mut out,
+                raw,
+                parsed,
+                seg2,
+                host_end as i64,
+                bp.ip_id,
+                window_override,
+            );
         } else {
             if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts.clone()) {
                 out.push(p);
             }
-            push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id);
-            push_real_seg(&mut out, raw, parsed, seg_host, host_start as i64, bp.ip_id);
-            push_real_seg(&mut out, raw, parsed, seg2, host_end as i64, bp.ip_id);
+            push_real_seg(&mut out, raw, parsed, seg0, 0, bp.ip_id, window_override);
+            push_real_seg(
+                &mut out,
+                raw,
+                parsed,
+                seg_host,
+                host_start as i64,
+                bp.ip_id,
+                window_override,
+            );
+            push_real_seg(
+                &mut out,
+                raw,
+                parsed,
+                seg2,
+                host_end as i64,
+                bp.ip_id,
+                window_override,
+            );
             if let Some(p) = build_tcp_packet(raw, parsed, &fake_slice, fake_host_opts) {
                 out.push(p);
             }
@@ -1084,6 +1106,7 @@ fn craft_tcp_desync_sequence(
                         let ovl_opts = TcpCraftOpts {
                             seq_delta: -(ovl_len as i64),
                             ip_id: map_ip_id(bp.ip_id, parsed.ip_id),
+                            window_override,
                             ..Default::default()
                         };
                         if let Some(p) = build_tcp_packet(raw, parsed, &overlapped, ovl_opts) {
@@ -1092,14 +1115,22 @@ fn craft_tcp_desync_sequence(
                         }
                     }
                 }
-                push_real_seg(&mut out, raw, parsed, seg_bytes, *seq_off as i64, bp.ip_id);
+                push_real_seg(
+                    &mut out,
+                    raw,
+                    parsed,
+                    seg_bytes,
+                    *seq_off as i64,
+                    bp.ip_id,
+                    window_override,
+                );
             }
             return out;
         }
     }
 
     // Emit original packet after fakes
-    push_real_seg(&mut out, raw, parsed, payload, 0, bp.ip_id);
+    push_real_seg(&mut out, raw, parsed, payload, 0, bp.ip_id, window_override);
     out
 }
 
@@ -1110,6 +1141,7 @@ fn push_real_seg(
     seg: &[u8],
     seq_delta: i64,
     ip_id_mode: Option<IpIdMode>,
+    window_override: Option<u16>,
 ) {
     if seg.is_empty() {
         return;
@@ -1117,6 +1149,7 @@ fn push_real_seg(
     let opts = TcpCraftOpts {
         seq_delta,
         ip_id: map_ip_id(ip_id_mode, parsed.ip_id),
+        window_override,
         ..Default::default()
     };
     if let Some(p) = build_tcp_packet(raw, parsed, seg, opts) {
@@ -2040,6 +2073,84 @@ mod tests {
         assert_eq!(
             process_packet(&exc_pkt, true, 130, &mut ct, &policy, &mut stats),
             PacketAction::Pass
+        );
+    }
+
+    #[test]
+    fn youtube_ws_window_clamp_preserves_badsum_on_fake() {
+        let genome = StrategyGenome {
+            id: "ytws-badsum".into(),
+            name: "YT WS + BadSum".into(),
+            branches: vec![BranchPolicy {
+                branch: BranchKind::TcpGoogle,
+                enabled: true,
+                actions: vec![
+                    DesyncAction::Fake,
+                    DesyncAction::Multisplit,
+                    DesyncAction::YoutubeWs {
+                        window: 256,
+                        scale: 0,
+                        cutoff_pkts: 3,
+                    },
+                ],
+                fooling: vec![FoolingMode::BadSum],
+                split_pos: vec![SplitPos::Abs(1)],
+                repeats: 1,
+                ..Default::default()
+            }],
+        };
+
+        let mut google_m = HostMatcher::new();
+        google_m.insert("www.youtube.com");
+        let rm = RuleMatcher {
+            include_hosts: google_m,
+            exclude_hosts: HostMatcher::new(),
+            include_ips: IpMatcher::new(),
+            exclude_ips: IpMatcher::new(),
+        };
+        let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
+
+        let mut ct = ConntrackTable::new();
+        let mut stats = DesyncStats::default();
+        let tls_ch = make_tls_ch("www.youtube.com");
+        let pkt = make_tcp_v4(
+            [192, 168, 1, 10],
+            [142, 250, 74, 14],
+            51234,
+            443,
+            100,
+            200,
+            TCP_ACK | TCP_PSH,
+            64,
+            &tls_ch,
+        );
+
+        let PacketAction::Replace(mut emitted) =
+            process_packet(&pkt, true, 100, &mut ct, &policy, &mut stats)
+        else {
+            panic!("expected Replace");
+        };
+        assert!(emitted.len() >= 2);
+        assert_eq!(stats.youtube_ws_clamped, 1);
+
+        // First emitted packet is the BadSum fake: it must have clamped window AND invalid TCP checksum.
+        let fake_pkt = &mut emitted[0];
+        let parsed_fake = ParsedPacket::parse(fake_pkt).unwrap();
+        assert_eq!(parsed_fake.window, 256);
+
+        let actual_sum = u16::from_be_bytes([
+            fake_pkt[parsed_fake.l4_offset + 16],
+            fake_pkt[parsed_fake.l4_offset + 17],
+        ]);
+        let mut valid_copy = fake_pkt.clone();
+        recalc_tcp_checksum(&mut valid_copy);
+        let valid_sum = u16::from_be_bytes([
+            valid_copy[parsed_fake.l4_offset + 16],
+            valid_copy[parsed_fake.l4_offset + 17],
+        ]);
+        assert_ne!(
+            actual_sum, valid_sum,
+            "YoutubeWs window clamp must not repair BadSum checksum"
         );
     }
 }

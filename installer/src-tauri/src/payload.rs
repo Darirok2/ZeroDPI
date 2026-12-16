@@ -1,5 +1,5 @@
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -32,7 +32,24 @@ pub fn validate_relative_path(rel: &str) -> Result<(), String> {
     }
 
     for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
+        if seg.is_empty()
+            || seg.ends_with(['.', ' '])
+            || seg.contains(['<', '>', '"', '|', '?', '*'])
+            || device
+        {
             return Err(format!("Небезопасный сегмент пути в пакете: {rel}"));
         }
     }
@@ -94,28 +111,63 @@ pub fn files_have_same_sha256(a: &Path, b: &Path) -> bool {
     matches!((file_sha256(a), file_sha256(b)), (Some(ha), Some(hb)) if ha == hb)
 }
 
+pub fn path_is_contained(path: &Path, root: &Path) -> bool {
+    path_starts_with_platform(path, root)
+}
+
+fn path_starts_with_platform(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p_norm = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let r_norm = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if p_norm == r_norm {
+            return true;
+        }
+        p_norm
+            .strip_prefix(&r_norm)
+            .is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
 /// Atomically writes `bytes` into `dest_dir / rel_path` creating validated subdirectories if needed.
 pub fn atomic_write_relative(dest_dir: &Path, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
     validate_relative_path(rel_path)?;
-    let target = rel_path
-        .split('/')
-        .fold(dest_dir.to_path_buf(), |acc, seg| acc.join(seg));
-    let parent = target
-        .parent()
-        .ok_or_else(|| format!("Некорректная родительская папка для {rel_path}"))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
-
-    let canonical_dest = fs::canonicalize(dest_dir)
-        .map_err(|e| format!("Ошибка доступа к {}: {e}", dest_dir.display()))?;
-    let canonical_parent = fs::canonicalize(parent)
-        .map_err(|e| format!("Ошибка доступа к {}: {e}", parent.display()))?;
-    if !canonical_parent.starts_with(&canonical_dest) {
-        return Err(format!(
-            "Выход за пределы целевой папки запрещён: {rel_path}"
-        ));
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let root = fs::canonicalize(dest_dir).map_err(|e| e.to_string())?;
+    let mut canonical_parent = root.clone();
+    let mut parts = rel_path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        let next = canonical_parent.join(part);
+        if let Err(e) = fs::create_dir(&next)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.to_string());
+        }
+        let meta = fs::symlink_metadata(&next).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("Недопустимая ссылка в пути {rel_path}"));
+        }
+        let resolved = fs::canonicalize(&next).map_err(|e| e.to_string())?;
+        if !path_starts_with_platform(&resolved, &root) {
+            return Err(format!("Недопустимая ссылка в пути {rel_path}"));
+        }
+        canonical_parent = resolved;
     }
-
+    let target = Path::new(rel_path);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -126,7 +178,7 @@ pub fn atomic_write_relative(dest_dir: &Path, rel_path: &str, bytes: &[u8]) -> R
     let canonical_target = canonical_parent.join(file_name);
 
     {
-        let mut f = File::create(&tmp_path).map_err(|e| {
+        let mut f = File::create_new(&tmp_path).map_err(|e| {
             format!(
                 "Не удалось создать временный файл {}: {e}",
                 tmp_path.display()
@@ -273,6 +325,89 @@ pub fn peek_file_count(payload: &[u8]) -> Result<u32, String> {
     Ok(count)
 }
 
+pub struct VerifiedPayloadEntry {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub sha256: [u8; 32],
+}
+
+/// Iterates and SHA-256 verifies all entries in a `ZDPAK1` payload, invoking `on_entry`
+/// for each verified entry without duplicating decompression or validation logic.
+fn visit_verified_entries<F>(payload: &[u8], mut on_entry: F) -> Result<usize, String>
+where
+    F: FnMut(usize, usize, String, &[u8], Vec<u8>) -> Result<(), String>,
+{
+    let count = peek_file_count(payload)? as usize;
+    let mut cursor = 12usize;
+
+    for idx in 0..count {
+        let name_len = read_u16(payload, &mut cursor)? as usize;
+        let name_bytes = read_slice(payload, &mut cursor, name_len)?;
+        let rel = std::str::from_utf8(name_bytes)
+            .map_err(|_| "Некорректная UTF-8 кодировка пути в пакете".to_string())?
+            .to_string();
+        validate_relative_path(&rel)?;
+
+        let expected_sha = read_slice(payload, &mut cursor, 32)?;
+        let raw_size = read_u64(payload, &mut cursor)?;
+        let gz_size = read_u64(payload, &mut cursor)?;
+        if raw_size > MAX_SINGLE_FILE_BYTES || gz_size > MAX_SINGLE_FILE_BYTES {
+            return Err(format!("Файл {rel} превышает безопасный лимит размера"));
+        }
+
+        let gz_bytes = read_slice(payload, &mut cursor, gz_size as usize)?;
+        if idx + 1 == count && cursor != payload.len() {
+            return Err("Лишние данные в конце пакета".into());
+        }
+
+        let mut decoder = GzDecoder::new(gz_bytes);
+        let mut raw = Vec::new();
+        let mut limited = decoder.by_ref().take(raw_size + 1);
+        limited
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Ошибка распаковки {rel}: {e}"))?;
+
+        if raw.len() as u64 != raw_size || !decoder.into_inner().is_empty() {
+            return Err(format!(
+                "Размер распакованного файла {rel} не совпадает с заголовком"
+            ));
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        let actual_sha = hasher.finalize();
+        if actual_sha.as_slice() != expected_sha {
+            return Err(format!("Нарушена целостность SHA-256 для файла {rel}"));
+        }
+
+        on_entry(idx, count, rel, expected_sha, raw)?;
+    }
+
+    Ok(count)
+}
+
+/// Extracts and SHA-256 verifies only entries matching `wanted` (case-insensitive) in memory.
+pub fn extract_verified_entries(
+    payload: &[u8],
+    wanted: &[&str],
+) -> Result<Vec<VerifiedPayloadEntry>, String> {
+    let mut out = Vec::new();
+    visit_verified_entries(payload, |_, _, rel, expected_sha, raw| {
+        if wanted.iter().any(|w| w.eq_ignore_ascii_case(&rel)) {
+            let sha256: [u8; 32] = expected_sha
+                .try_into()
+                .map_err(|_| "Некорректная длина SHA-256".to_string())?;
+            out.push(VerifiedPayloadEntry {
+                name: rel,
+                bytes: raw,
+                sha256,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// Unpacks and verifies all files from a `ZDPAK1` payload into `dest_dir`, skipping overwrite
 /// for any existing path listed in `preserve_if_exists` (e.g. `config.yaml`).
 pub fn unpack_and_verify<F>(
@@ -294,46 +429,10 @@ where
     let canonical_dest = fs::canonicalize(dest_dir)
         .map_err(|e| format!("Ошибка доступа к папке {}: {e}", dest_dir.display()))?;
 
-    let mut cursor = 12usize;
     let mut unpacked = Vec::with_capacity(count);
-
-    for idx in 0..count {
-        let name_len = read_u16(payload, &mut cursor)? as usize;
-        let name_bytes = read_slice(payload, &mut cursor, name_len)?;
-        let rel = std::str::from_utf8(name_bytes)
-            .map_err(|_| "Некорректная UTF-8 кодировка пути в пакете".to_string())?
-            .to_string();
-        validate_relative_path(&rel)?;
-
-        let expected_sha = read_slice(payload, &mut cursor, 32)?;
-        let raw_size = read_u64(payload, &mut cursor)?;
-        let gz_size = read_u64(payload, &mut cursor)?;
-        if raw_size > MAX_SINGLE_FILE_BYTES || gz_size > MAX_SINGLE_FILE_BYTES {
-            return Err(format!("Файл {rel} превышает безопасный лимит размера"));
-        }
-
-        let gz_bytes = read_slice(payload, &mut cursor, gz_size as usize)?;
-        on_progress(idx, count, &rel);
-
-        let mut decoder = GzDecoder::new(gz_bytes);
-        let mut raw = Vec::with_capacity(raw_size as usize);
-        let mut limited = decoder.by_ref().take(MAX_SINGLE_FILE_BYTES + 1);
-        limited
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("Ошибка распаковки {rel}: {e}"))?;
-
-        if raw.len() as u64 != raw_size {
-            return Err(format!(
-                "Размер распакованного файла {rel} не совпадает с заголовком"
-            ));
-        }
-
-        let mut hasher = Sha256::new();
-        hasher.update(&raw);
-        let actual_sha = hasher.finalize();
-        if actual_sha.as_slice() != expected_sha {
-            return Err(format!("Нарушена целостность SHA-256 для файла {rel}"));
-        }
+    visit_verified_entries(payload, |idx, total, rel, expected_sha, raw| {
+        on_progress(idx, total, &rel);
+        let raw_size = raw.len() as u64;
 
         let target_path = rel
             .split('/')
@@ -346,7 +445,7 @@ where
             && target_path
                 .parent()
                 .and_then(|p| fs::canonicalize(p).ok())
-                .is_some_and(|cp| cp.starts_with(&canonical_dest))
+                .is_some_and(|cp| path_is_contained(&cp, &canonical_dest))
             && file_matches_sha256(&target_path, expected_sha);
 
         if !should_preserve && !already_identical {
@@ -357,7 +456,8 @@ where
             name: rel,
             size_bytes: raw_size,
         });
-    }
+        Ok(())
+    })?;
 
     Ok(unpacked)
 }
@@ -444,6 +544,9 @@ mod tests {
             b"user-custom-config"
         );
 
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(unpack_and_verify(&extra, &dst, &[], |_, _, _| {}).is_err());
         let mut corrupted = bytes.clone();
         let last = corrupted.len() - 3;
         corrupted[last] ^= 0xFF;
@@ -454,6 +557,17 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal_and_unsafe_paths() {
+        for path in [
+            "bin/NUL.txt",
+            "aux",
+            "Com1.exe",
+            "LPT²",
+            "file.",
+            "dir /x",
+            "bad?",
+        ] {
+            assert!(validate_relative_path(path).is_err(), "{path}");
+        }
         assert!(validate_relative_path("").is_err());
         assert!(validate_relative_path("../evil.exe").is_err());
         assert!(validate_relative_path("bin/../evil.exe").is_err());

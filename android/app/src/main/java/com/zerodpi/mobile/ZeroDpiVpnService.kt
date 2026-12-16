@@ -56,6 +56,16 @@ class ZeroDpiVpnService : VpnService() {
         executor.execute {
             if (sessionGen.get() != gen) return@execute
 
+            if (!NativeBridge.isLoaded) {
+                Log.e(TAG, "NativeBridge is not loaded; aborting Mode B TUN start")
+                mainHandler.post {
+                    if (sessionGen.get() == gen) {
+                        stopForegroundAndSelf()
+                    }
+                }
+                return@execute
+            }
+
             runCatching { NativeBridge.stop() }
             vpnStartedNative.set(false)
 
@@ -91,6 +101,12 @@ class ZeroDpiVpnService : VpnService() {
                     }
                     return@execute
                 }
+
+            if (sessionGen.get() != gen) {
+                Log.i(TAG, "Mode B TUN start superseded by newer session; stopping")
+                runCatching { NativeBridge.stop() }
+                return@execute
+            }
 
             if (!res.optBoolean("ok", false)) {
                 Log.e(TAG, "Mode B TUN failed to start: ${res.optString("error")}")
@@ -167,7 +183,8 @@ class ZeroDpiVpnService : VpnService() {
 
     private fun stopVpnService(stopNative: Boolean) {
         val gen = sessionGen.incrementAndGet()
-        val shouldStopNative = stopNative && vpnStartedNative.getAndSet(false)
+        val wasStarted = vpnStartedNative.getAndSet(false)
+        val shouldStopNative = stopNative && wasStarted
         if (shouldStopNative && !executor.isShutdown) {
             executor.execute {
                 runCatching { NativeBridge.stop() }

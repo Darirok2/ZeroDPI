@@ -7,15 +7,16 @@
 //! - `ss://` (legacy base64, SIP002 base64url, and URL-encoded `method:password`)
 //! - WireGuard INI (`[Interface]` / `[Peer]`) and `wg://` / `wireguard://` URIs
 //! - Upstream proxy URIs (`socks5://[user:pass@]host:port`, `http://[user:pass@]host:port`)
-//! - HTTPS subscription URLs (`https://sub.example.com/...`) & Base64 / URI-list / sing-box JSON bodies
+//! - HTTPS subscription URLs (`https://sub.example.com/...`) & Base64 / URI-list / sing-box JSON / Xray-core JSON bodies
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zerodpi_core::https_fetch::{
-    HttpsFetchOptions, build_subscription_hwid_headers, fetch_https_text_ssrf_safe,
-    validate_https_url,
+    HttpsFetchOptions, MAX_SUBSCRIPTION_BYTES, build_subscription_hwid_headers,
+    fetch_https_text_ssrf_safe, validate_https_url,
 };
 
 use crate::RouterError;
@@ -984,6 +985,8 @@ pub async fn resolve_subscription_url(url: &str) -> Result<ResolvedSubscription,
     let sub = VpnSubscriptionConfig::parse(url)?;
     let opts = HttpsFetchOptions {
         user_agent: "Happ/2.4.0".to_string(),
+        timeout: Duration::from_secs(20),
+        max_bytes: MAX_SUBSCRIPTION_BYTES,
         extra_headers: build_subscription_hwid_headers(),
         ..HttpsFetchOptions::default()
     };
@@ -1005,7 +1008,7 @@ pub async fn resolve_subscription_url(url: &str) -> Result<ResolvedSubscription,
 }
 
 /// Parses a VPN subscription body in plaintext URI list, Base64/Base64URL-encoded list,
-/// or `sing-box` JSON `outbounds` format.
+/// `sing-box` JSON `outbounds` format, or Xray-core JSON config/array format.
 pub fn parse_subscription_body(
     body: &str,
 ) -> Result<Vec<(SubscriptionNode, PersonalVpnProfile)>, RouterError> {
@@ -1022,6 +1025,10 @@ pub fn parse_subscription_body(
         let json_nodes = parse_singbox_subscription_json(&val);
         if !json_nodes.is_empty() {
             return Ok(json_nodes);
+        }
+        let xray_nodes = parse_xray_subscription_json(&val);
+        if !xray_nodes.is_empty() {
+            return Ok(xray_nodes);
         }
     }
 
@@ -1091,6 +1098,32 @@ fn parse_uri_lines(text: &str) -> Vec<(SubscriptionNode, PersonalVpnProfile)> {
 }
 
 fn parse_singbox_subscription_json(val: &Value) -> Vec<(SubscriptionNode, PersonalVpnProfile)> {
+    if let Some(arr) = val.as_array()
+        && arr
+            .first()
+            .is_some_and(|item| item.get("outbounds").and_then(Value::as_array).is_some())
+    {
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(obs) = item.get("outbounds").and_then(Value::as_array) else {
+                continue;
+            };
+            let item_remark = item
+                .get("remarks")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some((mut node, profile)) = parse_singbox_outbounds_list(obs).into_iter().next()
+            {
+                if let Some(r) = item_remark {
+                    node.name = r.to_string();
+                }
+                out.push((node, profile));
+            }
+        }
+        return out;
+    }
+
     let arr = val
         .get("outbounds")
         .and_then(Value::as_array)
@@ -1098,6 +1131,10 @@ fn parse_singbox_subscription_json(val: &Value) -> Vec<(SubscriptionNode, Person
     let Some(items) = arr else {
         return Vec::new();
     };
+    parse_singbox_outbounds_list(items)
+}
+
+fn parse_singbox_outbounds_list(items: &[Value]) -> Vec<(SubscriptionNode, PersonalVpnProfile)> {
     let mut nodes = Vec::new();
     for ob in items {
         let Some(kind) = ob.get("type").and_then(Value::as_str) else {
@@ -1137,6 +1174,386 @@ fn parse_singbox_subscription_json(val: &Value) -> Vec<(SubscriptionNode, Person
         }
     }
     nodes
+}
+
+fn parse_xray_subscription_json(val: &Value) -> Vec<(SubscriptionNode, PersonalVpnProfile)> {
+    if let Some(arr) = val.as_array() {
+        let mut nodes = Vec::new();
+        for item in arr {
+            if let Some(obs) = item.get("outbounds").and_then(Value::as_array) {
+                let remarks = non_empty_str(item.get("remarks"));
+                for ob in obs {
+                    if let Some(entry) = xray_outbound_to_node(ob, remarks, true) {
+                        nodes.push(entry);
+                        break;
+                    }
+                }
+            } else if item.get("protocol").is_some()
+                && let Some(entry) = xray_outbound_to_node(item, None, false)
+            {
+                nodes.push(entry);
+            }
+        }
+        return nodes;
+    }
+
+    if let Some(obs) = val.get("outbounds").and_then(Value::as_array) {
+        let remarks = non_empty_str(val.get("remarks"));
+        let mut candidates: Vec<(Option<String>, SubscriptionNode, PersonalVpnProfile)> =
+            Vec::new();
+        for ob in obs {
+            let tag = non_empty_str(ob.get("tag")).map(ToString::to_string);
+            if let Some((node, profile)) = xray_outbound_to_node(ob, remarks, false) {
+                candidates.push((tag, node, profile));
+            }
+        }
+        let single_with_generic_tag = candidates.len() == 1
+            && candidates[0]
+                .0
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case("proxy"));
+        return candidates
+            .into_iter()
+            .map(|(_, mut node, profile)| {
+                if single_with_generic_tag && let Some(r) = remarks {
+                    node.name = r.to_string();
+                }
+                (node, profile)
+            })
+            .collect();
+    }
+
+    Vec::new()
+}
+
+fn xray_outbound_to_node(
+    ob: &Value,
+    remarks: Option<&str>,
+    prefer_remarks: bool,
+) -> Option<(SubscriptionNode, PersonalVpnProfile)> {
+    let proto = non_empty_str(ob.get("protocol"))?.to_ascii_lowercase();
+    if matches!(proto.as_str(), "freedom" | "blackhole" | "dns" | "loopback") {
+        return None;
+    }
+    let tag = non_empty_str(ob.get("tag")).filter(|t| !t.eq_ignore_ascii_case("proxy"));
+    let display_remark = if prefer_remarks {
+        remarks.or(tag)
+    } else {
+        tag.or(remarks)
+    };
+    let uri = xray_outbound_to_uri(ob, display_remark)?;
+    let profile = PersonalVpnProfile::parse(&uri).ok()?;
+    let name = display_remark
+        .map(ToString::to_string)
+        .or_else(|| profile.remark().map(ToString::to_string))
+        .unwrap_or_else(|| {
+            let (h, p) = profile.endpoint();
+            format!("{} {}:{p}", profile.protocol_name(), format_host(h))
+        });
+    Some((
+        SubscriptionNode {
+            name,
+            protocol: profile.protocol_name().to_string(),
+            summary: profile.redacted_summary(),
+            uri,
+        },
+        profile,
+    ))
+}
+
+fn xray_outbound_to_uri(ob: &Value, fallback_remark: Option<&str>) -> Option<String> {
+    let proto = non_empty_str(ob.get("protocol"))?.to_ascii_lowercase();
+    let settings = ob.get("settings")?;
+    let mut uri = String::new();
+    let mut params: Vec<(&'static str, String)> = Vec::new();
+
+    match proto.as_str() {
+        "vless" => {
+            let vnext = settings
+                .get("vnext")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let server = non_empty_str(vnext.get("address"))?;
+            let port = json_port(vnext.get("port"))?;
+            let user = vnext
+                .get("users")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let uuid = non_empty_str(user.get("id"))?;
+            let _ = write!(&mut uri, "vless://{uuid}@{}:{port}", format_host(server));
+            if let Some(enc) = non_empty_str(user.get("encryption")) {
+                params.push(("encryption", enc.to_string()));
+            }
+            if let Some(flow) = non_empty_str(user.get("flow")) {
+                params.push(("flow", flow.to_string()));
+            }
+            append_xray_stream_params(ob, &mut params);
+        }
+        "trojan" => {
+            let srv = settings
+                .get("servers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let server = non_empty_str(srv.get("address"))?;
+            let port = json_port(srv.get("port"))?;
+            let pw = percent_encode(non_empty_str(srv.get("password"))?);
+            let _ = write!(&mut uri, "trojan://{pw}@{}:{port}", format_host(server));
+            append_xray_stream_params(ob, &mut params);
+        }
+        "shadowsocks" => {
+            let srv = settings
+                .get("servers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let server = non_empty_str(srv.get("address"))?;
+            let port = json_port(srv.get("port"))?;
+            let method = percent_encode(non_empty_str(srv.get("method"))?);
+            let pw = percent_encode(non_empty_str(srv.get("password"))?);
+            let _ = write!(
+                &mut uri,
+                "ss://{method}:{pw}@{}:{port}",
+                format_host(server)
+            );
+        }
+        "wireguard" => {
+            let priv_k = non_empty_str(settings.get("secretKey"))?;
+            let peer = settings
+                .get("peers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let endpoint = non_empty_str(peer.get("endpoint"))?;
+            let pub_k = non_empty_str(peer.get("publicKey"))?;
+            let _ = write!(&mut uri, "wg://{endpoint}");
+            params.push(("private_key", priv_k.to_string()));
+            params.push(("public_key", pub_k.to_string()));
+            if let Some(psk) = non_empty_str(peer.get("preSharedKey")) {
+                params.push(("preshared_key", psk.to_string()));
+            }
+            if let Some(addrs) = settings.get("address").and_then(Value::as_array) {
+                let csv: Vec<&str> = addrs
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !csv.is_empty() {
+                    params.push(("address", csv.join(",")));
+                }
+            }
+            if let Some(mtu) = settings.get("mtu").and_then(Value::as_u64) {
+                params.push(("mtu", mtu.to_string()));
+            }
+        }
+        "socks" | "http" => {
+            let srv = settings
+                .get("servers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())?;
+            let server = non_empty_str(srv.get("address"))?;
+            let port = json_port(srv.get("port"))?;
+            let scheme = if proto == "socks" { "socks5" } else { "http" };
+            let _ = write!(&mut uri, "{scheme}://");
+            if let Some(user) = srv
+                .get("users")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                && let Some(u) = non_empty_str(user.get("user"))
+            {
+                let p = non_empty_str(user.get("pass")).unwrap_or("");
+                let _ = write!(&mut uri, "{}:{}@", percent_encode(u), percent_encode(p));
+            }
+            let _ = write!(&mut uri, "{}:{port}", format_host(server));
+        }
+        _ => return None,
+    }
+
+    append_uri_query_and_remark(&mut uri, &params, fallback_remark);
+    Some(uri)
+}
+
+fn append_xray_stream_params(ob: &Value, params: &mut Vec<(&'static str, String)>) {
+    let Some(ss) = ob.get("streamSettings") else {
+        return;
+    };
+    if let Some(raw_net) = non_empty_str(ss.get("network")) {
+        let net = if raw_net.eq_ignore_ascii_case("raw") {
+            "tcp"
+        } else {
+            raw_net
+        };
+        params.push(("type", net.to_string()));
+        match net.to_ascii_lowercase().as_str() {
+            "ws" => {
+                if let Some(ws) = ss.get("wsSettings") {
+                    if let Some(p) = non_empty_str(ws.get("path")) {
+                        params.push(("path", p.to_string()));
+                    }
+                    if let Some(h) = non_empty_str(
+                        ws.get("headers")
+                            .and_then(|hdr| hdr.get("Host").or_else(|| hdr.get("host")))
+                            .or_else(|| ws.get("host")),
+                    ) {
+                        params.push(("host", h.to_string()));
+                    }
+                }
+            }
+            "grpc" => {
+                if let Some(grpc) = ss.get("grpcSettings")
+                    && let Some(sn) = non_empty_str(grpc.get("serviceName"))
+                {
+                    params.push(("serviceName", sn.to_string()));
+                }
+            }
+            "httpupgrade" => {
+                if let Some(hu) = ss.get("httpupgradeSettings") {
+                    if let Some(p) = non_empty_str(hu.get("path")) {
+                        params.push(("path", p.to_string()));
+                    }
+                    if let Some(h) = non_empty_str(hu.get("host")) {
+                        params.push(("host", h.to_string()));
+                    }
+                }
+            }
+            "xhttp" | "splithttp" => {
+                if let Some(xh) = ss
+                    .get("xhttpSettings")
+                    .or_else(|| ss.get("splithttpSettings"))
+                {
+                    if let Some(p) = non_empty_str(xh.get("path")) {
+                        params.push(("path", p.to_string()));
+                    }
+                    if let Some(h) = non_empty_str(xh.get("host")) {
+                        params.push(("host", h.to_string()));
+                    }
+                    if let Some(m) = non_empty_str(xh.get("mode")) {
+                        params.push(("mode", m.to_string()));
+                    }
+                }
+            }
+            "tcp" => {
+                if let Some(req) = ss
+                    .get("tcpSettings")
+                    .and_then(|t| t.get("header"))
+                    .and_then(|h| h.get("request"))
+                {
+                    if let Some(p) = req
+                        .get("path")
+                        .and_then(Value::as_array)
+                        .and_then(|a| non_empty_str(a.first()))
+                    {
+                        params.push(("path", p.to_string()));
+                    }
+                    if let Some(h) = req
+                        .get("headers")
+                        .and_then(|hdr| hdr.get("Host").or_else(|| hdr.get("host")))
+                        .and_then(Value::as_array)
+                        .and_then(|a| non_empty_str(a.first()))
+                    {
+                        params.push(("host", h.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(sec) = non_empty_str(ss.get("security")) {
+        match sec.to_ascii_lowercase().as_str() {
+            "tls" => {
+                params.push(("security", "tls".to_string()));
+                if let Some(tls) = ss.get("tlsSettings") {
+                    if let Some(sni) = non_empty_str(tls.get("serverName")).or_else(|| {
+                        tls.get("serverNames")
+                            .and_then(Value::as_array)
+                            .and_then(|a| non_empty_str(a.first()))
+                    }) {
+                        params.push(("sni", sni.to_string()));
+                    }
+                    if let Some(fp) = non_empty_str(tls.get("fingerprint")) {
+                        params.push(("fp", fp.to_string()));
+                    }
+                    if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+                        let vals: Vec<&str> = alpn
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !vals.is_empty() {
+                            params.push(("alpn", vals.join(",")));
+                        }
+                    }
+                    if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+                        params.push(("allowInsecure", "1".to_string()));
+                    }
+                    if let Some(pcs) = non_empty_str(tls.get("pinnedPeerCertSha256")) {
+                        params.push(("pcs", pcs.to_string()));
+                    }
+                }
+            }
+            "reality" => {
+                params.push(("security", "reality".to_string()));
+                if let Some(r) = ss.get("realitySettings") {
+                    if let Some(sni) = non_empty_str(r.get("serverName")).or_else(|| {
+                        r.get("serverNames")
+                            .and_then(Value::as_array)
+                            .and_then(|a| non_empty_str(a.first()))
+                    }) {
+                        params.push(("sni", sni.to_string()));
+                    }
+                    if let Some(pbk) = non_empty_str(r.get("publicKey")) {
+                        params.push(("pbk", pbk.to_string()));
+                    }
+                    if let Some(sid) = non_empty_str(r.get("shortId")) {
+                        params.push(("sid", sid.to_string()));
+                    }
+                    if let Some(fp) = non_empty_str(r.get("fingerprint")) {
+                        params.push(("fp", fp.to_string()));
+                    }
+                    if let Some(spx) = non_empty_str(r.get("spiderX")) {
+                        params.push(("spx", spx.to_string()));
+                    }
+                }
+            }
+            "none" => {
+                params.push(("security", "none".to_string()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn json_port(v: Option<&Value>) -> Option<u16> {
+    let val = v?;
+    let port = if let Some(n) = val.as_u64() {
+        u16::try_from(n).ok()?
+    } else {
+        let s = val.as_str()?;
+        s.trim().parse::<u16>().ok()?
+    };
+    if port == 0 { None } else { Some(port) }
+}
+
+fn append_uri_query_and_remark(uri: &mut String, params: &[(&str, String)], remark: Option<&str>) {
+    if !params.is_empty() {
+        uri.push('?');
+        for (i, (k, v)) in params.iter().enumerate() {
+            if i > 0 {
+                uri.push('&');
+            }
+            let _ = write!(uri, "{k}={}", percent_encode(v));
+        }
+    }
+    if let Some(r) = remark.map(str::trim).filter(|s| !s.is_empty()) {
+        uri.push('#');
+        uri.push_str(&percent_encode(r));
+    }
 }
 
 fn singbox_outbound_to_uri(ob: &Value) -> Option<String> {

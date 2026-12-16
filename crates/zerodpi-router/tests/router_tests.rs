@@ -977,6 +977,199 @@ fn parses_subscription_bodies_plaintext_base64_and_singbox_json() {
     assert!(!json_nodes[1].0.summary.contains("secret"));
 }
 
+#[test]
+fn parses_xray_json_array_and_single_config_subscriptions() {
+    use zerodpi_router::parse_subscription_body;
+
+    let uuid = "3e5ac0ea-ced7-4212-bc7a-3ad14c275e88";
+    let xray_array = serde_json::json!([
+        {
+            "remarks": "▶️ YouTube без рекламы | Авто",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "192.0.2.10",
+                            "port": 443,
+                            "users": [{
+                                "id": uuid,
+                                "encryption": "mlkem768x25519plus.native.0rtt.TEST",
+                                "flow": "xtls-rprx-vision"
+                            }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "serverName": "cdn.example.com",
+                            "fingerprint": "firefox",
+                            "alpn": ["h2", "http/1.1"],
+                            "pinnedPeerCertSha256": "0123456789ABCDEF"
+                        }
+                    }
+                },
+                {
+                    "tag": "proxy-2",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "203.0.113.20",
+                            "port": 443,
+                            "users": [{ "id": uuid, "encryption": "none", "flow": "" }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "grpc",
+                        "grpcSettings": { "serviceName": "grpc-svc-a" },
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "edge.example.com",
+                            "publicKey": "PUBKEY123",
+                            "shortId": "abcd",
+                            "fingerprint": "firefox"
+                        }
+                    }
+                },
+                { "tag": "direct", "protocol": "freedom" },
+                { "tag": "BLOCK", "protocol": "blackhole" },
+                { "tag": "dns-out", "protocol": "dns" }
+            ]
+        },
+        {
+            "remarks": "🇩🇪 Reality gRPC",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "203.0.113.20",
+                            "port": "443",
+                            "users": [{ "id": uuid, "encryption": "none" }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "grpc",
+                        "grpcSettings": { "serviceName": "grpc-svc-b" },
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "edge.example.com",
+                            "publicKey": "REALITY_PUB",
+                            "shortId": "12ab",
+                            "fingerprint": "firefox"
+                        }
+                    }
+                }
+            ]
+        },
+        {
+            "remarks": "Plain TCP None",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "198.51.100.10",
+                            "port": 8080,
+                            "users": [{ "id": uuid, "encryption": "none" }]
+                        }]
+                    },
+                    "streamSettings": { "network": "raw", "security": "none" }
+                }
+            ]
+        }
+    ])
+    .to_string();
+
+    let nodes = parse_subscription_body(&xray_array).expect("xray JSON array subscription");
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].0.name, "▶️ YouTube без рекламы | Авто");
+    assert_eq!(nodes[0].0.protocol, "vless");
+    assert!(!nodes[0].0.summary.contains(uuid));
+    assert_eq!(nodes[1].0.name, "🇩🇪 Reality gRPC");
+    assert_eq!(nodes[2].0.name, "Plain TCP None");
+
+    let mut vpn_hosts = HashSet::new();
+    vpn_hosts.insert("youtube.com".into());
+    let policy = RouterPolicyConfig {
+        tg_ws_socks_addr: None,
+        upstream_vpn_proxy: None,
+        vpn_hosts,
+        whitelist_suspected: false,
+        whitelist_warning: None,
+        extra_direct_suffixes: vec![],
+        dpi_bypass_hints: HashSet::new(),
+    };
+    for (node, profile) in &nodes {
+        let reparsed = PersonalVpnProfile::parse(&node.uri).expect("node URI must re-parse");
+        assert_eq!(&reparsed, profile);
+        let exported = export_singbox_hybrid_json(&policy, Some(profile))
+            .expect("sing-box hybrid export must succeed");
+        assert!(exported.contains("\"type\": \"vless\""));
+    }
+
+    let xray_single = serde_json::json!({
+        "remarks": "Single Xray Config",
+        "outbounds": [
+            { "tag": "direct", "protocol": "freedom" },
+            {
+                "tag": "NL VLESS",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "nl.example.com",
+                        "port": 443,
+                        "users": [{ "id": uuid, "flow": "xtls-rprx-vision" }]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "ws",
+                    "wsSettings": { "path": "/ws", "headers": { "Host": "cdn.nl.example.com" } },
+                    "security": "tls",
+                    "tlsSettings": { "serverName": "nl.example.com" }
+                }
+            },
+            {
+                "tag": "DE Trojan",
+                "protocol": "trojan",
+                "settings": {
+                    "servers": [{ "address": "de.example.com", "port": 443, "password": "tr-pw" }]
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "tls",
+                    "tlsSettings": { "serverName": "de.example.com" }
+                }
+            },
+            {
+                "tag": "FI SS",
+                "protocol": "shadowsocks",
+                "settings": {
+                    "servers": [{
+                        "address": "fi.example.com",
+                        "port": 8388,
+                        "method": "chacha20-ietf-poly1305",
+                        "password": "ss-pw"
+                    }]
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    let single_nodes = parse_subscription_body(&xray_single).expect("single Xray config");
+    assert_eq!(single_nodes.len(), 3);
+    assert_eq!(single_nodes[0].0.name, "NL VLESS");
+    assert_eq!(single_nodes[1].0.name, "DE Trojan");
+    assert_eq!(single_nodes[2].0.name, "FI SS");
+    assert!(!single_nodes[1].0.summary.contains("tr-pw"));
+    assert!(!single_nodes[2].0.summary.contains("ss-pw"));
+}
+
 fn encode_b64_url_unpadded(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();

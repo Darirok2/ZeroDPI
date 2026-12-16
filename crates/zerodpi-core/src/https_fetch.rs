@@ -17,6 +17,8 @@ use tokio_rustls::TlsConnector;
 const DEFAULT_USER_AGENT: &str = "Happ/1.0";
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_BYTES: usize = 1_048_576;
+/// Maximum allowed subscription payload size (16 MiB) for large Xray/Happ profiles.
+pub const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS: usize = 3;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 
@@ -345,12 +347,6 @@ fn build_tls_connector(alpn_http11: bool) -> Result<TlsConnector, String> {
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
-fn shared_tls_connector() -> Result<&'static TlsConnector> {
-    static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
-    let res = CONNECTOR.get_or_init(|| build_tls_connector(false));
-    res.as_ref().map_err(|e| anyhow!("TLS setup error: {e}"))
-}
-
 fn shared_http11_tls_connector() -> Result<&'static TlsConnector> {
     static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
     let res = CONNECTOR.get_or_init(|| build_tls_connector(true));
@@ -398,7 +394,7 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
             .with_context(|| format!("TCP connect failed for {host} ({target_addr})"))?;
         let _ = tcp.set_nodelay(true);
 
-        let connector = shared_tls_connector()?;
+        let connector = shared_http11_tls_connector()?;
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("invalid TLS SNI host '{host}'"))?;
         let mut tls = connector
@@ -434,9 +430,18 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
         tls.flush().await?;
 
         let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let max_total = opts.max_bytes.saturating_add(MAX_HEADER_BYTES);
+        let mut chunk = [0u8; 16384];
+        let max_total = opts
+            .max_bytes
+            .saturating_add(MAX_HEADER_BYTES)
+            .saturating_add(64 * 1024);
+        let mut parsed_state: Option<(usize, ParsedHeaders)> = None;
         loop {
+            if let Some((hdr_end, ref hdrs)) = parsed_state
+                && http_response_body_complete(&raw[hdr_end..], hdrs)
+            {
+                break;
+            }
             let n = tls.read(&mut chunk).await?;
             if n == 0 {
                 break;
@@ -445,17 +450,41 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
                 bail!("subscription response exceeded {} bytes", opts.max_bytes);
             }
             raw.extend_from_slice(&chunk[..n]);
+            if parsed_state.is_none()
+                && let Some(hdr_end) = find_double_crlf(&raw)
+            {
+                if hdr_end > MAX_HEADER_BYTES {
+                    bail!("HTTP response headers exceeded 32 KiB limit");
+                }
+                let header_text = std::str::from_utf8(&raw[..hdr_end - 4])
+                    .context("HTTP response headers are not valid UTF-8")?;
+                let parsed = parse_http_headers(header_text)?;
+                if !parsed.is_chunked
+                    && let Some(cl) = parsed.content_length
+                    && cl > opts.max_bytes
+                {
+                    bail!("subscription response exceeded {} bytes", opts.max_bytes);
+                }
+                parsed_state = Some((hdr_end, parsed));
+            } else if parsed_state.is_none() && raw.len() > MAX_HEADER_BYTES {
+                bail!("HTTP response headers exceeded 32 KiB limit");
+            }
         }
 
-        let header_end = find_double_crlf(&raw)
-            .ok_or_else(|| anyhow!("malformed HTTP response (missing header terminator)"))?;
-        if header_end > MAX_HEADER_BYTES {
-            bail!("HTTP response headers exceeded 32 KiB limit");
-        }
-
-        let header_text = std::str::from_utf8(&raw[..header_end - 4])
-            .context("HTTP response headers are not valid UTF-8")?;
-        let parsed = parse_http_headers(header_text)?;
+        let (header_end, parsed) = match parsed_state {
+            Some(pair) => pair,
+            None => {
+                let hdr_end = find_double_crlf(&raw).ok_or_else(|| {
+                    anyhow!("malformed HTTP response (missing header terminator)")
+                })?;
+                if hdr_end > MAX_HEADER_BYTES {
+                    bail!("HTTP response headers exceeded 32 KiB limit");
+                }
+                let header_text = std::str::from_utf8(&raw[..hdr_end - 4])
+                    .context("HTTP response headers are not valid UTF-8")?;
+                (hdr_end, parse_http_headers(header_text)?)
+            }
+        };
         let raw_body = &raw[header_end..];
 
         if matches!(parsed.status, 301 | 302 | 303 | 307 | 308)
@@ -471,10 +500,14 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
         let decoded_body = if parsed.is_chunked {
             decode_chunked_body(raw_body, opts.max_bytes)?
         } else {
-            if raw_body.len() > opts.max_bytes {
+            let body_slice = match parsed.content_length {
+                Some(cl) => &raw_body[..cl.min(raw_body.len())],
+                None => raw_body,
+            };
+            if body_slice.len() > opts.max_bytes {
                 bail!("subscription body exceeded {} bytes", opts.max_bytes);
             }
-            raw_body.to_vec()
+            body_slice.to_vec()
         };
 
         let body = String::from_utf8(decoded_body)
@@ -733,6 +766,14 @@ pub struct HttpsStreamProbeOutcome {
 
 fn chunked_stream_finished(raw_body: &[u8]) -> bool {
     raw_body.starts_with(b"0\r\n\r\n") || raw_body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+}
+
+fn http_response_body_complete(raw_body: &[u8], hdrs: &ParsedHeaders) -> bool {
+    if hdrs.is_chunked {
+        chunked_stream_finished(raw_body)
+    } else {
+        hdrs.content_length.is_some_and(|cl| raw_body.len() >= cl)
+    }
 }
 
 /// Runs a TLS 1.3/1.2 HTTP/1.1 GET probe over a caller-provided connected stream
@@ -1164,6 +1205,22 @@ mod tests {
         assert!(chunked_stream_finished(b"5\r\nhello\r\n0\r\n\r\n"));
         assert!(chunked_stream_finished(b"0\r\n\r\n"));
         assert!(!chunked_stream_finished(b"5\r\nhello\r\n"));
+
+        assert_eq!(MAX_SUBSCRIPTION_BYTES, 16 * 1024 * 1024);
+        assert!(!http_response_body_complete(b"12345", &hdrs));
+        assert!(http_response_body_complete(&[b'a'; 42], &hdrs));
+        let chunked_hdrs = parse_http_headers(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive",
+        )
+        .unwrap();
+        assert!(!http_response_body_complete(
+            b"5\r\nhello\r\n",
+            &chunked_hdrs
+        ));
+        assert!(http_response_body_complete(
+            b"5\r\nhello\r\n0\r\n\r\n",
+            &chunked_hdrs
+        ));
     }
 
     #[tokio::test]

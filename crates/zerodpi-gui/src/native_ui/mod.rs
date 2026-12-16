@@ -177,7 +177,10 @@ impl WindowCtx {
         match action {
             ActionId::OpenTab(tab) => {
                 self.state.tab = tab;
-                self.state.vpn_dropdown_open = false;
+                self.state.vpn_picker_open = false;
+                if self.state.focused_input == Some(InputId::VpnSearch) {
+                    self.state.focused_input = None;
+                }
                 if let Some(ms) = self.state.scrolls.get_mut(&ScrollId::Main) {
                     ms.offset = 0.0;
                 }
@@ -312,9 +315,39 @@ impl WindowCtx {
             ActionId::ToggleVpnReveal => {
                 self.state.vpn_reveal_secret = !self.state.vpn_reveal_secret;
             }
-            ActionId::ToggleVpnDropdown => {
+            ActionId::ToggleVpnKeyEditor => {
+                self.state.vpn_key_editor_open = !self.state.vpn_key_editor_open;
+                if !self.state.vpn_key_editor_open
+                    && self.state.focused_input == Some(InputId::VpnKey)
+                {
+                    self.state.focused_input = None;
+                }
+            }
+            ActionId::OpenVpnPicker => {
                 if !self.state.vpn.nodes.is_empty() {
-                    self.state.vpn_dropdown_open = !self.state.vpn_dropdown_open;
+                    self.state.vpn_picker_open = true;
+                    if let Some(sc) = self.state.scrolls.get_mut(&ScrollId::VpnDropdown) {
+                        sc.offset = 0.0;
+                    }
+                } else if self.state.vpn.is_subscription {
+                    if self.state.busy.insert("vpn_refresh") {
+                        self.api.refresh_vpn_sub();
+                    }
+                } else {
+                    self.state
+                        .show_toast("Сначала загрузите или обновите подписку", ToastKind::Warn);
+                }
+            }
+            ActionId::CloseVpnPicker => {
+                self.state.vpn_picker_open = false;
+                if self.state.focused_input == Some(InputId::VpnSearch) {
+                    self.state.focused_input = None;
+                }
+            }
+            ActionId::SetVpnCountryFilter(key) => {
+                self.state.vpn_country_filter = key;
+                if let Some(sc) = self.state.scrolls.get_mut(&ScrollId::VpnDropdown) {
+                    sc.offset = 0.0;
                 }
             }
             ActionId::RefreshVpnSub => {
@@ -322,8 +355,39 @@ impl WindowCtx {
                     self.api.refresh_vpn_sub();
                 }
             }
+            ActionId::PingVpnNodes => {
+                if self.state.vpn.nodes.is_empty() {
+                    self.state
+                        .show_toast("Сначала загрузите или обновите подписку", ToastKind::Warn);
+                } else if self.state.busy.insert("vpn_ping") {
+                    self.api.ping_vpn_nodes();
+                }
+            }
+            ActionId::ToggleVpnSortByPing => {
+                self.state.vpn_sort_by_ping = !self.state.vpn_sort_by_ping;
+                if let Some(sc) = self.state.scrolls.get_mut(&ScrollId::VpnDropdown) {
+                    sc.offset = 0.0;
+                }
+            }
+            ActionId::SelectFastestVpnNode => {
+                if let Some(best) = self
+                    .state
+                    .vpn
+                    .nodes
+                    .iter()
+                    .filter(|n| n.ping_ms.is_some())
+                    .min_by_key(|n| (n.ping_ms.unwrap_or(u32::MAX), n.index))
+                {
+                    let idx = best.index;
+                    if self.state.busy.insert("vpn_select") {
+                        self.api.select_vpn_node(idx);
+                    }
+                } else {
+                    self.state
+                        .show_toast("Сначала нажмите «Пинг»", ToastKind::Warn);
+                }
+            }
             ActionId::SelectVpnNode(idx) => {
-                self.state.vpn_dropdown_open = false;
                 if self.state.busy.insert("vpn_select") {
                     self.api.select_vpn_node(idx);
                 }
@@ -525,7 +589,6 @@ impl WindowCtx {
                 self.state.focused_input = Some(id);
                 self.state.caret_visible = true;
                 self.caret_timer_reset = true;
-                self.state.vpn_dropdown_open = false;
                 if let Some(rect) = self
                     .layout
                     .as_ref()
@@ -546,12 +609,6 @@ impl WindowCtx {
             }
             Some(HitKind::Action(act)) => {
                 let kind = HitKind::Action(act.clone());
-                if !matches!(
-                    act,
-                    ActionId::ToggleVpnDropdown | ActionId::SelectVpnNode(_)
-                ) {
-                    self.state.vpn_dropdown_open = false;
-                }
                 self.state.focused_input = None;
                 self.ui.pressed_hit = Some(kind);
                 unsafe {
@@ -562,7 +619,6 @@ impl WindowCtx {
             }
             _ => {
                 self.state.focused_input = None;
-                self.state.vpn_dropdown_open = false;
             }
         }
         self.invalidate();
@@ -603,6 +659,9 @@ impl WindowCtx {
             .map(|l| l.hover_scroll_target(x_dip, y_dip))
             .unwrap_or_default();
         for id in targets {
+            if self.state.vpn_picker_open && id != ScrollId::VpnDropdown {
+                continue;
+            }
             if let Some(sc) = self.state.scrolls.get_mut(&id)
                 && sc.is_scrollable()
                 && sc.on_wheel(step)
@@ -624,8 +683,11 @@ impl WindowCtx {
             // VK_ESCAPE
             if self.state.confirm_modal.is_some() {
                 self.state.confirm_modal = None;
-            } else if self.state.vpn_dropdown_open {
-                self.state.vpn_dropdown_open = false;
+            } else if self.state.vpn_picker_open {
+                self.state.vpn_picker_open = false;
+                if self.state.focused_input == Some(InputId::VpnSearch) {
+                    self.state.focused_input = None;
+                }
             } else {
                 self.state.focused_input = None;
             }
@@ -679,6 +741,10 @@ impl WindowCtx {
                 match id {
                     InputId::RouteDomain => self.handle_action(ActionId::AddRoute),
                     InputId::VpnKey => self.handle_action(ActionId::SaveVpnKey),
+                    InputId::VpnSearch => {
+                        self.state.focused_input = None;
+                        self.invalidate();
+                    }
                     InputId::TgRelay => self.handle_action(ActionId::SaveTgRelay),
                 }
                 return;

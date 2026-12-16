@@ -36,26 +36,31 @@ function setTrafficLight(light, running) {
 
 function validateLoopbackBridgeUrl(raw) {
   try {
-    const parsed = new URL((raw || DEFAULT_BRIDGE_URL).trim());
-    if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
-      return DEFAULT_BRIDGE_URL;
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" ||
+        parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.port === "0") {
+      return null;
     }
     return parsed.origin;
   } catch {
-    return DEFAULT_BRIDGE_URL;
+    return null;
   }
 }
 
 async function loadSettings() {
   const stored = await chrome.storage.local.get(["bridgeUrl", "bearerToken"]);
   return {
-    bridgeUrl: validateLoopbackBridgeUrl(stored.bridgeUrl),
+    bridgeUrl: validateLoopbackBridgeUrl(stored.bridgeUrl ?? DEFAULT_BRIDGE_URL),
     bearerToken: typeof stored.bearerToken === "string" ? stored.bearerToken.trim() : "",
   };
 }
 
 async function bridgeFetch(path, method = "GET", bodyObj = null) {
   const { bridgeUrl, bearerToken } = await loadSettings();
+  if (!bridgeUrl) {
+    els.settingsPanel.open = true;
+    throw new Error("Укажите адрес моста http://127.0.0.1:порт");
+  }
   if (!bearerToken) {
     els.settingsPanel.open = true;
     throw new Error("Укажите Bearer Token в настройках подключения");
@@ -64,7 +69,7 @@ async function bridgeFetch(path, method = "GET", bodyObj = null) {
   const headers = {
     Authorization: `Bearer ${bearerToken}`,
   };
-  const init = { method, headers };
+  const init = { method, headers, redirect: "error", credentials: "omit" };
   if (bodyObj !== null) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(bodyObj);
@@ -74,9 +79,15 @@ async function bridgeFetch(path, method = "GET", bodyObj = null) {
   const timeoutId = setTimeout(() => controller.abort(), 3500);
   init.signal = controller.signal;
 
-  let resp;
+  let resp, data;
   try {
     resp = await fetch(`${bridgeUrl}${path}`, init);
+    if (resp.ok) {
+      data = await resp.json();
+      if (!data || typeof data !== "object") throw new Error("Некорректный ответ моста");
+    } else {
+      data = await resp.json().catch(() => null);
+    }
   } catch (err) {
     if (err && err.name === "AbortError") {
       throw new Error("Таймаут подключения к zerodpi-tray (127.0.0.1)");
@@ -85,13 +96,6 @@ async function bridgeFetch(path, method = "GET", bodyObj = null) {
   } finally {
     clearTimeout(timeoutId);
   }
-  let data = null;
-  try {
-    data = await resp.json();
-  } catch {
-    data = null;
-  }
-
   if (resp.status === 401) {
     els.settingsPanel.open = true;
     throw new Error("Неверный Bearer Token (401)");
@@ -113,7 +117,8 @@ async function resolveActiveDomain() {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
-    return parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    return host.startsWith("[") || /^\d+(\.\d+){3}$/.test(host) || !host.includes(".") ? null : host;
   } catch {
     return null;
   }
@@ -188,7 +193,7 @@ async function handleReload() {
 async function init() {
   const settings = await loadSettings();
   els.bridgeUrl.value = settings.bridgeUrl;
-  els.bearerToken.value = settings.bearerToken;
+  if (settings.bearerToken) els.bearerToken.placeholder = "Токен сохранён";
   if (!settings.bearerToken) {
     els.settingsPanel.open = true;
   }
@@ -199,7 +204,7 @@ async function init() {
     els.btnBypass.disabled = false;
     els.btnExclude.disabled = false;
   } else {
-    els.activeDomain.textContent = "Не HTTP(S) вкладка";
+    els.activeDomain.textContent = "Нужна вкладка с доменным именем";
     els.btnBypass.disabled = true;
     els.btnExclude.disabled = true;
   }
@@ -210,8 +215,13 @@ async function init() {
 
   els.btnSaveSettings.addEventListener("click", async () => {
     const bridgeUrl = validateLoopbackBridgeUrl(els.bridgeUrl.value);
-    const bearerToken = els.bearerToken.value.trim();
+    if (!bridgeUrl) return setFeedback("Укажите адрес http://127.0.0.1:порт без пути", "err");
+    const previous = await loadSettings();
+    const bearerToken = els.bearerToken.value.trim() || (previous.bridgeUrl === bridgeUrl ? previous.bearerToken : "");
+    if (!/^[a-f0-9]{64}$/i.test(bearerToken)) return setFeedback("Введите 64-символьный токен для этого адреса", "err");
     await chrome.storage.local.set({ bridgeUrl, bearerToken });
+    els.bearerToken.value = "";
+    els.bearerToken.placeholder = "Токен сохранён";
     els.bridgeUrl.value = bridgeUrl;
     setFeedback("Настройки сохранены.", "ok");
     await refreshStatus();

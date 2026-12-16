@@ -110,6 +110,8 @@ pub struct VpnNodeItem {
     pub protocol: String,
     pub summary: String,
     pub selected: bool,
+    pub ping_ms: Option<u32>,
+    pub ping_tested: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -267,6 +269,7 @@ pub enum ApiEvent {
         res: Result<VpnResp, String>,
     },
     VpnRefreshed(Result<VpnResp, String>),
+    VpnPinged(Result<VpnResp, String>),
     VpnSelected(Result<VpnResp, String>),
     RouteAdded(Result<DomainOpResp, String>),
     RouteRemoved(Result<DomainOpResp, String>),
@@ -612,6 +615,16 @@ impl ApiBridge {
             25,
             Some("vpn_refresh"),
             ApiEvent::VpnRefreshed,
+        );
+    }
+
+    pub fn ping_vpn_nodes(&self) {
+        self.spawn_post::<VpnResp, _>(
+            "/api/routes/vpn/ping".to_string(),
+            "{}".to_string(),
+            30,
+            Some("vpn_ping"),
+            ApiEvent::VpnPinged,
         );
     }
 

@@ -100,6 +100,7 @@ impl TabId {
 pub enum InputId {
     RouteDomain,
     VpnKey,
+    VpnSearch,
     TgRelay,
 }
 
@@ -172,8 +173,14 @@ pub enum ActionId {
     SaveVpnKey,
     ClearVpnKey,
     ToggleVpnReveal,
-    ToggleVpnDropdown,
+    ToggleVpnKeyEditor,
+    OpenVpnPicker,
+    CloseVpnPicker,
+    SetVpnCountryFilter(String),
     RefreshVpnSub,
+    PingVpnNodes,
+    ToggleVpnSortByPing,
+    SelectFastestVpnNode,
     SelectVpnNode(usize),
     ExportSingbox,
     CopySingbox,

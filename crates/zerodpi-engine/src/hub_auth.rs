@@ -6,9 +6,19 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 
 /// Generates a random 128-bit lowercase hex nonce for Hub replay-protected requests.
 pub fn generate_nonce_hex() -> String {
+    static FALLBACK_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let rng = SystemRandom::new();
     let mut raw = [0u8; 16];
-    let _ = rng.fill(&mut raw);
+    if rng.fill(&mut raw).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let ctr = FALLBACK_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let seed = format!("fallback:{nanos}:{ctr}:{}", std::process::id());
+        let d = digest(&SHA256, seed.as_bytes());
+        raw.copy_from_slice(&d.as_ref()[..16]);
+    }
     hex_lower(&raw)
 }
 
@@ -56,7 +66,14 @@ pub fn verify_hub_response_v2(
     now_unix: i64,
     max_skew_secs: i64,
 ) -> Result<(), String> {
-    if (now_unix - ts_unix).abs() > max_skew_secs.max(0) {
+    if nonce.trim().is_empty()
+        || [method, target, nonce]
+            .iter()
+            .any(|f| f.contains(['\r', '\n', '\0']))
+    {
+        return Err("Hub response signature fields contain invalid control characters".to_string());
+    }
+    if now_unix.abs_diff(ts_unix) > max_skew_secs.max(0) as u64 {
         return Err(format!(
             "Hub response timestamp skew exceeds {max_skew_secs}s (ts={ts_unix}, now={now_unix})"
         ));
@@ -81,13 +98,17 @@ pub fn solve_pow_nonce(challenge: &str, difficulty_bits: u8) -> u64 {
     if difficulty_bits == 0 {
         return 0;
     }
+    const MAX_POW_BITS: u8 = 28;
+    const MAX_POW_ITERS: u64 = 1u64 << MAX_POW_BITS;
+    let capped_bits = difficulty_bits.min(MAX_POW_BITS);
     let mut nonce = 0u64;
-    loop {
-        if check_pow_hash(challenge, nonce, difficulty_bits) {
+    while nonce < MAX_POW_ITERS {
+        if check_pow_hash(challenge, nonce, capped_bits) {
             return nonce;
         }
-        nonce = nonce.wrapping_add(1);
+        nonce += 1;
     }
+    nonce
 }
 
 fn leading_zero_bits(bytes: &[u8]) -> u32 {
@@ -231,5 +252,55 @@ mod tests {
     fn test_pow_solver_meets_difficulty() {
         let nonce = solve_pow_nonce("deadbeef1234", 12);
         assert!(check_pow_hash("deadbeef1234", nonce, 12));
+    }
+
+    #[test]
+    fn test_sig_v2_rejects_min_timestamp_overflow_and_newline_smuggling() {
+        let nonce = generate_nonce_hex();
+        assert_eq!(nonce.len(), 32);
+        assert_ne!(nonce, "00000000000000000000000000000000");
+
+        assert!(
+            verify_hub_response_v2(
+                "GET",
+                "/api/top",
+                i64::MIN,
+                "abc",
+                b"[]",
+                &"00".repeat(64),
+                OFFICIAL_HUB_PUBKEY_HEX,
+                1_770_000_000,
+                600,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_hub_response_v2(
+                "GET",
+                "/api/top\n9999999999",
+                1_770_000_000,
+                "abc",
+                b"[]",
+                &"00".repeat(64),
+                OFFICIAL_HUB_PUBKEY_HEX,
+                1_770_000_000,
+                600,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_hub_response_v2(
+                "GET",
+                "/api/top",
+                1_770_000_000,
+                "",
+                b"[]",
+                &"00".repeat(64),
+                OFFICIAL_HUB_PUBKEY_HEX,
+                1_770_000_000,
+                600,
+            )
+            .is_err()
+        );
     }
 }

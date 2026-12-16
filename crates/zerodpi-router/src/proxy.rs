@@ -155,6 +155,7 @@ impl HybridAutopilotServer {
         let timeout_ms = self.connect_timeout_ms;
         let direct_dial_override = self.direct_dial_override;
 
+        let slots = Arc::new(tokio::sync::Semaphore::new(512));
         loop {
             if *shutdown.borrow() {
                 break;
@@ -167,10 +168,15 @@ impl HybridAutopilotServer {
                     }
                 }
                 accepted = listener.accept() => {
-                    let (stream, _peer) = accepted?;
+                    let Ok((stream, _peer)) = accepted else {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                     let pol = Arc::clone(&policy);
                     let st = Arc::clone(&stats);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if handle_connection(
                             stream,
                             pol,
@@ -231,7 +237,8 @@ async fn handle_connection(
 
     let io_timeout = Duration::from_millis(timeout_ms.max(1));
     let mut first = [0u8; 1];
-    let peeked = tokio::time::timeout(io_timeout, stream.peek(&mut first))
+    let deadline = tokio::time::Instant::now() + io_timeout;
+    let peeked = tokio::time::timeout_at(deadline, stream.peek(&mut first))
         .await
         .map_err(|_| RouterError::Timeout)??;
     if peeked == 0 {
@@ -239,9 +246,25 @@ async fn handle_connection(
     }
 
     if first[0] == SOCKS_VERSION {
-        handle_socks5(stream, policy, stats, timeout_ms, direct_dial_override).await
+        handle_socks5(
+            stream,
+            deadline,
+            policy,
+            stats,
+            timeout_ms,
+            direct_dial_override,
+        )
+        .await
     } else if first[0].is_ascii_alphabetic() {
-        handle_http_connect(stream, policy, stats, timeout_ms, direct_dial_override).await
+        handle_http_connect(
+            stream,
+            deadline,
+            policy,
+            stats,
+            timeout_ms,
+            direct_dial_override,
+        )
+        .await
     } else {
         Err(RouterError::Protocol(format!(
             "unrecognized proxy protocol prefix byte: 0x{:02x}",
@@ -252,53 +275,59 @@ async fn handle_connection(
 
 async fn handle_socks5(
     mut client: TcpStream,
+    deadline: tokio::time::Instant,
     policy: Arc<RouterPolicyConfig>,
     stats: Arc<HybridRouterStats>,
     timeout_ms: u64,
     direct_dial_override: Option<SocketAddr>,
 ) -> Result<(), RouterError> {
-    let mut head = [0u8; 2];
-    client.read_exact(&mut head).await?;
-    if head[0] != SOCKS_VERSION {
-        return Err(RouterError::Protocol(format!(
-            "unsupported SOCKS version: {}",
-            head[0]
-        )));
-    }
-
-    let mut methods = vec![0u8; head[1] as usize];
-    client.read_exact(&mut methods).await?;
-    if !methods.contains(&AUTH_NONE) {
-        let _ = client.write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE]).await;
-        return Err(RouterError::Protocol(
-            "SOCKS5 client did not offer no-auth method".into(),
-        ));
-    }
-    client.write_all(&[SOCKS_VERSION, AUTH_NONE]).await?;
-
-    let mut req_head = [0u8; 4];
-    client.read_exact(&mut req_head).await?;
-    if req_head[0] != SOCKS_VERSION {
-        return Err(RouterError::Protocol(
-            "invalid SOCKS5 request version".into(),
-        ));
-    }
-    if req_head[1] != CMD_CONNECT {
-        let _ = send_socks_reply(&mut client, REP_CMD_NOT_SUPPORTED).await;
-        return Err(RouterError::Protocol(format!(
-            "unsupported SOCKS5 command: 0x{:02x}",
-            req_head[1]
-        )));
-    }
-
-    let target = match read_socks_target(&mut client, req_head[3]).await {
-        Ok(addr) => addr,
-        Err(err) => {
-            let _ = send_socks_reply(&mut client, REP_ATYP_NOT_SUPPORTED).await;
-            return Err(err);
+    let target = tokio::time::timeout_at(deadline, async {
+        let mut head = [0u8; 2];
+        client.read_exact(&mut head).await?;
+        if head[0] != SOCKS_VERSION {
+            return Err(RouterError::Protocol(format!(
+                "unsupported SOCKS version: {}",
+                head[0]
+            )));
         }
-    };
 
+        let mut methods = vec![0u8; head[1] as usize];
+        client.read_exact(&mut methods).await?;
+        if !methods.contains(&AUTH_NONE) {
+            let _ = client.write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE]).await;
+            return Err(RouterError::Protocol(
+                "SOCKS5 client did not offer no-auth method".into(),
+            ));
+        }
+        client.write_all(&[SOCKS_VERSION, AUTH_NONE]).await?;
+
+        let mut req_head = [0u8; 4];
+        client.read_exact(&mut req_head).await?;
+        if req_head[0] != SOCKS_VERSION {
+            return Err(RouterError::Protocol(
+                "invalid SOCKS5 request version".into(),
+            ));
+        }
+        if req_head[1] != CMD_CONNECT {
+            let _ = send_socks_reply(&mut client, REP_CMD_NOT_SUPPORTED).await;
+            return Err(RouterError::Protocol(format!(
+                "unsupported SOCKS5 command: 0x{:02x}",
+                req_head[1]
+            )));
+        }
+
+        let target = match read_socks_target(&mut client, req_head[3]).await {
+            Ok(addr) => addr,
+            Err(err) => {
+                let _ = send_socks_reply(&mut client, REP_ATYP_NOT_SUPPORTED).await;
+                return Err(err);
+            }
+        };
+
+        Ok::<_, RouterError>(target)
+    })
+    .await
+    .map_err(|_| RouterError::Timeout)??;
     let target_host = target.host();
     let target_port = target.port();
     let classification = policy.classify_host(&target_host, target_port);
@@ -332,66 +361,72 @@ async fn handle_socks5(
 
 async fn handle_http_connect(
     mut client: TcpStream,
+    deadline: tokio::time::Instant,
     policy: Arc<RouterPolicyConfig>,
     stats: Arc<HybridRouterStats>,
     timeout_ms: u64,
     direct_dial_override: Option<SocketAddr>,
 ) -> Result<(), RouterError> {
-    let mut read_buf = BytesMut::with_capacity(2048);
-    let header_end = loop {
-        if let Some(pos) = find_double_crlf(&read_buf) {
-            break pos;
+    let (target, leftover) = tokio::time::timeout_at(deadline, async {
+        let mut read_buf = BytesMut::with_capacity(2048);
+        let header_end = loop {
+            if let Some(pos) = find_double_crlf(&read_buf) {
+                break pos;
+            }
+            if read_buf.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
+                let _ = write_http_error(&mut client, "431 Request Header Fields Too Large").await;
+                return Err(RouterError::Protocol(
+                    "HTTP CONNECT headers exceeded 16 KiB limit".into(),
+                ));
+            }
+            let n = client.read_buf(&mut read_buf).await?;
+            if n == 0 {
+                return Err(RouterError::Protocol(
+                    "EOF while reading HTTP CONNECT request".into(),
+                ));
+            }
+        };
+
+        let header_bytes = read_buf.split_to(header_end);
+        let leftover = read_buf.to_vec();
+
+        let header_str = std::str::from_utf8(&header_bytes)
+            .map_err(|_| RouterError::Protocol("non-UTF-8 HTTP CONNECT headers".into()))?;
+        let request_line = header_str
+            .split("\r\n")
+            .next()
+            .ok_or_else(|| RouterError::Protocol("empty HTTP CONNECT request".into()))?;
+
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let authority = parts.next().unwrap_or_default();
+        let version = parts.next().unwrap_or_default();
+
+        if !method.eq_ignore_ascii_case("CONNECT") {
+            let _ = write_http_error(&mut client, "405 Method Not Allowed").await;
+            return Err(RouterError::Protocol(format!(
+                "unsupported HTTP proxy method: {method}"
+            )));
         }
-        if read_buf.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
-            let _ = write_http_error(&mut client, "431 Request Header Fields Too Large").await;
-            return Err(RouterError::Protocol(
-                "HTTP CONNECT headers exceeded 16 KiB limit".into(),
-            ));
-        }
-        let n = client.read_buf(&mut read_buf).await?;
-        if n == 0 {
-            return Err(RouterError::Protocol(
-                "EOF while reading HTTP CONNECT request".into(),
-            ));
-        }
-    };
-
-    let header_bytes = read_buf.split_to(header_end);
-    let leftover = read_buf.to_vec();
-
-    let header_str = std::str::from_utf8(&header_bytes)
-        .map_err(|_| RouterError::Protocol("non-UTF-8 HTTP CONNECT headers".into()))?;
-    let request_line = header_str
-        .split("\r\n")
-        .next()
-        .ok_or_else(|| RouterError::Protocol("empty HTTP CONNECT request".into()))?;
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let authority = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-
-    if !method.eq_ignore_ascii_case("CONNECT") {
-        let _ = write_http_error(&mut client, "405 Method Not Allowed").await;
-        return Err(RouterError::Protocol(format!(
-            "unsupported HTTP proxy method: {method}"
-        )));
-    }
-    if !version.starts_with("HTTP/1.") {
-        let _ = write_http_error(&mut client, "400 Bad Request").await;
-        return Err(RouterError::Protocol(format!(
-            "unsupported HTTP version: {version}"
-        )));
-    }
-
-    let target = match parse_connect_authority(authority) {
-        Ok(t) => t,
-        Err(err) => {
+        if !version.starts_with("HTTP/1.") {
             let _ = write_http_error(&mut client, "400 Bad Request").await;
-            return Err(err);
+            return Err(RouterError::Protocol(format!(
+                "unsupported HTTP version: {version}"
+            )));
         }
-    };
 
+        let target = match parse_connect_authority(authority) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = write_http_error(&mut client, "400 Bad Request").await;
+                return Err(err);
+            }
+        };
+
+        Ok::<_, RouterError>((target, leftover))
+    })
+    .await
+    .map_err(|_| RouterError::Timeout)??;
     let target_host = target.host();
     let target_port = target.port();
     let classification = policy.classify_host(&target_host, target_port);

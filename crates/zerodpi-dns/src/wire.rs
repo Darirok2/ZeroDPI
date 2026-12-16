@@ -218,7 +218,8 @@ fn parse_answer_rrs(
     start: usize,
     ancount: u16,
 ) -> Result<Vec<ParsedAnswerRr>, DnsWireError> {
-    let mut rrs = Vec::with_capacity(ancount as usize);
+    let max_possible = packet.len().saturating_sub(start) / 11;
+    let mut rrs = Vec::with_capacity((ancount as usize).min(max_possible));
     let mut offset = start;
     for _ in 0..ancount {
         let (owner, fixed_header_offset) = parse_dns_name(packet, offset)?;

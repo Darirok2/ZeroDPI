@@ -220,12 +220,20 @@ fn test_nftables_rules_and_init_scripts() {
     assert!(rules.contains("fe80::/10"));
     assert!(rules.contains("meta mark & 0x1000 != 0 return"));
     assert!(rules.contains("udp dport 27000-27100 return"));
+    assert!(rules.contains("udp dport { 5000-5500, 7000-8500 } return"));
+    assert!(rules.contains("tcp flags & (syn|ack) == (syn|ack)"));
+    assert!(rules.contains("tcp flags & (rst|fin) != 0"));
 
     let openwrt = generate_openwrt_init_script("/usr/bin/zerodpi-linux", "/etc/zerodpi.json", 200);
     assert!(openwrt.contains("/etc/rc.common"));
     assert!(openwrt.contains("USE_PROCD=1"));
     assert!(openwrt.contains("procd_open_instance"));
     assert!(openwrt.contains("QUEUE_NUM=200"));
+    assert!(openwrt.contains("PROG='/usr/bin/zerodpi-linux'"));
+
+    let injected = generate_openwrt_init_script("/tmp/$(id)'\"`echo pwn`", "/etc/c.json\nid", 200);
+    assert!(injected.contains("PROG='/tmp/$(id)'\\''\"`echo pwn`'"));
+    assert!(!injected.contains("\nid'"));
 
     let entware =
         generate_entware_init_script("/opt/bin/zerodpi-linux", "/opt/etc/zerodpi.json", 200);
@@ -233,6 +241,78 @@ fn test_nftables_rules_and_init_scripts() {
     assert!(entware.contains("PROCS=zerodpi-linux"));
     assert!(entware.contains("QUEUE_NUM=200"));
     assert!(entware.contains("case \"$1\" in"));
+}
+
+#[test]
+fn test_inbound_nfqueue_hook_routes_synack_to_inbound_pipeline() {
+    use zerodpi_engine::packet::{ParsedPacket, TCP_SYN};
+
+    let genome = StrategyGenome {
+        id: "inbound-test".into(),
+        name: "Inbound Wssize".into(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Wssize {
+                window: 1,
+                scale: 0,
+            }],
+            ..Default::default()
+        }],
+    };
+    let policy = compile_router_policy(
+        &genome,
+        &[TargetSpec {
+            name: "Blocked".into(),
+            host: "blocked.example".into(),
+            port: 443,
+            path: "/".into(),
+            weight: 1.0,
+            tls12: true,
+            tls13: true,
+            http2: false,
+            bulk_64kb: false,
+            quic: false,
+            discord_udp: false,
+        }],
+    )
+    .expect("compile router policy");
+
+    let mut conntrack = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    // 1. Outbound ClientHello on NF_INET_POST_ROUTING (hook = 4) learns the server IP in conntrack
+    let tls_ch = make_tls_client_hello("blocked.example");
+    let ch_ip = make_ipv4_tcp_packet([192, 168, 1, 50], [198, 51, 100, 10], 54321, 443, &tls_ch);
+    let ch_pkt = zerodpi_linux::NfqueuePacket {
+        packet_id: 76,
+        hw_protocol: 0x0800,
+        hook: 4, // POST_ROUTING (outbound)
+        queue_num: 200,
+        payload: ch_ip,
+    };
+    let _ = process_nfqueue_packet(&ch_pkt, 900, &mut conntrack, &policy, &mut stats);
+
+    // 2. Server -> Client SYN-ACK on NF_INET_PRE_ROUTING (hook = 0)
+    let mut synack = make_ipv4_tcp_packet([198, 51, 100, 10], [192, 168, 1, 50], 443, 54322, &[]);
+    synack[33] = TCP_SYN | TCP_ACK;
+    recalc_tcp_checksum(&mut synack);
+
+    let pkt = zerodpi_linux::NfqueuePacket {
+        packet_id: 77,
+        hw_protocol: 0x0800,
+        hook: 0, // PRE_ROUTING (inbound)
+        queue_num: 200,
+        payload: synack,
+    };
+    let res = process_nfqueue_packet(&pkt, 1_000, &mut conntrack, &policy, &mut stats);
+
+    assert_eq!(res.verdict, NfqueueVerdict::Accept);
+    let modified = res
+        .modified_payload
+        .expect("expected clamped SYN-ACK payload");
+    let parsed = ParsedPacket::parse(&modified).unwrap();
+    assert_eq!(parsed.window, 1);
 }
 
 #[tokio::test]

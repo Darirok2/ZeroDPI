@@ -72,6 +72,19 @@ async fn gui_security_routes_qr_and_bank_lock() {
         let _ = srv.run_until_shutdown(rx).await;
     });
 
+    for header in [
+        "Content-Length: invalid",
+        "Content-Length: 0\r\ncontent-length: 1",
+        "Cookie: a=b\r\nCookie: c=d",
+        "Transfer-Encoding: chunked",
+        "Host: localhost",
+    ] {
+        let req = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{header}\r\n\r\n");
+        assert_eq!(send_http(addr, &req).await.0, 400, "{header}");
+    }
+    let foreign = "GET /favicon.svg HTTP/1.1\r\nHost: example.org\r\n\r\n";
+    assert_eq!(send_http(addr, foreign).await.0, 403);
+
     // 1. Root without cookie (and legacy ?token= URL) returns 403
     let (st_no_tok, _, _) = send_http(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
     assert_eq!(st_no_tok, 403);

@@ -2,6 +2,17 @@
 
 Все заметные изменения в **ZeroDPI** документируются в этом файле.
 
+## [1.0.1] — 2026-12-16 — Нативный GUI, Happ-подписки и пинг VPN, Flowseal TG-WS и Android Mode B
+
+> Стабильный выпуск ветки `v1.0.1` (итог развития `beta.1` → `beta.16`): нативный Win32/Direct2D GUI, обновлённый выбор и пинг VPN-серверов на ПК и Android, единый `tg-ws-proxy` на порту `14443`, системный Android `Mode B` (`TUN + DoH`), постоянная release-подпись APK и усиление безопасности всех компонентов.
+
+### Новое и улучшенное
+- **VPN-подписки и выбор серверов (ПК и Android):** поддержка **Xray-core JSON** (массивы и одиночные конфиги для VLESS, Trojan, Shadowsocks, WireGuard, SOCKS, HTTP + Reality/TLS/gRPC/WS/xhttp), лимит загрузки подписки поднят до 16 МБ, исправлена потоковая обработка `keep-alive` / `Content-Length` / `chunked` в `https_fetch.rs`. Реализован компактный выбор серверов в стиле Happ (модальный лист на ПК и Bottom Sheet на Android): чипы фильтрации по странам, поиск, многопоточный SSRF-безопасный TCP-пинг, сортировка по пингу, выбор самого быстрого сервера в 1 клик и явная кнопка удаления подписки.
+- **Нативный GUI без WebView2 (Windows):** интерфейс переведён на чистый Win32 + Direct2D (`~50–55 МБ` ОЗУ без процессов Edge), синхронизирован fallback Web UI.
+- **Telegram WS-Proxy (единый порт `14443`, ПК и Android):** тёплый пул `WsPool`, нейтральный SNI-фронтинг (`sprinthost.ru`) с полной WebPKI-проверкой `*.telegram.org`, чистая обработка недоступного IPv6 без `os error 10051` и де-элевация `tg://proxy` через shell-токен `explorer.exe`.
+- **Android без Root + постоянная release-подпись:** системный `Mode B` (`TUN + DoH`), плитка быстрых настроек, эволюционный автоподбор `TLS 1.3 + 20 КБ` и постоянный release-keystore (можно обновлять APK поверх без удаления).
+- **Усиление безопасности, установщика и стабильности:** комплексный аудит и харденинг движка, CLI/службы, DNS/DoH, Edge/LAN-прокси, роутера, трея, расширения браузера (добавлен автотест `extensions/popup.test.cjs`), усиленная очистка ярлыков `ZeroDPI Tray` в меню «Пуск» с `SHChangeNotify`, а также добавлены файлы [LICENSE](LICENSE) (MIT) и [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) для подписи через SignPath Foundation.
+
 ## [1.0.1-beta.12] — 2026-12-16 — Нативный GUI без Edge, Flowseal-паритет TG-WS (ПК и Android) и Android Mode B TUN
 
 > **Главное в этом обновлении (сводно за Beta.2 → Beta.12):**

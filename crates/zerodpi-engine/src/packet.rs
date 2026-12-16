@@ -403,6 +403,7 @@ pub struct TcpCraftOpts {
     pub ts_increment: Option<i32>,
     pub data_no_ack: bool,
     pub hop_by_hop: bool,
+    pub window_override: Option<u16>,
 }
 
 /// Crafts a new TCP/IP packet from `template` with `new_payload` and evasion options.
@@ -449,6 +450,31 @@ pub fn build_tcp_packet(
         out.extend_from_slice(&template[..parsed.payload_offset]);
     }
     if extra_md5 > 0 {
+        let tcp_off = parsed.l4_offset + hop_opts_len;
+        let orig_opts_start = tcp_off + 20;
+        let orig_opts_end = tcp_off + parsed.l4_header_len;
+        if orig_opts_end <= out.len() {
+            let mut idx = orig_opts_start;
+            while idx < orig_opts_end {
+                let kind = out[idx];
+                if kind == 0 {
+                    // Replace EOL and trailing padding with NOP so appended MD5 option is parsed.
+                    out[idx..orig_opts_end].fill(1);
+                    break;
+                } else if kind == 1 {
+                    idx += 1;
+                } else {
+                    if idx + 1 >= orig_opts_end {
+                        break;
+                    }
+                    let opt_len = out[idx + 1] as usize;
+                    if opt_len < 2 {
+                        break;
+                    }
+                    idx += opt_len;
+                }
+            }
+        }
         // TCP MD5 Signature option (kind=19, len=18, 16-byte dummy digest) + 2 NOP padding = 20B
         out.push(19);
         out.push(18);
@@ -503,6 +529,10 @@ pub fn build_tcp_packet(
             let new_ts = (old_ts as i64).wrapping_add(inc as i64) as u32;
             out[shifted_ts_off..shifted_ts_off + 4].copy_from_slice(&new_ts.to_be_bytes());
         }
+    }
+
+    if let Some(win) = opts.window_override {
+        out[tcp_off + 14..tcp_off + 16].copy_from_slice(&win.to_be_bytes());
     }
 
     if !parsed.is_ipv6 {
@@ -667,4 +697,49 @@ pub fn craft_fake_host_slice(real_host_len: usize, fake_host: &str) -> Vec<u8> {
     out.extend_from_slice(src);
     out.truncate(real_host_len);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5sig_replaces_eol_padding_with_nop() {
+        // 20B IPv4 + 28B TCP (8 bytes options: MSS(4) + EOL(1) + 3 padding zeros)
+        let mut pkt = vec![0u8; 48];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&48u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = IPPROTO_TCP;
+        pkt[12..16].copy_from_slice(&[192, 168, 1, 10]);
+        pkt[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        recalc_ipv4_checksum(&mut pkt);
+
+        pkt[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32] = 7 << 4; // 28B TCP header
+        pkt[33] = TCP_ACK | TCP_PSH;
+        pkt[34..36].copy_from_slice(&64240u16.to_be_bytes());
+        // Original TCP options: MSS=1460 (02 04 05 B4), then EOL (00) + 3 zero pad bytes
+        pkt[40..48].copy_from_slice(&[2, 4, 0x05, 0xb4, 0, 0, 0, 0]);
+        recalc_tcp_checksum(&mut pkt);
+
+        let parsed = ParsedPacket::parse(&pkt).expect("valid packet");
+        let crafted = build_tcp_packet(
+            &pkt,
+            &parsed,
+            b"GET /",
+            TcpCraftOpts {
+                add_md5sig: true,
+                ..Default::default()
+            },
+        )
+        .expect("md5sig crafted");
+
+        // Original options area (bytes 40..48) must have EOL replaced with NOP (1)
+        assert_eq!(&crafted[40..48], &[2, 4, 0x05, 0xb4, 1, 1, 1, 1]);
+        // Appended MD5 option at offset 48: kind=19, len=18
+        assert_eq!(crafted[48], 19);
+        assert_eq!(crafted[49], 18);
+    }
 }

@@ -12,12 +12,14 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class ZeroDpiProxyService : Service() {
 
     private val runtimeExecutor = Executors.newSingleThreadExecutor()
     private val sessionGen = AtomicLong(0L)
+    private val proxyStartedNative = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -45,12 +47,14 @@ class ZeroDpiProxyService : Service() {
         }
 
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val legacyPrefs = getSharedPreferences(LEGACY_PREFS_NAME, MODE_PRIVATE)
         val incomingConfig = intent?.getStringExtra(EXTRA_CONFIG_JSON)?.takeIf { it.isNotBlank() }
         if (incomingConfig != null) {
             prefs.edit().putString(KEY_LAST_PROXY_CONFIG_JSON, incomingConfig).apply()
         }
         val configJson = incomingConfig
-            ?: prefs.getString(KEY_LAST_PROXY_CONFIG_JSON, null)
+            ?: (prefs.getString(KEY_LAST_PROXY_CONFIG_JSON, null)
+                ?: legacyPrefs.getString(KEY_LAST_PROXY_CONFIG_JSON, null))
                 ?.takeIf { it.isNotBlank() }
                 ?.let { NativeBridge.migrateLegacyProxyPort(it) }
             ?: NativeBridge.buildConfigJson(mode = "mode_a_standalone_proxy")
@@ -63,7 +67,12 @@ class ZeroDpiProxyService : Service() {
             }
             if (!alreadyStarted || !NativeBridge.stats().running) {
                 val res = NativeBridge.start(configJson)
-                if (!res.optBoolean("ok", false)) {
+                if (res.optBoolean("ok", false) && sessionGen.get() == gen) {
+                    proxyStartedNative.set(true)
+                } else {
+                    if (res.optBoolean("ok", false)) {
+                        runCatching { NativeBridge.stop() }
+                    }
                     mainHandler.post {
                         if (sessionGen.get() == gen) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -71,6 +80,8 @@ class ZeroDpiProxyService : Service() {
                         }
                     }
                 }
+            } else {
+                proxyStartedNative.set(true)
             }
         }
         return START_STICKY
@@ -78,8 +89,10 @@ class ZeroDpiProxyService : Service() {
 
     private fun stopProxyService() {
         sessionGen.incrementAndGet()
-        runtimeExecutor.execute {
-            NativeBridge.stop()
+        if (proxyStartedNative.getAndSet(false) && !runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                runCatching { NativeBridge.stop() }
+            }
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -87,8 +100,10 @@ class ZeroDpiProxyService : Service() {
 
     override fun onDestroy() {
         sessionGen.incrementAndGet()
-        runtimeExecutor.execute {
-            NativeBridge.stop()
+        if (proxyStartedNative.getAndSet(false) && !runtimeExecutor.isShutdown) {
+            runtimeExecutor.execute {
+                runCatching { NativeBridge.stop() }
+            }
         }
         runtimeExecutor.shutdown()
         super.onDestroy()
@@ -169,7 +184,8 @@ class ZeroDpiProxyService : Service() {
         const val EXTRA_CONFIG_JSON = "extra_config_json"
         const val EXTRA_ALREADY_STARTED = "com.zerodpi.mobile.EXTRA_ALREADY_STARTED"
 
-        private const val PREFS_NAME = "zerodpi_mobile"
+        private const val PREFS_NAME = "zerodpi_prefs"
+        private const val LEGACY_PREFS_NAME = "zerodpi_mobile"
         private const val KEY_LAST_PROXY_CONFIG_JSON = "last_proxy_config_json"
         private const val CHANNEL_ID = "zerodpi_proxy_status_v2"
         private const val NOTIFICATION_ID = 8141

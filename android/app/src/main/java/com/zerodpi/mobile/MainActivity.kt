@@ -29,11 +29,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,6 +45,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -79,10 +83,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,6 +101,8 @@ import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -103,12 +114,166 @@ import javax.net.ssl.HttpsURLConnection
 private const val DEFAULT_MTPROTO_LINK =
     "tg://proxy?server=127.0.0.1&port=14443&secret=dd7a65726f6470697467777370726f7879"
 
+private val ANDROID_COUNTRY_META = listOf(
+    Triple("PL", "🇵🇱 PL", listOf("польша", "poland", "warsaw")),
+    Triple("CZ", "🇨🇿 CZ", listOf("чехия", "czech", "prague")),
+    Triple("DE", "🇩🇪 DE", listOf("германия", "germany", "frankfurt")),
+    Triple("NL", "🇳🇱 NL", listOf("нидерланд", "голландия", "netherlands", "amsterdam")),
+    Triple("FI", "🇫🇮 FI", listOf("финляндия", "finland", "helsinki")),
+    Triple("US", "🇺🇸 US", listOf("сша", "usa", "united states", "america")),
+    Triple("GB", "🇬🇧 GB", listOf("британия", "великобритания", "london")),
+    Triple("FR", "🇫🇷 FR", listOf("франция", "france", "paris")),
+    Triple("TR", "🇹🇷 TR", listOf("турция", "turkey", "istanbul")),
+    Triple("SE", "🇸🇪 SE", listOf("швеция", "sweden", "stockholm")),
+    Triple("CH", "🇨🇭 CH", listOf("швейцария", "switzerland", "zurich")),
+    Triple("AT", "🇦🇹 AT", listOf("австрия", "austria", "vienna")),
+    Triple("EE", "🇪🇪 EE", listOf("эстония", "estonia")),
+    Triple("LV", "🇱🇻 LV", listOf("латвия", "latvia")),
+    Triple("LT", "🇱🇹 LT", listOf("литва", "lithuania")),
+    Triple("KZ", "🇰🇿 KZ", listOf("казахстан", "kazakhstan")),
+    Triple("JP", "🇯🇵 JP", listOf("япония", "japan")),
+    Triple("SG", "🇸🇬 SG", listOf("сингапур", "singapore")),
+    Triple("ES", "🇪🇸 ES", listOf("испания", "spain")),
+    Triple("IT", "🇮🇹 IT", listOf("италия", "italy")),
+    Triple("NO", "🇳🇴 NO", listOf("норвегия", "norway")),
+    Triple("IE", "🇮🇪 IE", listOf("ирландия", "ireland")),
+    Triple("UA", "🇺🇦 UA", listOf("украина", "ukraine")),
+    Triple("AE", "🇦🇪 AE", listOf("оаэ", "uae", "dubai")),
+    Triple("CA", "🇨🇦 CA", listOf("канада", "canada")),
+)
+
+private fun extractAndroidFlagIso(name: String): Pair<String, String>? {
+    var i = 0
+    while (i < name.length) {
+        val cp1 = name.codePointAt(i)
+        val c1 = Character.charCount(cp1)
+        if (cp1 in 0x1F1E6..0x1F1FF && i + c1 < name.length) {
+            val cp2 = name.codePointAt(i + c1)
+            val c2 = Character.charCount(cp2)
+            if (cp2 in 0x1F1E6..0x1F1FF) {
+                val a = ('A'.code + (cp1 - 0x1F1E6)).toChar()
+                val b = ('A'.code + (cp2 - 0x1F1E6)).toChar()
+                val iso = "$a$b"
+                val flag = name.substring(i, i + c1 + c2)
+                return iso to "$flag $iso"
+            }
+        }
+        i += c1
+    }
+    return null
+}
+
+private fun classifyAndroidNodeGroup(name: String): Pair<String, String>? {
+    val low = name.lowercase()
+    if (low.contains("авто") || low.contains("auto") || low.contains("турбо") || low.contains("turbo")) {
+        return "auto" to "⚡ Авто"
+    }
+    extractAndroidFlagIso(name)?.let { (iso, flagLabel) ->
+        val mapped = ANDROID_COUNTRY_META.firstOrNull { it.first == iso }
+        return iso to (mapped?.second ?: flagLabel)
+    }
+    for ((iso, label, kws) in ANDROID_COUNTRY_META) {
+        if (kws.any { low.contains(it) }) {
+            return iso to label
+        }
+    }
+    return null
+}
+
+private fun buildAndroidFilterChips(nodes: List<SubscriptionNodeItem>): List<Triple<String, String, Int>> {
+    val counts = linkedMapOf<String, Pair<String, Int>>()
+    for (n in nodes) {
+        val g = classifyAndroidNodeGroup(n.name) ?: continue
+        val prev = counts[g.first]
+        counts[g.first] = g.second to ((prev?.second ?: 0) + 1)
+    }
+    val result = mutableListOf(Triple("", "Все", nodes.size))
+    counts.remove("auto")?.let { result.add(Triple("auto", it.first, it.second)) }
+    counts.entries
+        .sortedByDescending { it.value.second }
+        .take(7)
+        .forEach { result.add(Triple(it.key, it.value.first, it.value.second)) }
+    return result
+}
+
 private data class SubscriptionNodeItem(
     val name: String,
     val uri: String,
     val protocol: String,
     val summary: String,
+    val host: String = "",
+    val port: Int = 0,
 )
+
+private fun extractEndpointForPing(node: SubscriptionNodeItem): Pair<String, Int>? {
+    val cleanHost = node.host.trim()
+    if (cleanHost.isNotEmpty() && node.port in 1..65535) {
+        return cleanHost to node.port
+    }
+    val uri = node.uri.trim()
+    val schemeSep = uri.indexOf("://")
+    if (schemeSep <= 0) return null
+    val afterScheme = uri.substring(schemeSep + 3)
+    val beforeFrag = afterScheme.substringBefore('#').substringBefore('?')
+    val authority = beforeFrag.substringAfterLast('@').trimEnd('/')
+    if (authority.isEmpty()) return null
+    return if (authority.startsWith('[')) {
+        val close = authority.indexOf(']')
+        if (close <= 1) return null
+        val h = authority.substring(1, close).trim()
+        val pStr = authority.substring(close + 1).removePrefix(":").trim()
+        val p = pStr.toIntOrNull() ?: return null
+        if (h.isEmpty() || p !in 1..65535) null else (h to p)
+    } else {
+        val colon = authority.lastIndexOf(':')
+        if (colon <= 0) return null
+        val h = authority.substring(0, colon).trim()
+        val p = authority.substring(colon + 1).trim().toIntOrNull() ?: return null
+        if (h.isEmpty() || h.contains(':') || p !in 1..65535) null else (h to p)
+    }
+}
+
+private suspend fun pingSubscriptionNodes(
+    nodes: List<SubscriptionNodeItem>,
+    onProgress: (Int, Int) -> Unit,
+): Map<String, Int?> = withContext(Dispatchers.IO) {
+    val nodeEndpoints = nodes.map { it.uri to extractEndpointForPing(it) }
+    val uniqueEndpoints = nodeEndpoints.mapNotNull { it.second }.distinct()
+    val totalUnique = uniqueEndpoints.size
+    if (totalUnique == 0) {
+        return@withContext nodes.associate { it.uri to null }
+    }
+    val endpointRtts = java.util.concurrent.ConcurrentHashMap<Pair<String, Int>, Int?>()
+    val doneCount = java.util.concurrent.atomic.AtomicInteger(0)
+    coroutineScope {
+        uniqueEndpoints.chunked(24).forEach { batch ->
+            batch.map { ep ->
+                async {
+                    val rtt: Int? = runCatching {
+                        val resolved = InetAddress.getAllByName(ep.first)
+                        val target = resolved.firstOrNull { isPublicIpAddress(it) } ?: return@runCatching null
+                        val startNs = System.nanoTime()
+                        Socket().use { sock ->
+                            sock.connect(InetSocketAddress(target, ep.second), 2500)
+                        }
+                        val ms = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceIn(1, 9999)
+                        ms
+                    }.getOrNull()
+                    if (rtt != null) {
+                        endpointRtts[ep] = rtt
+                    }
+                    val cur = doneCount.incrementAndGet()
+                    withContext(Dispatchers.Main) {
+                        onProgress(cur, totalUnique)
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+    nodeEndpoints.associate { (uri, ep) ->
+        uri to (ep?.let { endpointRtts[it] })
+    }
+}
 
 private fun isPublicIpAddress(addr: InetAddress): Boolean {
     if (addr.isAnyLocalAddress ||
@@ -181,7 +346,7 @@ private fun computeStableAndroidHwid(context: Context): String {
 private fun fetchSubscriptionHttpsSsrfSafe(context: Context, rawUrl: String): Pair<String, String?> {
     var currentUrl = rawUrl.trim()
     val maxRedirects = 3
-    val maxBodyBytes = 1_048_576
+    val maxBodyBytes = 16 * 1024 * 1024
     val hwid = computeStableAndroidHwid(context)
     val deviceOsVer = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: "14"
     val deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }.take(64)
@@ -200,8 +365,8 @@ private fun fetchSubscriptionHttpsSsrfSafe(context: Context, rawUrl: String): Pa
         }
         val conn = (parsed.openConnection() as HttpsURLConnection).apply {
             instanceFollowRedirects = false
-            connectTimeout = 10_000
-            readTimeout = 10_000
+            connectTimeout = 15_000
+            readTimeout = 20_000
             requestMethod = "GET"
             setRequestProperty("User-Agent", "Happ/2.4.0")
             setRequestProperty("Accept", "text/plain, application/json, */*")
@@ -227,17 +392,21 @@ private fun fetchSubscriptionHttpsSsrfSafe(context: Context, rawUrl: String): Pa
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code при загрузке подписки")
             }
+            val declaredLen = conn.contentLengthLong
+            if (declaredLen > maxBodyBytes) {
+                throw IllegalStateException("Подписка превышает лимит 16 МБ")
+            }
             val title = decodeProfileTitle(conn.getHeaderField("Profile-Title"))
             val body = conn.inputStream.use { input ->
                 val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
+                val buf = ByteArray(16384)
                 var total = 0
                 while (true) {
                     val n = input.read(buf)
                     if (n <= 0) break
                     total += n
                     if (total > maxBodyBytes) {
-                        throw IllegalStateException("Подписка превышает лимит 1 МБ")
+                        throw IllegalStateException("Подписка превышает лимит 16 МБ")
                     }
                     out.write(buf, 0, n)
                 }
@@ -338,6 +507,8 @@ private object VpnSecretStore {
                                 uri = uri,
                                 protocol = o.optString("protocol", ""),
                                 summary = o.optString("summary", ""),
+                                host = o.optString("host", ""),
+                                port = o.optInt("port", 0),
                             ),
                         )
                     }
@@ -374,7 +545,9 @@ private object VpnSecretStore {
                     .put("name", node.name)
                     .put("uri", node.uri)
                     .put("protocol", node.protocol)
-                    .put("summary", node.summary),
+                    .put("summary", node.summary)
+                    .put("host", node.host)
+                    .put("port", node.port),
             )
         }
         prefs.edit()
@@ -928,6 +1101,13 @@ private fun ZeroDpiMobileApp() {
     var subNodes by remember { mutableStateOf(VpnSecretStore.loadSubNodes(prefs)) }
     var selectedSubNodeName by remember { mutableStateOf(VpnSecretStore.loadSubNodeName(prefs)) }
     var subLoading by remember { mutableStateOf(false) }
+    var subPings by remember { mutableStateOf<Map<String, Int?>>(emptyMap()) }
+    var subPinging by remember { mutableStateOf(false) }
+    var subPingProgress by remember { mutableStateOf("") }
+    var sortSubByPing by remember { mutableStateOf(false) }
+    var showVpnPickerSheet by remember { mutableStateOf(false) }
+    var showVpnKeyEditor by remember { mutableStateOf(false) }
+    var selectedSubGroup by remember { mutableStateOf("") }
 
     var syncInput by remember { mutableStateOf("") }
     var importedSync by remember { mutableStateOf(loadStoredSync(prefs)) }
@@ -1649,6 +1829,14 @@ private fun ZeroDpiMobileApp() {
                     subNodes = subNodes,
                     selectedSubNodeName = selectedSubNodeName,
                     subLoading = subLoading,
+                    subPings = subPings,
+                    subPinging = subPinging,
+                    subPingProgress = subPingProgress,
+                    sortSubByPing = sortSubByPing,
+                    showVpnKeyEditor = showVpnKeyEditor,
+                    onToggleVpnKeyEditor = { showVpnKeyEditor = !showVpnKeyEditor },
+                    onOpenVpnPicker = { showVpnPickerSheet = true },
+                    onToggleSortSubByPing = { sortSubByPing = !sortSubByPing },
                     exclusions = disallowedPackages,
                     showExclusions = showExclusions,
                     happExportPreview = happExportPreview,
@@ -1764,6 +1952,8 @@ private fun ZeroDpiMobileApp() {
                                                                 uri = nodeUri,
                                                                 protocol = o.optString("protocol", ""),
                                                                 summary = o.optString("summary", ""),
+                                                                host = o.optString("host", ""),
+                                                                port = o.optInt("port", 0),
                                                             ),
                                                         )
                                                     }
@@ -1784,6 +1974,10 @@ private fun ZeroDpiMobileApp() {
                                                     val displaySummary = "${chosen.name}$titleTag · $nodeSummary"
                                                     savedSubUrl = trimmed
                                                     subNodes = parsedNodes
+                                                    subPings = emptyMap()
+                                                    sortSubByPing = false
+                                                    selectedSubGroup = ""
+                                                    showVpnKeyEditor = false
                                                     selectedSubNodeName = chosen.name
                                                     savedVpnUri = chosen.uri
                                                     savedVpnSummary = displaySummary
@@ -1816,6 +2010,10 @@ private fun ZeroDpiMobileApp() {
                                     val summary = res.optString("summary", "VPN ключ сохранён")
                                     savedSubUrl = ""
                                     subNodes = emptyList()
+                                    subPings = emptyMap()
+                                    sortSubByPing = false
+                                    selectedSubGroup = ""
+                                    showVpnKeyEditor = false
                                     selectedSubNodeName = ""
                                     savedVpnUri = trimmed
                                     savedVpnSummary = summary
@@ -1857,6 +2055,8 @@ private fun ZeroDpiMobileApp() {
                                                             uri = nodeUri,
                                                             protocol = o.optString("protocol", ""),
                                                             summary = o.optString("summary", ""),
+                                                            host = o.optString("host", ""),
+                                                            port = o.optInt("port", 0),
                                                         ),
                                                     )
                                                 }
@@ -1876,6 +2076,9 @@ private fun ZeroDpiMobileApp() {
                                                 val titleTag = title?.let { " [$it]" }.orEmpty()
                                                 val displaySummary = "${chosen.name}$titleTag · $nodeSummary"
                                                 subNodes = parsedNodes
+                                                subPings = emptyMap()
+                                                sortSubByPing = false
+                                                selectedSubGroup = ""
                                                 selectedSubNodeName = chosen.name
                                                 savedVpnUri = chosen.uri
                                                 savedVpnSummary = displaySummary
@@ -1901,6 +2104,68 @@ private fun ZeroDpiMobileApp() {
                             }
                         }
                     },
+                    onPingVpnSub = {
+                        if (subNodes.isEmpty()) {
+                            notify("Нет серверов для пинга")
+                        } else if (!subPinging && !subLoading) {
+                            subPinging = true
+                            subPingProgress = "0/${subNodes.size}"
+                            scope.launch {
+                                try {
+                                    val results = pingSubscriptionNodes(subNodes) { done, total ->
+                                        subPingProgress = "$done/$total"
+                                    }
+                                    subPings = results
+                                    sortSubByPing = true
+                                    val okRtts = results.values.filterNotNull()
+                                    val minMs = okRtts.minOrNull()
+                                    if (minMs != null) {
+                                        notify("Пинг готов: ${okRtts.size}/${subNodes.size} доступно (лучший ${minMs} ms)")
+                                    } else {
+                                        notify("Ни один сервер не ответил на пинг")
+                                    }
+                                } catch (e: Throwable) {
+                                    notify("Ошибка пинга: ${e.message ?: e.javaClass.simpleName}")
+                                } finally {
+                                    subPinging = false
+                                    subPingProgress = ""
+                                }
+                            }
+                        }
+                    },
+                    onSelectFastestSubNode = {
+                        val fastest = subNodes
+                            .mapNotNull { n -> subPings[n.uri]?.let { ms -> n to ms } }
+                            .minByOrNull { it.second }
+                            ?.first
+                        if (fastest == null) {
+                            notify("Сначала нажмите «Пинг»")
+                        } else {
+                            scope.launch {
+                                val validRes = withContext(Dispatchers.IO) { NativeBridge.validateVpnUri(fastest.uri) }
+                                if (validRes.optBoolean("ok", false) && validRes.optBoolean("valid", false)) {
+                                    val nodeSummary = validRes.optString("summary", fastest.summary)
+                                    val ms = subPings[fastest.uri]
+                                    val displaySummary = "${fastest.name} · $nodeSummary"
+                                    selectedSubNodeName = fastest.name
+                                    savedVpnUri = fastest.uri
+                                    savedVpnSummary = displaySummary
+                                    VpnSecretStore.saveSubscription(
+                                        prefs = prefs,
+                                        subUrl = savedSubUrl,
+                                        nodeUri = fastest.uri,
+                                        summary = displaySummary,
+                                        selectedNodeName = fastest.name,
+                                        nodes = subNodes,
+                                    )
+                                    notify("Выбран лучший: ${fastest.name}${ms?.let { " (${it} ms)" }.orEmpty()}")
+                                    showVpnPickerSheet = false
+                                } else {
+                                    notify("Некорректный узел: ${validRes.optString("error")}")
+                                }
+                            }
+                        }
+                    },
                     onSelectSubNode = { node ->
                         scope.launch {
                             val validRes = withContext(Dispatchers.IO) { NativeBridge.validateVpnUri(node.uri) }
@@ -1919,6 +2184,7 @@ private fun ZeroDpiMobileApp() {
                                     nodes = subNodes,
                                 )
                                 notify("Выбран узел: ${node.name}")
+                                showVpnPickerSheet = false
                             } else {
                                 notify("Некорректный узел: ${validRes.optString("error")}")
                             }
@@ -1929,10 +2195,15 @@ private fun ZeroDpiMobileApp() {
                         savedVpnSummary = ""
                         savedSubUrl = ""
                         subNodes = emptyList()
+                        subPings = emptyMap()
+                        sortSubByPing = false
+                        selectedSubGroup = ""
+                        showVpnPickerSheet = false
+                        showVpnKeyEditor = false
                         selectedSubNodeName = ""
                         vpnUriInput = ""
                         VpnSecretStore.clear(prefs)
-                        notify("Личный VPN-ключ удалён")
+                        notify("Подписка и VPN-ключ удалены")
                     },
                     onExportHapp = {
                         scope.launch {
@@ -1990,6 +2261,193 @@ private fun ZeroDpiMobileApp() {
                 )
             }
         }
+    }
+
+    if (showVpnPickerSheet && savedSubUrl.isNotBlank()) {
+        VpnServerPickerSheet(
+            subNodes = subNodes,
+            selectedSubNodeName = selectedSubNodeName,
+            subLoading = subLoading,
+            subPings = subPings,
+            subPinging = subPinging,
+            subPingProgress = subPingProgress,
+            sortSubByPing = sortSubByPing,
+            selectedGroup = selectedSubGroup,
+            onSelectGroup = { selectedSubGroup = it },
+            onToggleSortByPing = { sortSubByPing = !sortSubByPing },
+            onPingVpnSub = {
+                if (subNodes.isEmpty()) {
+                    notify("Нет серверов для пинга")
+                } else if (!subPinging && !subLoading) {
+                    subPinging = true
+                    subPingProgress = "0/${subNodes.size}"
+                    scope.launch {
+                        try {
+                            val results = pingSubscriptionNodes(subNodes) { done, total ->
+                                subPingProgress = "$done/$total"
+                            }
+                            subPings = results
+                            sortSubByPing = true
+                            val okRtts = results.values.filterNotNull()
+                            val minMs = okRtts.minOrNull()
+                            if (minMs != null) {
+                                notify("Пинг готов: ${okRtts.size}/${subNodes.size} доступно (лучший ${minMs} ms)")
+                            } else {
+                                notify("Ни один сервер не ответил на пинг")
+                            }
+                        } catch (e: Throwable) {
+                            notify("Ошибка пинга: ${e.message ?: e.javaClass.simpleName}")
+                        } finally {
+                            subPinging = false
+                            subPingProgress = ""
+                        }
+                    }
+                }
+            },
+            onRefreshVpnSub = {
+                val sub = savedSubUrl.trim()
+                if (sub.isNotEmpty() && !subLoading) {
+                    subLoading = true
+                    scope.launch {
+                        try {
+                            val (body, title) = withContext(Dispatchers.IO) {
+                                fetchSubscriptionHttpsSsrfSafe(context, sub)
+                            }
+                            val parsedJson = withContext(Dispatchers.IO) {
+                                NativeBridge.parseSubscriptionBodyJson(body)
+                            }
+                            if (!parsedJson.optBoolean("ok", false)) {
+                                notify("Ошибка обновления: ${parsedJson.optString("error")}")
+                            } else {
+                                val arr = parsedJson.optJSONArray("nodes") ?: JSONArray()
+                                val parsedNodes = buildList {
+                                    for (i in 0 until arr.length()) {
+                                        val o = arr.optJSONObject(i) ?: continue
+                                        val nodeUri = o.optString("uri", "").trim()
+                                        if (nodeUri.isNotEmpty()) {
+                                            add(
+                                                SubscriptionNodeItem(
+                                                    name = o.optString("name", "").ifBlank { "Узел #${i + 1}" },
+                                                    uri = nodeUri,
+                                                    protocol = o.optString("protocol", ""),
+                                                    summary = o.optString("summary", ""),
+                                                    host = o.optString("host", ""),
+                                                    port = o.optInt("port", 0),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                                val chosen = parsedNodes.firstOrNull {
+                                    it.name.equals(selectedSubNodeName, ignoreCase = true)
+                                } ?: parsedNodes.firstOrNull()
+                                if (chosen != null) {
+                                    val validRes = withContext(Dispatchers.IO) {
+                                        NativeBridge.validateVpnUri(chosen.uri)
+                                    }
+                                    if (validRes.optBoolean("ok", false) && validRes.optBoolean("valid", false)) {
+                                        val nodeSummary = validRes.optString("summary", chosen.summary)
+                                        val titleTag = title?.let { " [$it]" }.orEmpty()
+                                        val displaySummary = "${chosen.name}$titleTag · $nodeSummary"
+                                        subNodes = parsedNodes
+                                        subPings = emptyMap()
+                                        sortSubByPing = false
+                                        selectedSubGroup = ""
+                                        selectedSubNodeName = chosen.name
+                                        savedVpnUri = chosen.uri
+                                        savedVpnSummary = displaySummary
+                                        VpnSecretStore.saveSubscription(
+                                            prefs = prefs,
+                                            subUrl = sub,
+                                            nodeUri = chosen.uri,
+                                            summary = displaySummary,
+                                            selectedNodeName = chosen.name,
+                                            nodes = parsedNodes,
+                                        )
+                                        notify("Подписка обновлена (${parsedNodes.size} узлов)")
+                                    }
+                                }
+                            }
+                        } catch (e: Throwable) {
+                            notify("Не удалось обновить подписку: ${e.message ?: e.javaClass.simpleName}")
+                        } finally {
+                            subLoading = false
+                        }
+                    }
+                }
+            },
+            onSelectFastest = {
+                val fastest = subNodes
+                    .mapNotNull { n -> subPings[n.uri]?.let { ms -> n to ms } }
+                    .minByOrNull { it.second }
+                    ?.first
+                if (fastest == null) {
+                    notify("Сначала нажмите «Пинг»")
+                } else {
+                    scope.launch {
+                        val validRes = withContext(Dispatchers.IO) { NativeBridge.validateVpnUri(fastest.uri) }
+                        if (validRes.optBoolean("ok", false) && validRes.optBoolean("valid", false)) {
+                            val nodeSummary = validRes.optString("summary", fastest.summary)
+                            val ms = subPings[fastest.uri]
+                            val displaySummary = "${fastest.name} · $nodeSummary"
+                            selectedSubNodeName = fastest.name
+                            savedVpnUri = fastest.uri
+                            savedVpnSummary = displaySummary
+                            VpnSecretStore.saveSubscription(
+                                prefs = prefs,
+                                subUrl = savedSubUrl,
+                                nodeUri = fastest.uri,
+                                summary = displaySummary,
+                                selectedNodeName = fastest.name,
+                                nodes = subNodes,
+                            )
+                            notify("Выбран лучший: ${fastest.name}${ms?.let { " (${it} ms)" }.orEmpty()}")
+                            showVpnPickerSheet = false
+                        }
+                    }
+                }
+            },
+            onSelectNode = { node ->
+                scope.launch {
+                    val validRes = withContext(Dispatchers.IO) { NativeBridge.validateVpnUri(node.uri) }
+                    if (validRes.optBoolean("ok", false) && validRes.optBoolean("valid", false)) {
+                        val nodeSummary = validRes.optString("summary", node.summary)
+                        val displaySummary = "${node.name} · $nodeSummary"
+                        selectedSubNodeName = node.name
+                        savedVpnUri = node.uri
+                        savedVpnSummary = displaySummary
+                        VpnSecretStore.saveSubscription(
+                            prefs = prefs,
+                            subUrl = savedSubUrl,
+                            nodeUri = node.uri,
+                            summary = displaySummary,
+                            selectedNodeName = node.name,
+                            nodes = subNodes,
+                        )
+                        notify("Выбран узел: ${node.name}")
+                        showVpnPickerSheet = false
+                    } else {
+                        notify("Некорректный узел: ${validRes.optString("error")}")
+                    }
+                }
+            },
+            onDeleteSubscription = {
+                savedVpnUri = ""
+                savedVpnSummary = ""
+                savedSubUrl = ""
+                subNodes = emptyList()
+                subPings = emptyMap()
+                sortSubByPing = false
+                selectedSubGroup = ""
+                showVpnPickerSheet = false
+                showVpnKeyEditor = false
+                selectedSubNodeName = ""
+                vpnUriInput = ""
+                VpnSecretStore.clear(prefs)
+                notify("Подписка и VPN-ключ удалены")
+            },
+            onDismiss = { showVpnPickerSheet = false },
+        )
     }
 }
 
@@ -2618,6 +3076,16 @@ private fun RoutesTabContent(
     subNodes: List<SubscriptionNodeItem>,
     selectedSubNodeName: String,
     subLoading: Boolean,
+    subPings: Map<String, Int?>,
+    subPinging: Boolean,
+    subPingProgress: String,
+    sortSubByPing: Boolean,
+    showVpnKeyEditor: Boolean,
+    onToggleVpnKeyEditor: () -> Unit,
+    onOpenVpnPicker: () -> Unit,
+    onToggleSortSubByPing: () -> Unit,
+    onPingVpnSub: () -> Unit,
+    onSelectFastestSubNode: () -> Unit,
     exclusions: List<String>,
     showExclusions: Boolean,
     happExportPreview: String,
@@ -2699,7 +3167,7 @@ private fun RoutesTabContent(
         borderColor = if (hasVpnKey) Color(0x7322C55E) else ZeroDpiColors.Grid,
     ) {
         SectionHeader(
-            title = "02 // ЛИЧНЫЙ VPN-КЛЮЧ",
+            title = if (hasSubscription) "02 // ЛИЧНАЯ ПОДПИСКА" else "02 // ЛИЧНЫЙ VPN-КЛЮЧ",
             rightText = when {
                 subLoading -> "ЗАГРУЗКА…"
                 hasVpnKey -> "ГОТОВ"
@@ -2707,7 +3175,103 @@ private fun RoutesTabContent(
             },
             rightColor = if (hasVpnKey) ZeroDpiColors.OkText else ZeroDpiColors.Muted,
         )
-        if (hasVpnKey) {
+        if (hasSubscription) {
+            val activeNode = subNodes.firstOrNull {
+                it.name.equals(selectedSubNodeName, ignoreCase = true)
+            }
+            val activePingTested = activeNode != null && subPings.containsKey(activeNode.uri)
+            val activePingMs = activeNode?.let { subPings[it.uri] }
+            val (activePingText, activePingColor) = when {
+                activePingMs != null && activePingMs < 120 -> "${activePingMs} ms" to ZeroDpiColors.OkText
+                activePingMs != null && activePingMs < 300 -> "${activePingMs} ms" to ZeroDpiColors.WarnText
+                activePingMs != null -> "${activePingMs} ms" to ZeroDpiColors.BadText
+                activePingTested -> "таймаут" to ZeroDpiColors.BadText
+                else -> "" to ZeroDpiColors.Muted
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(ZeroDpiColors.Inset)
+                    .border(1.dp, ZeroDpiColors.Accent, RoundedCornerShape(3.dp))
+                    .clickable(enabled = !subLoading) {
+                        if (subNodes.isNotEmpty()) {
+                            onOpenVpnPicker()
+                        } else {
+                            onRefreshVpnSub()
+                        }
+                    }
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = activeNode?.name ?: selectedSubNodeName.ifBlank { "Сервер подписки" },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ZeroDpiColors.Accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (subNodes.isNotEmpty()) {
+                            "Нажмите, чтобы выбрать из ${subNodes.size} серверов ›"
+                        } else {
+                            "Нажмите «↻ Обновить» для загрузки серверов"
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = ZeroDpiColors.Muted,
+                    )
+                }
+                if (activePingText.isNotEmpty()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = activePingText,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = activePingColor,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TacticalButton(
+                    text = if (subPinging) "Пинг $subPingProgress" else "⚡ Пинг",
+                    onClick = onPingVpnSub,
+                    tone = ButtonTone.ACCENT,
+                    enabled = !subLoading && !subPinging && subNodes.isNotEmpty(),
+                    modifier = Modifier.weight(1f),
+                )
+                TacticalButton(
+                    text = if (subLoading) "Обновл…" else "↻ Обновить",
+                    onClick = onRefreshVpnSub,
+                    enabled = !subLoading && !subPinging,
+                    modifier = Modifier.weight(1f),
+                )
+                TacticalButton(
+                    text = "Удалить",
+                    onClick = onClearVpnUri,
+                    tone = ButtonTone.STOP,
+                    enabled = !subLoading && !subPinging,
+                    modifier = Modifier.weight(0.95f),
+                )
+            }
+            Spacer(modifier = Modifier.height(7.dp))
+            TacticalButton(
+                text = if (showVpnKeyEditor) "Скрыть ввод ключа" else "+ Заменить подписку / ключ",
+                onClick = onToggleVpnKeyEditor,
+                enabled = !subLoading && !subPinging,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else if (hasVpnKey) {
             Text(
                 savedVpnSummary,
                 modifier = Modifier
@@ -2721,103 +3285,57 @@ private fun RoutesTabContent(
                 color = ZeroDpiColors.OkText,
             )
             Spacer(modifier = Modifier.height(8.dp))
-        }
-        if (subNodes.isNotEmpty()) {
-            Text(
-                text = "Узлы подписки (${subNodes.size}):",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = ZeroDpiColors.Muted,
-            )
-            Spacer(modifier = Modifier.height(5.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                subNodes.forEach { node ->
-                    val isSelected = node.name.equals(selectedSubNodeName, ignoreCase = true)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(if (isSelected) Color(0x1F22D3EE) else ZeroDpiColors.Inset)
-                            .border(
-                                1.dp,
-                                if (isSelected) ZeroDpiColors.Accent else ZeroDpiColors.Grid,
-                                RoundedCornerShape(2.dp),
-                            )
-                            .clickable { onSelectSubNode(node) }
-                            .padding(horizontal = 9.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = node.name,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSelected) ZeroDpiColors.Accent else ZeroDpiColors.Text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = node.protocol.uppercase(),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            color = if (isSelected) ZeroDpiColors.OkText else ZeroDpiColors.Muted,
-                        )
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-        }
-        OutlinedTextField(
-            value = vpnUriInput,
-            onValueChange = onVpnUriInputChange,
-            placeholder = {
-                Text(
-                    "https://sub... / vless:// / trojan:// / hy2:// / ss:// / wg://",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = ZeroDpiColors.Muted,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TacticalButton(
+                    text = "Удалить ключ",
+                    onClick = onClearVpnUri,
+                    tone = ButtonTone.STOP,
+                    enabled = !subLoading,
+                    modifier = Modifier.weight(1f),
                 )
-            },
-            modifier = Modifier.fillMaxWidth(),
-            maxLines = 2,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = ZeroDpiColors.Accent,
-                unfocusedBorderColor = ZeroDpiColors.Grid,
-                focusedContainerColor = ZeroDpiColors.Inset,
-                unfocusedContainerColor = ZeroDpiColors.Inset,
-                focusedTextColor = ZeroDpiColors.Accent,
-                unfocusedTextColor = ZeroDpiColors.Accent,
-            ),
-        )
-        Spacer(modifier = Modifier.height(9.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+                TacticalButton(
+                    text = if (showVpnKeyEditor) "Скрыть" else "+ Заменить",
+                    onClick = onToggleVpnKeyEditor,
+                    enabled = !subLoading,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        if (!hasVpnKey || showVpnKeyEditor) {
+            if (hasVpnKey) {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+            OutlinedTextField(
+                value = vpnUriInput,
+                onValueChange = onVpnUriInputChange,
+                placeholder = {
+                    Text(
+                        "https://sub... / vless:// / trojan:// / hy2:// / ss:// / wg://",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = ZeroDpiColors.Muted,
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 2,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ZeroDpiColors.Accent,
+                    unfocusedBorderColor = ZeroDpiColors.Grid,
+                    focusedContainerColor = ZeroDpiColors.Inset,
+                    unfocusedContainerColor = ZeroDpiColors.Inset,
+                    focusedTextColor = ZeroDpiColors.Accent,
+                    unfocusedTextColor = ZeroDpiColors.Accent,
+                ),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             TacticalButton(
                 text = if (subLoading) "Загрузка…" else "Сохранить",
                 onClick = onSaveVpnUri,
                 tone = ButtonTone.CTA,
-                enabled = !subLoading,
-                modifier = Modifier.weight(1f),
-            )
-            TacticalButton(
-                text = "Очистить",
-                onClick = onClearVpnUri,
-                enabled = !subLoading,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        if (hasSubscription) {
-            Spacer(modifier = Modifier.height(7.dp))
-            TacticalButton(
-                text = if (subLoading) "Обновление подписки…" else "Обновить подписку",
-                onClick = onRefreshVpnSub,
-                tone = ButtonTone.ACCENT,
-                enabled = !subLoading,
+                enabled = !subLoading && !subPinging,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -3325,4 +3843,299 @@ private fun formatBytes(bytes: Long): String {
 private fun copyToClipboard(context: Context, label: String, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+@Composable
+private fun VpnServerPickerSheet(
+    subNodes: List<SubscriptionNodeItem>,
+    selectedSubNodeName: String,
+    subLoading: Boolean,
+    subPings: Map<String, Int?>,
+    subPinging: Boolean,
+    subPingProgress: String,
+    sortSubByPing: Boolean,
+    selectedGroup: String,
+    onSelectGroup: (String) -> Unit,
+    onToggleSortByPing: () -> Unit,
+    onPingVpnSub: () -> Unit,
+    onRefreshVpnSub: () -> Unit,
+    onSelectFastest: () -> Unit,
+    onSelectNode: (SubscriptionNodeItem) -> Unit,
+    onDeleteSubscription: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var search by remember { mutableStateOf("") }
+    val chips = remember(subNodes) { buildAndroidFilterChips(subNodes) }
+    val okRtts = remember(subPings) { subPings.values.filterNotNull() }
+    val hasAnyPing = okRtts.isNotEmpty()
+    val q = search.trim().lowercase()
+    val filteredNodes = remember(subNodes, subPings, sortSubByPing, selectedGroup, q) {
+        val base = subNodes.filter { n ->
+            val groupOk = selectedGroup.isEmpty() ||
+                classifyAndroidNodeGroup(n.name)?.first == selectedGroup
+            val qOk = q.isEmpty() ||
+                n.name.lowercase().contains(q) ||
+                n.protocol.lowercase().contains(q)
+            groupOk && qOk
+        }
+        if (sortSubByPing) {
+            base.sortedWith(
+                compareBy<SubscriptionNodeItem>(
+                    { node ->
+                        val tested = subPings.containsKey(node.uri)
+                        val ms = subPings[node.uri]
+                        when {
+                            ms != null -> 0
+                            !tested -> 1
+                            else -> 2
+                        }
+                    },
+                    { node -> subPings[node.uri] ?: Int.MAX_VALUE },
+                ),
+            )
+        } else {
+            base
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xB804070C))
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.86f)
+                    .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                    .background(ZeroDpiColors.Panel)
+                    .border(
+                        1.5.dp,
+                        ZeroDpiColors.Accent,
+                        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                    )
+                    .clickable(enabled = false) {}
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(44.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(ZeroDpiColors.Grid)
+                        .align(Alignment.CenterHorizontally),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "СЕРВЕРЫ ПОДПИСКИ (${subNodes.size})",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ZeroDpiColors.Accent,
+                        )
+                        val bestMs = okRtts.minOrNull()
+                        Text(
+                            text = if (bestMs != null) {
+                                "${okRtts.size} доступно · лучший $bestMs ms"
+                            } else {
+                                "Нажмите «⚡ Пинг» для проверки скорости"
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = if (bestMs != null) ZeroDpiColors.OkText else ZeroDpiColors.Muted,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TacticalButton(
+                            text = "Удалить",
+                            onClick = onDeleteSubscription,
+                            tone = ButtonTone.STOP,
+                            enabled = !subLoading && !subPinging,
+                        )
+                        TacticalButton(
+                            text = "✕",
+                            onClick = onDismiss,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TacticalButton(
+                        text = if (subPinging) "Пинг $subPingProgress" else "⚡ Пинг",
+                        onClick = onPingVpnSub,
+                        tone = ButtonTone.ACCENT,
+                        enabled = !subLoading && !subPinging && subNodes.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TacticalButton(
+                        text = "⚡ Лучший",
+                        onClick = onSelectFastest,
+                        tone = ButtonTone.CTA,
+                        enabled = hasAnyPing && !subPinging,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TacticalButton(
+                        text = if (subLoading) "Обн…" else "↻ Обнов.",
+                        onClick = onRefreshVpnSub,
+                        enabled = !subLoading && !subPinging,
+                        modifier = Modifier.weight(0.95f),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    chips.forEach { (key, label, cnt) ->
+                        val active = selectedGroup == key
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(if (active) Color(0x2422D3EE) else ZeroDpiColors.Inset)
+                                .border(
+                                    1.dp,
+                                    if (active) ZeroDpiColors.Accent else ZeroDpiColors.Grid,
+                                    RoundedCornerShape(3.dp),
+                                )
+                                .clickable { onSelectGroup(key) }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = "$label ($cnt)",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) ZeroDpiColors.Accent else ZeroDpiColors.Muted,
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                "Поиск сервера...",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = ZeroDpiColors.Muted,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ZeroDpiColors.Accent,
+                            unfocusedBorderColor = ZeroDpiColors.Grid,
+                            focusedContainerColor = ZeroDpiColors.Inset,
+                            unfocusedContainerColor = ZeroDpiColors.Inset,
+                            focusedTextColor = ZeroDpiColors.Accent,
+                            unfocusedTextColor = ZeroDpiColors.Accent,
+                        ),
+                    )
+                    TacticalButton(
+                        text = if (sortSubByPing) "По пингу ↓" else "По списку",
+                        onClick = onToggleSortByPing,
+                        tone = if (sortSubByPing) ButtonTone.ACCENT else ButtonTone.NEUTRAL,
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(ZeroDpiColors.Inset)
+                        .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(4.dp))
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (filteredNodes.isEmpty()) {
+                        item {
+                            Text(
+                                text = "Серверы по фильтру не найдены",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = ZeroDpiColors.Muted,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    } else {
+                        items(filteredNodes, key = { "${it.name}|${it.uri}" }) { node ->
+                            val isSelected = node.name.equals(selectedSubNodeName, ignoreCase = true)
+                            val pingTested = subPings.containsKey(node.uri)
+                            val pingMs = subPings[node.uri]
+                            val (pingText, pingColor) = when {
+                                pingMs != null && pingMs < 120 -> "${pingMs} ms" to ZeroDpiColors.OkText
+                                pingMs != null && pingMs < 300 -> "${pingMs} ms" to ZeroDpiColors.WarnText
+                                pingMs != null -> "${pingMs} ms" to ZeroDpiColors.BadText
+                                pingTested -> "таймаут" to ZeroDpiColors.BadText
+                                else -> "—" to ZeroDpiColors.Muted
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(if (isSelected) Color(0x2222D3EE) else ZeroDpiColors.Panel)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) ZeroDpiColors.Accent else ZeroDpiColors.Grid,
+                                        RoundedCornerShape(3.dp),
+                                    )
+                                    .clickable { onSelectNode(node) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = node.name,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) ZeroDpiColors.Accent else ZeroDpiColors.Text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = node.protocol.uppercase(),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 9.5.sp,
+                                        color = if (isSelected) ZeroDpiColors.OkText else ZeroDpiColors.Muted,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = pingText,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = pingColor,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

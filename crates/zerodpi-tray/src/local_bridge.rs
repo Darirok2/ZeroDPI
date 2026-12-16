@@ -105,19 +105,9 @@ pub fn save_token_file(path: &Path, token: &str) -> Result<()> {
     }
 
     if let Err(err) = fs::rename(&tmp_path, path) {
-        #[cfg(windows)]
-        {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path).with_context(|| {
-                format!("failed to persist token file {}: {err}", path.display())
-            })?;
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err)
-                .with_context(|| format!("failed to rename token file to {}", path.display()));
-        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to persist token file {}", path.display()));
     }
 
     Ok(())
@@ -219,7 +209,7 @@ fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
                 let _ = CloseHandle(token);
                 return None;
             }
-            let mut buf = vec![0u8; needed as usize];
+            let mut buf = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
             let ok = GetTokenInformation(
                 token,
                 TOKEN_USER_CLASS,
@@ -228,7 +218,7 @@ fn apply_owner_only_file_permissions(path: &Path) -> Result<()> {
                 &mut needed,
             );
             let _ = CloseHandle(token);
-            if ok == 0 {
+            if ok == 0 || (needed as usize) < std::mem::size_of::<TokenUser>() {
                 return None;
             }
             let tu = &*(buf.as_ptr().cast::<TokenUser>());
@@ -398,6 +388,7 @@ impl LocalBridgeServer {
     }
 
     pub async fn run_until_shutdown(self, mut shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
@@ -409,13 +400,15 @@ impl LocalBridgeServer {
                             if !peer_addr.ip().is_loopback() {
                                 continue;
                             }
+                            let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                             let state = Arc::clone(&self.state);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let _ = handle_connection(stream, state).await;
                             });
                         }
-                        Err(err) => {
-                            return Err(err).context("local bridge accept failed");
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -435,7 +428,9 @@ struct HttpRequest {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
-    let mut reader = BufReader::new(stream);
+    let mut buffered = BufReader::new(stream);
+    // Keep prefetched body bytes when the header budget expires.
+    let mut reader = (&mut buffered).take(MAX_HEADER_BYTES as u64 + 1);
     let mut request_line = String::new();
     let n = reader.read_line(&mut request_line).await?;
     if n == 0 {
@@ -460,7 +455,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         .unwrap_or(raw_target)
         .to_string();
 
+    const SINGLETON_HEADERS: &[&str] = &[
+        "content-length",
+        "host",
+        "authorization",
+        "origin",
+        "cookie",
+        "x-zerodpi-token",
+        "access-control-request-private-network",
+    ];
     let mut total_header_bytes = request_line.len();
+    let mut seen_singletons = std::collections::HashSet::new();
     let mut content_length: usize = 0;
     let mut origin = None;
     let mut authorization = None;
@@ -480,11 +485,23 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((name, val)) = trimmed.split_once(':') {
-            let name_lower = name.trim().to_ascii_lowercase();
+        {
+            let (name, val) = trimmed.split_once(':').context("invalid header")?;
+            let name_lower = name.to_ascii_lowercase();
+            if name.is_empty()
+                || name.trim() != name
+                || name_lower == "transfer-encoding"
+                || (SINGLETON_HEADERS.contains(&name_lower.as_str())
+                    && !seen_singletons.insert(name_lower.clone()))
+            {
+                bail!("unsupported or duplicate header");
+            }
             let val_trimmed = val.trim();
             match name_lower.as_str() {
                 "content-length" => {
+                    if !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        bail!("invalid Content-Length");
+                    }
                     content_length = val_trimmed
                         .parse::<usize>()
                         .context("invalid Content-Length")?;
@@ -504,7 +521,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
 
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut body).await?;
+        buffered.read_exact(&mut body).await?;
     }
 
     Ok(HttpRequest {

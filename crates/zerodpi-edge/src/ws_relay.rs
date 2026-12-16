@@ -234,7 +234,7 @@ pub fn parse_relay_endpoint_url(
     };
 
     let target_authority = format_target_authority(target_host, target_port);
-    let encoded_target = target_authority.replace('[', "%5B").replace(']', "%5D");
+    let encoded_target = percent_encode_query_value(&target_authority);
     let path_and_query = if base_path.contains("target=") {
         base_path
     } else if base_path.contains('?') {
@@ -251,6 +251,19 @@ pub fn parse_relay_endpoint_url(
         path_and_query,
         target_authority,
     })
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn shared_tls_connector() -> Result<&'static TlsConnector, EdgeError> {
@@ -290,6 +303,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
         path: &str,
         extra_headers: &[(&str, &str)],
     ) -> Result<Self, EdgeError> {
+        if host.contains(['\r', '\n', '\0']) || path.contains(['\r', '\n', '\0']) {
+            return Err(EdgeError::HandshakeFailed(
+                "control characters in WebSocket host or path".into(),
+            ));
+        }
+        for (name, value) in extra_headers {
+            if name.contains(['\r', '\n', '\0', ':']) || value.contains(['\r', '\n', '\0']) {
+                return Err(EdgeError::HandshakeFailed(
+                    "control characters in WebSocket header".into(),
+                ));
+            }
+        }
         let rng = SystemRandom::new();
         let mut key_bytes = [0u8; 16];
         rng.fill(&mut key_bytes).map_err(|_| EdgeError::Rng)?;

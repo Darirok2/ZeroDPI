@@ -157,19 +157,19 @@ pub fn manual_hint(paths: &[PathBuf]) -> String {
     )
 }
 
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 pub fn build_elevated_script(paths: &[PathBuf]) -> String {
-    let list = paths
+    let encoded_items = paths
         .iter()
-        .map(|p| ps_quote(&p.to_string_lossy()))
+        .map(|p| {
+            let b64 = base64_std(p.to_string_lossy().as_bytes());
+            format!("'{b64}'")
+        })
         .collect::<Vec<_>>()
         .join(",");
     [
         "$ErrorActionPreference = 'Stop'".to_string(),
-        format!("$paths = @({list})"),
+        format!("$encodedPaths = @({encoded_items})"),
+        "$paths = @($encodedPaths | ForEach-Object { [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_)) })".to_string(),
         format!(
             "if (-not (Get-Command Add-MpPreference -ErrorAction SilentlyContinue)) {{ exit {EXIT_NO_CMDLET} }}"
         ),
@@ -238,7 +238,18 @@ fn powershell_exe() -> PathBuf {
             return p;
         }
     }
-    PathBuf::from("powershell.exe")
+    PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+#[cfg(windows)]
+fn explorer_exe() -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let p = PathBuf::from(root).join("explorer.exe");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(r"C:\Windows\explorer.exe")
 }
 
 pub fn describe_exit_code(code: Option<i32>, paths: &[PathBuf]) -> Result<String, String> {
@@ -313,7 +324,7 @@ pub fn add_defender_exclusions(paths: &[PathBuf]) -> Result<AvExclusionOutcome, 
 pub fn open_defender_settings() -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
+        std::process::Command::new(explorer_exe())
             .arg("windowsdefender://threatsettings")
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
@@ -353,13 +364,16 @@ mod tests {
 
     #[test]
     fn elevated_script_only_adds_path_exclusions() {
-        let script = build_elevated_script(&[
-            PathBuf::from(r"D:\Сеть\Zero DPI"),
-            PathBuf::from(r"D:\It's\ZeroDPI"),
-        ]);
+        let p1 = PathBuf::from(r"D:\Сеть\Zero DPI");
+        let p2 = PathBuf::from(r"D:\It's’‘‚‛\ZeroDPI");
+        let script = build_elevated_script(&[p1.clone(), p2.clone()]);
         assert!(script.contains("Add-MpPreference -ExclusionPath $paths"));
-        assert!(script.contains(r"'D:\Сеть\Zero DPI'"));
-        assert!(script.contains(r"'D:\It''s\ZeroDPI'"));
+        assert!(script.contains("FromBase64String"));
+        assert!(script.contains(&base64_std(p1.to_string_lossy().as_bytes())));
+        assert!(script.contains(&base64_std(p2.to_string_lossy().as_bytes())));
+        // Raw quote characters from paths must never be interpolated directly into PS source.
+        assert!(!script.contains("It's"));
+        assert!(!script.contains('\u{2019}'));
         assert!(!script.contains("ExclusionProcess"));
         assert!(!script.contains("DisableRealtime"));
     }

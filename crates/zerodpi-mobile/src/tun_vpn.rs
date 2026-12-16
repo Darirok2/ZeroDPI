@@ -68,6 +68,10 @@ pub fn parse_ipv4_packet(pkt: &[u8]) -> Option<ParsedIpv4Packet<'_>> {
     if total_len < ihl || total_len > pkt.len() {
         return None;
     }
+    // No fragment reassembly here. Never treat a fragment as a complete transport header.
+    if u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff != 0 {
+        return None;
+    }
     Some(ParsedIpv4Packet {
         protocol: pkt[9],
         src_ip: Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]),
@@ -91,6 +95,7 @@ fn internet_checksum(mut sum: u32, data: &[u8]) -> u16 {
 }
 
 /// Builds a valid IPv4 + UDP packet with computed IPv4 header and RFC 768 UDP checksums.
+/// Returns an empty buffer if the DF packet would exceed the TUN MTU.
 pub fn build_ipv4_udp_packet(
     src_ip: Ipv4Addr,
     src_port: u16,
@@ -98,7 +103,10 @@ pub fn build_ipv4_udp_packet(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let udp_len = 8usize.saturating_add(payload.len());
+    if payload.len() > TUN_MTU - 28 {
+        return Vec::new();
+    }
+    let udp_len = 8 + payload.len();
     let total_len = 20usize.saturating_add(udp_len);
     let mut out = vec![0u8; total_len];
 
@@ -927,7 +935,7 @@ impl UdpNatTable {
                         src.port(),
                         &buf[..n],
                     );
-                    if tx_out.send(ip_pkt).await.is_err() {
+                    if !ip_pkt.is_empty() && tx_out.send(ip_pkt).await.is_err() {
                         break;
                     }
                 }
@@ -1119,7 +1127,11 @@ impl DohDnsCache {
     }
 
     fn insert(&self, key: DnsCacheKey, wire_response: Vec<u8>) {
-        if wire_response.len() < 12 {
+        if wire_response.len() < 12
+            || wire_response.len() > TUN_MTU - 28
+            || wire_response[2] & 0x82 != 0x80
+            || wire_response[3] & 0x0f != 0
+        {
             return;
         }
         let mut guard = match self.entries.lock() {
@@ -1167,6 +1179,9 @@ impl DohResolver {
         let Some(key) = parse_dns_query_key(payload) else {
             return false;
         };
+        if payload.len() > TUN_MTU - 28 {
+            return false;
+        }
         if key.qtype == 65
             && let Some(empty_resp) = build_empty_dns_noerror(payload)
         {
@@ -1214,6 +1229,13 @@ impl DohResolver {
                     )
                     .await
                     {
+                        if resp.len() < 12
+                            || resp.len() > TUN_MTU - 28
+                            || resp[2] & 0x82 != 0x80
+                            || resp[3] & 0x0f == 2
+                        {
+                            continue;
+                        }
                         cache.insert(key, resp.clone());
                         if let Some(patched) = patch_dns_txid(&resp, txid) {
                             stats.doh_queries.fetch_add(1, Ordering::Relaxed);
@@ -1237,28 +1259,12 @@ impl DohResolver {
                 }
             }
 
-            // Captive portal / offline DNS fallback to original resolver over protected UDP.
-            if let Ok(udp_sock) = create_protected_udp_socket(false).await
-                && udp_sock
-                    .send_to(&query_bytes, SocketAddr::V4(dst))
-                    .await
-                    .is_ok()
-            {
-                let mut buf = [0u8; 2048];
-                if let Ok(Ok((n, _))) =
-                    tokio::time::timeout(Duration::from_secs(2), udp_sock.recv_from(&mut buf)).await
-                {
-                    stats.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
-                    let pkt = build_ipv4_udp_packet(
-                        *dst.ip(),
-                        dst.port(),
-                        *src.ip(),
-                        src.port(),
-                        &buf[..n],
-                    );
-                    let _ = tx_out.send(pkt).await;
-                    return;
-                }
+            // Keep DoH failures local. Never resend the question over plaintext UDP.
+            if let Some(mut failure) = build_empty_dns_noerror(&query_bytes) {
+                failure[3] |= 2; // SERVFAIL
+                let pkt =
+                    build_ipv4_udp_packet(*dst.ip(), dst.port(), *src.ip(), src.port(), &failure);
+                let _ = tx_out.send(pkt).await;
             }
             push_mobile_log(format!(
                 "DoH lookup failed for {} (qtype={})",
@@ -1368,6 +1374,11 @@ pub(crate) fn spawn_tun_fd_pump(
             return;
         };
         if parsed.protocol == 17 && parsed.payload.len() >= 8 {
+            if usize::from(u16::from_be_bytes([parsed.payload[4], parsed.payload[5]]))
+                != parsed.payload.len()
+            {
+                return;
+            }
             let sp = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
             let dp = u16::from_be_bytes([parsed.payload[2], parsed.payload[3]]);
             if dp == 443 {
@@ -1376,15 +1387,15 @@ pub(crate) fn spawn_tun_fd_pump(
                 }
                 return;
             }
-            if sp > 0 && dp == 53 && enable_doh {
-                let dns_payload = &parsed.payload[8..];
-                if doh.handle_dns_query(
-                    SocketAddrV4::new(parsed.src_ip, sp),
-                    SocketAddrV4::new(parsed.dst_ip, dp),
-                    dns_payload,
-                ) {
-                    return;
+            if dp == 53 && enable_doh {
+                if sp > 0 {
+                    doh.handle_dns_query(
+                        SocketAddrV4::new(parsed.src_ip, sp),
+                        SocketAddrV4::new(parsed.dst_ip, dp),
+                        &parsed.payload[8..],
+                    );
                 }
+                return;
             }
             if sp > 0 && dp > 0 {
                 udp_nat
@@ -1468,6 +1479,36 @@ pub(crate) fn spawn_tun_fd_pump(
 mod tests {
     use super::*;
     use crate::auto_probe::{MobileDesyncKind, build_probe_client_hello};
+
+    #[test]
+    fn rejects_fragments_and_oversized_udp() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let mut pkt = build_ipv4_udp_packet(ip, 1, ip, 2, &[0; TUN_MTU - 28]);
+        assert_eq!(pkt.len(), TUN_MTU);
+        assert!(parse_ipv4_packet(&pkt).is_some());
+        for flags in [0x2000u16, 1] {
+            pkt[6..8].copy_from_slice(&flags.to_be_bytes());
+            assert!(parse_ipv4_packet(&pkt).is_none());
+        }
+        assert!(build_ipv4_udp_packet(ip, 1, ip, 2, &[0; TUN_MTU - 27]).is_empty());
+    }
+
+    #[test]
+    fn dns_cache_skips_failed_and_truncated_replies() {
+        let query =
+            b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x03org\x00\x00\x01\x00\x01";
+        let cache = DohDnsCache::new();
+        let key = parse_dns_query_key(query).unwrap();
+        for flags in [[0x81, 0x82], [0x83, 0x80], [0x81, 0x80]] {
+            let mut reply = build_empty_dns_noerror(query).unwrap();
+            reply[2..4].copy_from_slice(&flags);
+            cache.insert(key.clone(), reply);
+            assert_eq!(
+                cache.get_patched(&key, [2, 3]).is_some(),
+                flags == [0x81, 0x80]
+            );
+        }
+    }
 
     #[test]
     fn ipv4_udp_packet_build_and_quic_fake_detection_work() {

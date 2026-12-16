@@ -818,6 +818,7 @@ mod win_pipe {
         pipe_name: &str,
         timeout: Duration,
     ) -> std::result::Result<HandleGuard, PipeConnectError> {
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
         let wide_name = to_wide(pipe_name);
         let deadline = Instant::now() + timeout;
 
@@ -829,7 +830,7 @@ mod win_pipe {
                     0,
                     null(),
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT,
                     null_mut(),
                 )
             };

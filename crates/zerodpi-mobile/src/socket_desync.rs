@@ -1994,6 +1994,7 @@ async fn serve_mobile_socks5_listener(
     split_hellos_sent: Arc<AtomicU64>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(512));
     loop {
         if *shutdown.borrow() {
             break;
@@ -2005,11 +2006,16 @@ async fn serve_mobile_socks5_listener(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let Ok((stream, _)) = accepted else {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                 let st = Arc::clone(&stats);
                 let sp = Arc::clone(&split_hellos_sent);
                 let pol = policy.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_mobile_socks5_client(
                         stream,
                         pol,
@@ -2039,95 +2045,105 @@ async fn handle_mobile_socks5_client(
     stats.connections_total.fetch_add(1, Ordering::Relaxed);
     let _ = client.set_nodelay(true);
 
-    let mut hdr = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut hdr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 greeting timeout"))??;
-    if hdr[0] != 0x05 || hdr[1] == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid SOCKS5 greeting",
-        ));
-    }
-    let mut methods = vec![0u8; usize::from(hdr[1])];
-    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut methods))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 methods timeout"))??;
-    if !methods.contains(&0x00) {
-        let _ = client.write_all(&[0x05, 0xFF]).await;
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SOCKS5 NO_AUTH required",
-        ));
-    }
-    client.write_all(&[0x05, 0x00]).await?;
-
-    let mut req_head = [0u8; 4];
-    tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut req_head))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 request timeout"))??;
-    if req_head[0] != 0x05 || req_head[1] != 0x01 {
-        let _ = send_socks5_reply(&mut client, 0x07).await;
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "only SOCKS5 CONNECT is supported",
-        ));
-    }
-
-    let atyp = req_head[3];
-    let mut raw_req = vec![0x05, 0x01, 0x00, atyp];
-    let (target_host, parsed_ip) = match atyp {
-        0x01 => {
-            let mut b = [0u8; 4];
-            client.read_exact(&mut b).await?;
-            raw_req.extend_from_slice(&b);
-            let ip = IpAddr::V4(Ipv4Addr::from(b));
-            (ip.to_string(), Some(ip))
-        }
-        0x03 => {
-            let mut len_b = [0u8; 1];
-            client.read_exact(&mut len_b).await?;
-            let len = usize::from(len_b[0]);
-            if len == 0 {
-                let _ = send_socks5_reply(&mut client, 0x08).await;
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty domain"));
+    let (target_host, parsed_ip, raw_req, port) =
+        tokio::time::timeout(Duration::from_secs(9), async {
+            let mut hdr = [0u8; 2];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut hdr))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 greeting timeout")
+                })??;
+            if hdr[0] != 0x05 || hdr[1] == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid SOCKS5 greeting",
+                ));
             }
-            let mut dom = vec![0u8; len];
-            client.read_exact(&mut dom).await?;
-            let dom_str = std::str::from_utf8(&dom)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 domain"))?
-                .trim()
-                .to_string();
-            if dom_str.is_empty() || dom_str.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                let _ = send_socks5_reply(&mut client, 0x08).await;
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad domain"));
+            let mut methods = vec![0u8; usize::from(hdr[1])];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut methods))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 methods timeout"))??;
+            if !methods.contains(&0x00) {
+                let _ = client.write_all(&[0x05, 0xFF]).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SOCKS5 NO_AUTH required",
+                ));
             }
-            raw_req.push(len_b[0]);
-            raw_req.extend_from_slice(&dom);
-            let ip_opt = dom_str.parse::<IpAddr>().ok();
-            (dom_str, ip_opt)
-        }
-        0x04 => {
-            let mut b = [0u8; 16];
-            client.read_exact(&mut b).await?;
-            raw_req.extend_from_slice(&b);
-            let ip = IpAddr::V6(Ipv6Addr::from(b));
-            (ip.to_string(), Some(ip))
-        }
-        _ => {
-            let _ = send_socks5_reply(&mut client, 0x08).await;
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad ATYP"));
-        }
-    };
-    let mut port_b = [0u8; 2];
-    client.read_exact(&mut port_b).await?;
-    raw_req.extend_from_slice(&port_b);
-    let port = u16::from_be_bytes(port_b);
-    if port == 0 {
-        let _ = send_socks5_reply(&mut client, 0x05).await;
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "port 0"));
-    }
+            client.write_all(&[0x05, 0x00]).await?;
 
+            let mut req_head = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut req_head))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 request timeout"))??;
+            if req_head[0] != 0x05 || req_head[1] != 0x01 {
+                let _ = send_socks5_reply(&mut client, 0x07).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "only SOCKS5 CONNECT is supported",
+                ));
+            }
+
+            let atyp = req_head[3];
+            let mut raw_req = vec![0x05, 0x01, 0x00, atyp];
+            let (target_host, parsed_ip) = match atyp {
+                0x01 => {
+                    let mut b = [0u8; 4];
+                    client.read_exact(&mut b).await?;
+                    raw_req.extend_from_slice(&b);
+                    let ip = IpAddr::V4(Ipv4Addr::from(b));
+                    (ip.to_string(), Some(ip))
+                }
+                0x03 => {
+                    let mut len_b = [0u8; 1];
+                    client.read_exact(&mut len_b).await?;
+                    let len = usize::from(len_b[0]);
+                    if len == 0 {
+                        let _ = send_socks5_reply(&mut client, 0x08).await;
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty domain"));
+                    }
+                    let mut dom = vec![0u8; len];
+                    client.read_exact(&mut dom).await?;
+                    let dom_str = std::str::from_utf8(&dom)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 domain"))?
+                        .trim()
+                        .to_string();
+                    if dom_str.is_empty()
+                        || dom_str.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        let _ = send_socks5_reply(&mut client, 0x08).await;
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad domain"));
+                    }
+                    raw_req.push(len_b[0]);
+                    raw_req.extend_from_slice(&dom);
+                    let ip_opt = dom_str.parse::<IpAddr>().ok();
+                    (dom_str, ip_opt)
+                }
+                0x04 => {
+                    let mut b = [0u8; 16];
+                    client.read_exact(&mut b).await?;
+                    raw_req.extend_from_slice(&b);
+                    let ip = IpAddr::V6(Ipv6Addr::from(b));
+                    (ip.to_string(), Some(ip))
+                }
+                _ => {
+                    let _ = send_socks5_reply(&mut client, 0x08).await;
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad ATYP"));
+                }
+            };
+            let mut port_b = [0u8; 2];
+            client.read_exact(&mut port_b).await?;
+            raw_req.extend_from_slice(&port_b);
+            let port = u16::from_be_bytes(port_b);
+            if port == 0 {
+                let _ = send_socks5_reply(&mut client, 0x05).await;
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "port 0"));
+            }
+
+            Ok::<_, io::Error>((target_host, parsed_ip, raw_req, port))
+        })
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     if let Some(ip) = parsed_ip
         && is_telegram_ip(ip)
         && let Some(tg_addr) = tg_forward_addr

@@ -666,6 +666,7 @@ fn handle_pipe_client(
 }
 
 fn wake_pipe_connect(pipe_name: &str) {
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     let wide_name = to_wide(pipe_name);
     let handle = unsafe {
         CreateFileW(
@@ -674,7 +675,7 @@ fn wake_pipe_connect(pipe_name: &str) {
             0,
             null(),
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT,
             null_mut(),
         )
     };
@@ -713,24 +714,27 @@ impl IpcPipeServer {
             .name("zerodpi-ipc-pipe".to_string())
             .spawn(move || {
                 let _exit_guard = ExitSignalGuard(thread_exited);
-                let mut next_handle = Some(initial_handle);
+                let mut handle_guard = Some(HandleGuard(initial_handle.into_raw()));
 
                 while !thread_stop.load(Ordering::Acquire) {
-                    let handle = match next_handle.take() {
-                        Some(sh) => sh.into_raw(),
-                        None => match create_pipe_instance(&thread_pipe_name, security_mode, false)
-                        {
-                            Ok(h) => h,
-                            Err(_) => {
-                                if thread_stop.load(Ordering::Acquire) {
-                                    break;
+                    let handle = match handle_guard.as_ref() {
+                        Some(guard) => guard.0,
+                        None => {
+                            match create_pipe_instance(&thread_pipe_name, security_mode, true) {
+                                Ok(h) => {
+                                    handle_guard = Some(HandleGuard(h));
+                                    h
                                 }
-                                std::thread::sleep(Duration::from_millis(25));
-                                continue;
+                                Err(_) => {
+                                    if thread_stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                    continue;
+                                }
                             }
-                        },
+                        }
                     };
-                    let _handle_guard = HandleGuard(handle);
 
                     let connected = unsafe { ConnectNamedPipe(handle, null_mut()) };
                     if connected == 0 {
@@ -738,6 +742,14 @@ impl IpcPipeServer {
                         if err != ERROR_PIPE_CONNECTED {
                             if thread_stop.load(Ordering::Acquire) {
                                 break;
+                            }
+                            if err == 6 {
+                                // ERROR_INVALID_HANDLE: recreate the persistent handle.
+                                handle_guard = None;
+                            } else {
+                                unsafe {
+                                    let _ = DisconnectNamedPipe(handle);
+                                }
                             }
                             continue;
                         }
@@ -795,6 +807,7 @@ impl Drop for IpcPipeServer {
 
 #[allow(dead_code)]
 fn connect_pipe_client(pipe_name: &str, timeout: Duration) -> Result<HandleGuard> {
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     let wide_name = to_wide(pipe_name);
     let deadline = Instant::now() + timeout;
 
@@ -806,7 +819,7 @@ fn connect_pipe_client(pipe_name: &str, timeout: Duration) -> Result<HandleGuard
                 0,
                 null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT,
                 null_mut(),
             )
         };

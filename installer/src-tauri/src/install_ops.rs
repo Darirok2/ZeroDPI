@@ -266,7 +266,7 @@ where
     let clean_target_dir = strip_verbatim_path(&target_dir);
 
     #[cfg(windows)]
-    upgrade_installed_service_files(&target_dir)?;
+    upgrade_installed_service_files(&target_dir, &payload)?;
 
     let dir_arg = format!(
         "--zapret-dir \"{}\"",
@@ -430,10 +430,10 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .filter(|dir| {
                 [
+                    MANIFEST_FILENAME,
                     "zerodpi.exe",
                     "zerodpi-gui.exe",
                     "zerodpi-tray.exe",
-                    "ZeroDPI-Uninstall.exe",
                 ]
                 .iter()
                 .any(|name| dir.join(name).is_file())
@@ -484,15 +484,18 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
             let mut stopped_processes = false;
             let mut files = collect_uninstall_files(dir);
             files.push(MANIFEST_FILENAME.to_string());
+            let canonical_dir = fs::canonicalize(dir).ok();
 
             for rel in files {
                 if crate::payload::validate_relative_path(&rel).is_err() {
                     continue;
                 }
-                let p = rel.split('/').fold(dir.clone(), |acc, s| acc.join(s));
-                if !p.is_file() {
+                let Some(ref root) = canonical_dir else {
                     continue;
-                }
+                };
+                let Some(p) = resolve_safe_uninstall_file(dir, root, &rel) else {
+                    continue;
+                };
                 let mut last_err = None;
                 for attempt in 0..4 {
                     match fs::remove_file(&p) {
@@ -523,16 +526,24 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
                 }
             }
 
-            for sub in ["logs", "data", "lists", "backups"] {
-                let _ = fs::remove_dir_all(dir.join(sub));
-            }
-            for sub in [
-                "extensions\\browser\\icons",
-                "extensions\\browser",
-                "extensions",
-                "bin",
-            ] {
-                let _ = fs::remove_dir(dir.join(sub));
+            if let Some(ref root) = canonical_dir {
+                for sub in ["logs", "data", "lists", "backups"] {
+                    let sub_path = dir.join(sub);
+                    if is_safe_real_subdir(root, &sub_path) {
+                        let _ = fs::remove_dir_all(&sub_path);
+                    }
+                }
+                for sub in [
+                    "extensions\\browser\\icons",
+                    "extensions\\browser",
+                    "extensions",
+                    "bin",
+                ] {
+                    let sub_path = dir.join(sub);
+                    if is_safe_real_subdir(root, &sub_path) {
+                        let _ = fs::remove_dir(&sub_path);
+                    }
+                }
             }
         }
 
@@ -966,6 +977,7 @@ fn cleanup_host_zerodpi_artifacts() {
     }
 }
 
+#[cfg(test)]
 fn sync_file_if_changed<F>(
     src: &Path,
     dst: &Path,
@@ -1008,8 +1020,97 @@ where
     ))
 }
 
+fn resolve_safe_uninstall_file(dir: &Path, canonical_root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        cur = cur.join(seg);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if parts.peek().is_some() {
+            if !meta.is_dir() {
+                return None;
+            }
+            let resolved = fs::canonicalize(&cur).ok()?;
+            if !crate::payload::path_is_contained(&resolved, canonical_root) {
+                return None;
+            }
+        } else if !meta.is_file() {
+            return None;
+        }
+    }
+    let parent = cur.parent()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    if !crate::payload::path_is_contained(&canon_parent, canonical_root) {
+        return None;
+    }
+    Some(cur)
+}
+
+fn is_safe_real_subdir(canonical_root: &Path, sub_path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(sub_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    fs::canonicalize(sub_path)
+        .ok()
+        .is_some_and(|resolved| crate::payload::path_is_contained(&resolved, canonical_root))
+}
+
+fn sync_bytes_if_changed<F>(
+    bytes: &[u8],
+    expected_sha: &[u8; 32],
+    dst: &Path,
+    max_retries: usize,
+    retry_delay: std::time::Duration,
+    mut on_first_lock: F,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut(),
+{
+    if crate::payload::file_matches_sha256(dst, expected_sha) {
+        return Ok(());
+    }
+    let parent = dst.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    let file_name = dst.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid file name")
+    })?;
+
+    let mut called_unlock = false;
+    for attempt in 0..=max_retries {
+        if crate::payload::file_matches_sha256(dst, expected_sha) {
+            return Ok(());
+        }
+        match crate::payload::atomic_write_relative(parent, file_name, bytes) {
+            Ok(()) => return Ok(()),
+            Err(msg) => {
+                let err = std::io::Error::other(msg);
+                if attempt == 0 {
+                    on_first_lock();
+                    called_unlock = true;
+                }
+                if attempt < max_retries {
+                    let _ = called_unlock;
+                    std::thread::sleep(retry_delay);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Err(std::io::Error::other(
+        "Не удалось записать файл службы после повторных попыток",
+    ))
+}
+
 #[cfg(windows)]
-fn upgrade_installed_service_files(target_dir: &Path) -> Result<(), String> {
+fn upgrade_installed_service_files(target_dir: &Path, payload: &[u8]) -> Result<(), String> {
     let Ok(pf) = std::env::var("ProgramFiles") else {
         return Ok(());
     };
@@ -1021,33 +1122,42 @@ fn upgrade_installed_service_files(target_dir: &Path) -> Result<(), String> {
     if !svc_exe.is_file() || same_windows_path(target_dir, &svc_dir) {
         return Ok(());
     }
-    let src_exe = target_dir.join("zerodpi.exe");
-    if !src_exe.is_file() {
-        return Ok(());
-    }
 
-    sync_file_if_changed(
-        &src_exe,
-        &svc_exe,
-        10,
-        std::time::Duration::from_millis(200),
-        || {},
-    )
-    .map_err(|e| {
-        format!(
-            "Не удалось обновить бинарник службы {}: {e}",
-            svc_exe.display()
-        )
-    })?;
-
+    let entries = crate::payload::extract_verified_entries(
+        payload,
+        &["zerodpi.exe", "bin/WinDivert.dll", "bin/WinDivert64.sys"],
+    )?;
     let sc = system32_tool("sc.exe");
-    for name in ["WinDivert.dll", "WinDivert64.sys"] {
-        let src = target_dir.join("bin").join(name);
-        let dst = svc_dir.join("bin").join(name);
-        if src.is_file() {
-            sync_file_if_changed(&src, &dst, 10, std::time::Duration::from_millis(250), || {
-                stop_windivert_drivers(&sc)
-            })
+
+    for entry in entries {
+        if entry.name.eq_ignore_ascii_case("zerodpi.exe") {
+            sync_bytes_if_changed(
+                &entry.bytes,
+                &entry.sha256,
+                &svc_exe,
+                10,
+                std::time::Duration::from_millis(200),
+                || {},
+            )
+            .map_err(|e| {
+                format!(
+                    "Не удалось обновить бинарник службы {}: {e}",
+                    svc_exe.display()
+                )
+            })?;
+        } else {
+            let dst = entry
+                .name
+                .split('/')
+                .fold(svc_dir.clone(), |acc, seg| acc.join(seg));
+            sync_bytes_if_changed(
+                &entry.bytes,
+                &entry.sha256,
+                &dst,
+                10,
+                std::time::Duration::from_millis(250),
+                || stop_windivert_drivers(&sc),
+            )
             .map_err(|e| {
                 if crate::payload::is_transient_lock_error(&e) {
                     format!(
@@ -1356,27 +1466,96 @@ fn start_menu_dir() -> PathBuf {
         .join("ZeroDPI")
 }
 
+const SHCNE_DELETE: i32 = 0x0000_0004;
+const SHCNE_UPDATEDIR: i32 = 0x0000_1000;
+
+#[cfg(all(windows, not(test)))]
+fn notify_shell_path_change(path: &Path, event_id: i32) {
+    use std::ffi::c_void;
+    const SHCNF_PATHW: u32 = 0x0005;
+    const SHCNF_FLUSH: u32 = 0x1000;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const c_void,
+            dw_item2: *const c_void,
+        );
+    }
+    let wide: Vec<u16> = strip_verbatim_path(path)
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SHChangeNotify(
+            event_id,
+            SHCNF_PATHW | SHCNF_FLUSH,
+            wide.as_ptr().cast(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn notify_shell_path_change(path: &Path, event_id: i32) {
+    let _ = (path, event_id);
+}
+
+fn is_zerodpi_tray_shortcut_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".lnk") && lower.contains("zerodpi") && lower.contains("tray")
+}
+
 fn remove_tray_shortcuts_in_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
+        let mut removed_any = false;
         for name in ["ZeroDPI Tray.lnk", "ZeroDPI-Tray.lnk"] {
-            let _ = fs::remove_file(dir.join(name));
+            let path = dir.join(name);
+            if fs::remove_file(&path).is_ok() {
+                notify_shell_path_change(&path, SHCNE_DELETE);
+                removed_any = true;
+            }
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                if let Some(name) = file_name.to_str()
+                    && is_zerodpi_tray_shortcut_name(name)
+                {
+                    let path = entry.path();
+                    if fs::remove_file(&path).is_ok() {
+                        notify_shell_path_change(&path, SHCNE_DELETE);
+                        removed_any = true;
+                    }
+                }
+            }
+        }
+        if removed_any {
+            notify_shell_path_change(dir, SHCNE_UPDATEDIR);
         }
     }
 }
 
 fn cleanup_legacy_tray_shortcuts() {
-    let mut dirs = vec![start_menu_dir()];
+    let start_dir = start_menu_dir();
+    let mut dirs = vec![start_dir.clone()];
+    if let Some(programs_dir) = start_dir.parent() {
+        dirs.push(programs_dir.to_path_buf());
+        dirs.push(programs_dir.join("Startup"));
+    }
     if let Ok(pd) = std::env::var("ProgramData")
         && !pd.trim().is_empty()
     {
-        dirs.push(
-            PathBuf::from(pd.trim())
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("ZeroDPI"),
-        );
+        let pd_programs = PathBuf::from(pd.trim())
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        dirs.push(pd_programs.join("ZeroDPI"));
+        dirs.push(pd_programs.clone());
+        dirs.push(pd_programs.join("Startup"));
     }
     let user_desktop = desktop_shortcut_path();
     if let Some(parent) = user_desktop.parent() {
@@ -1388,6 +1567,7 @@ fn cleanup_legacy_tray_shortcuts() {
         dirs.push(PathBuf::from(public_dir.trim()).join("Desktop"));
     }
     remove_tray_shortcuts_in_dirs(&dirs);
+    notify_shell_path_change(&start_dir, SHCNE_UPDATEDIR);
 }
 
 pub fn powershell_path() -> String {
@@ -1611,18 +1791,50 @@ mod tests {
 
         let keep_main = tmp.join("ZeroDPI.lnk");
         let keep_cli = tmp.join("ZeroDPI CLI.lnk");
+        let keep_other_tray = tmp.join("Other Tray.lnk");
         let rm_space = tmp.join("ZeroDPI Tray.lnk");
         let rm_dash = tmp.join("ZeroDPI-Tray.lnk");
-        for p in [&keep_main, &keep_cli, &rm_space, &rm_dash] {
+        let rm_copy = tmp.join("ZeroDPI Tray (2).lnk");
+        for p in [
+            &keep_main,
+            &keep_cli,
+            &keep_other_tray,
+            &rm_space,
+            &rm_dash,
+            &rm_copy,
+        ] {
             fs::write(p, b"LNK").unwrap();
         }
 
         remove_tray_shortcuts_in_dirs(std::slice::from_ref(&tmp));
         assert!(keep_main.is_file());
         assert!(keep_cli.is_file());
+        assert!(keep_other_tray.is_file());
         assert!(!rm_space.exists());
         assert!(!rm_dash.exists());
+        assert!(!rm_copy.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn uninstall_path_check_rejects_escape_and_accepts_contained() {
+        let tmp = std::env::temp_dir().join(format!("zerodpi_uninst_safe_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("zerodpi_uninst_outside_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(tmp.join("bin").join("WinDivert.dll"), b"ok").unwrap();
+        fs::write(outside.join("victim.txt"), b"keep").unwrap();
+
+        let root = fs::canonicalize(&tmp).unwrap();
+        assert!(resolve_safe_uninstall_file(&tmp, &root, "bin/WinDivert.dll").is_some());
+        assert!(resolve_safe_uninstall_file(&tmp, &root, "../victim.txt").is_none());
+        assert!(!is_safe_real_subdir(&root, &outside));
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

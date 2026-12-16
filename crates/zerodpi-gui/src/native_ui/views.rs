@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use crate::native_ui::d2d::{D2dRenderer, FontKey, TextAlign, VertAlign};
 use crate::native_ui::state::{
-    AppState, ConfirmModal, format_uptime_ru, is_candidate_applied, short_dc_err_reason,
+    AppState, ConfirmModal, build_vpn_filter_chips, classify_vpn_node_group, format_uptime_ru,
+    is_candidate_applied, short_dc_err_reason,
 };
 use crate::native_ui::theme::{self, Rgba};
 use crate::native_ui::widgets::{
@@ -302,9 +303,9 @@ pub fn render_app(
         }
     }
 
-    // Overlays: VPN dropdown -> Confirm modal -> Toast
-    if state.tab == TabId::Routes && state.vpn_dropdown_open {
-        draw_vpn_dropdown_overlay(d2d, state, ui, &mut layout, win_w, win_h);
+    // Overlays: VPN picker modal -> Confirm modal -> Toast
+    if state.tab == TabId::Routes && state.vpn_picker_open {
+        draw_vpn_picker_modal(d2d, state, ui, &mut layout, win_w, win_h);
     }
     if let Some(modal) = state.confirm_modal.clone() {
         draw_confirm_modal(d2d, ui, &mut layout, &modal, win_w, win_h);
@@ -1754,12 +1755,20 @@ fn draw_tab_routes(ctx: &mut DrawCtx<'_>, state: &mut AppState, x: f32, y: f32, 
     }
     cy += c2_h + 12.0;
 
-    // Section 03: Личный VPN-ключ
+    // Section 03: Личный VPN-ключ / Подписка (Вариант C — Happ Sheet)
     let has_sub = state.vpn.is_subscription;
+    let has_nodes = !state.vpn.nodes.is_empty();
     let has_singbox = state.singbox_output.is_some();
     let singbox_h = if has_singbox { 136.0 } else { 0.0 };
-    let c3_h =
-        156.0 + if has_sub { 50.0 } else { 0.0 } + if has_singbox { singbox_h + 10.0 } else { 0.0 };
+    let show_input = !state.vpn.configured || state.vpn_key_editor_open;
+    let body_h = if has_sub {
+        48.0 + if show_input { 40.0 } else { 0.0 }
+    } else if state.vpn.configured {
+        40.0 + if show_input { 40.0 } else { 0.0 }
+    } else {
+        40.0
+    };
+    let c3_h = 114.0 + body_h + if has_singbox { singbox_h + 10.0 } else { 0.0 };
     ctx.d2d
         .draw_card(Rect::new(x, cy, w, c3_h), AccentBar::None);
     let badge_lbl = if state.vpn.configured {
@@ -1771,9 +1780,33 @@ fn draw_tab_routes(ctx: &mut DrawCtx<'_>, state: &mut AppState, x: f32, y: f32, 
     } else {
         "НЕ ЗАДАН"
     };
+    let sec3_title = if has_sub {
+        let sub_title = state
+            .vpn
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(state.vpn.subscription_summary.as_deref())
+            .unwrap_or("ПОДПИСКА");
+        let short_title: String = sub_title.chars().take(24).collect();
+        if has_nodes {
+            format!(
+                "03 // ЛИЧНАЯ ПОДПИСКА ({} · {} СЕРВЕРОВ)",
+                short_title.to_ascii_uppercase(),
+                state.vpn.nodes.len()
+            )
+        } else {
+            format!(
+                "03 // ЛИЧНАЯ ПОДПИСКА ({})",
+                short_title.to_ascii_uppercase()
+            )
+        }
+    } else {
+        "03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL".to_string()
+    };
     ctx.d2d.draw_section_header(
         Rect::new(x + 15.0, cy + 12.0, w - 30.0, 20.0),
-        "03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL",
+        &sec3_title,
         badge_lbl,
     );
     if state.vpn.configured {
@@ -1788,126 +1821,224 @@ fn draw_tab_routes(ctx: &mut DrawCtx<'_>, state: &mut AppState, x: f32, y: f32, 
         );
     }
 
-    let eye_w = 34.0;
-    let save_w = 136.0;
-    let clr_w = 96.0;
-    let key_in_w = (w - 30.0 - eye_w - save_w - clr_w - 24.0).max(120.0);
-    let key_rect = Rect::new(x + 15.0, cy + 40.0, key_in_w, 32.0);
-    ctx.layout.input_rects.insert(InputId::VpnKey, key_rect);
-    let vk_kind = HitKind::Input(InputId::VpnKey);
-    let vk_hov = ctx.ui.is_hovered(&vk_kind);
-    state.vpn_key_in.masked = !state.vpn_reveal_secret;
-    ctx.d2d.draw_text_input(
-        key_rect,
-        &mut state.vpn_key_in,
-        "https://sub... · vless:// · trojan:// · hy2:// · ss:// · wg://",
-        state.focused_input == Some(InputId::VpnKey),
-        state.caret_visible,
-        vk_hov,
-    );
-    ctx.layout.hits.push(HitRegion {
-        rect: key_rect,
-        kind: vk_kind,
-        cursor_hand: false,
-        cursor_ibeam: true,
-        clip: ctx.clip,
-    });
-    ctx.push_button(
-        Rect::new(key_rect.right() + 8.0, cy + 40.0, eye_w, 32.0),
-        if state.vpn_reveal_secret {
-            "✕"
-        } else {
-            "👁"
-        },
-        ButtonStyle::Default,
-        ActionId::ToggleVpnReveal,
-        false,
-    );
-    ctx.push_button(
-        Rect::new(key_rect.right() + 16.0 + eye_w, cy + 40.0, save_w, 32.0),
-        "Сохранить ключ",
-        ButtonStyle::Cta,
-        ActionId::SaveVpnKey,
-        state.busy.contains("vpn_save"),
-    );
-    ctx.push_button(
-        Rect::new(
-            key_rect.right() + 24.0 + eye_w + save_w,
-            cy + 40.0,
-            clr_w,
-            32.0,
-        ),
-        "Очистить",
-        ButtonStyle::Stop,
-        ActionId::ClearVpnKey,
-        state.busy.contains("vpn_save"),
-    );
-
-    let mut vy = cy + 80.0;
+    let mut vy = cy + 40.0;
     if has_sub {
-        let sub_box = Rect::new(x + 15.0, vy, w - 30.0, 42.0);
-        ctx.d2d.fill_rounded(sub_box, theme::R_MD, theme::INSET);
-        ctx.d2d
-            .stroke_rounded(sub_box, theme::R_MD, 1.0, theme::GRID);
-        let sub_lbl: String = state
-            .vpn
-            .subscription_summary
-            .as_deref()
-            .unwrap_or("ПОДПИСКА")
-            .chars()
-            .take(28)
-            .collect();
-        let cw = ctx
-            .d2d
-            .draw_chip(sub_box.x + 10.0, sub_box.y + 10.5, &sub_lbl, ChipKind::Cyan);
-        let ref_w = 176.0;
-        let sel_x = sub_box.x + 18.0 + cw;
-        let sel_w = (sub_box.right() - ref_w - 18.0 - sel_x).max(120.0);
-        let sel_rect = Rect::new(sel_x, sub_box.y + 5.0, sel_w, 32.0);
-        let node_label = state
+        let del_w = 148.0;
+        let ref_w = 112.0;
+        let ping_w = 104.0;
+        let trig_w = (w - 30.0 - del_w - ref_w - ping_w - 18.0).max(180.0);
+        let trig_rect = Rect::new(x + 15.0, vy, trig_w, 40.0);
+        let trig_kind = HitKind::Action(ActionId::OpenVpnPicker);
+        let trig_hov = ctx.ui.is_hovered(&trig_kind);
+        ctx.d2d.fill_rounded(
+            trig_rect,
+            theme::R_MD,
+            if trig_hov {
+                theme::PANEL_2
+            } else {
+                theme::INSET
+            },
+        );
+        ctx.d2d.stroke_rounded(
+            trig_rect,
+            theme::R_MD,
+            1.0,
+            if trig_hov {
+                theme::ACCENT
+            } else {
+                theme::ACCENT_BORDER
+            },
+        );
+        let active_node = state
             .vpn
             .nodes
             .iter()
-            .find(|n| n.selected || state.vpn.node_name.as_deref() == Some(n.name.as_str()))
-            .map(|n| format!("{} [{}]  ▾", n.name, n.protocol))
-            .unwrap_or_else(|| {
-                format!(
-                    "{}  ▾",
-                    state
-                        .vpn
-                        .node_name
-                        .as_deref()
-                        .unwrap_or("Активный узел (нажмите «Обновить»)")
-                )
-            });
+            .find(|n| n.selected || state.vpn.node_name.as_deref() == Some(n.name.as_str()));
+        let active_name = active_node
+            .map(|n| n.name.as_str())
+            .or(state.vpn.node_name.as_deref())
+            .unwrap_or("Сервер подписки");
+        let sub_hint = if has_nodes {
+            format!(
+                "Нажмите, чтобы выбрать из {} серверов ▾",
+                state.vpn.nodes.len()
+            )
+        } else {
+            "Нажмите «↻ Обновить» для загрузки списка серверов".to_string()
+        };
+        let (ping_txt, ping_col) = match active_node.map(|n| (n.ping_tested, n.ping_ms)) {
+            Some((_, Some(ms))) if ms < 120 => (format!("{ms} ms"), theme::OK_TEXT),
+            Some((_, Some(ms))) if ms < 300 => (format!("{ms} ms"), theme::WARN_TEXT),
+            Some((_, Some(ms))) => (format!("{ms} ms"), theme::BAD_TEXT),
+            Some((true, None)) => ("таймаут".to_string(), theme::BAD_TEXT),
+            _ => (String::new(), theme::MUTED_DIM),
+        };
+        let ping_pad = if ping_txt.is_empty() { 12.0 } else { 78.0 };
+        ctx.d2d.draw_text(
+            Rect::new(
+                trig_rect.x + 11.0,
+                trig_rect.y + 4.0,
+                trig_rect.w - ping_pad - 11.0,
+                18.0,
+            ),
+            active_name,
+            FontKey::Mono11Bold,
+            theme::ACCENT,
+            TextAlign::Left,
+            VertAlign::Top,
+            true,
+        );
+        ctx.d2d.draw_text(
+            Rect::new(
+                trig_rect.x + 11.0,
+                trig_rect.y + 22.0,
+                trig_rect.w - ping_pad - 11.0,
+                14.0,
+            ),
+            &sub_hint,
+            FontKey::Sans11,
+            theme::MUTED,
+            TextAlign::Left,
+            VertAlign::Top,
+            true,
+        );
+        if !ping_txt.is_empty() {
+            ctx.d2d.draw_text(
+                Rect::new(trig_rect.right() - 74.0, trig_rect.y, 64.0, trig_rect.h),
+                &ping_txt,
+                FontKey::Mono11Bold,
+                ping_col,
+                TextAlign::Right,
+                VertAlign::Center,
+                true,
+            );
+        }
+        ctx.layout.hits.push(HitRegion {
+            rect: trig_rect,
+            kind: trig_kind,
+            cursor_hand: true,
+            cursor_ibeam: false,
+            clip: ctx.clip,
+        });
+
+        let ping_busy = state.busy.contains("vpn_ping");
         ctx.push_button(
-            sel_rect,
-            &node_label,
-            ButtonStyle::Default,
-            ActionId::ToggleVpnDropdown,
-            state.vpn.nodes.is_empty(),
+            Rect::new(trig_rect.right() + 6.0, vy + 4.0, ping_w, 32.0),
+            if ping_busy {
+                "Пинг…"
+            } else {
+                "⚡ Пинг"
+            },
+            ButtonStyle::Cyan,
+            ActionId::PingVpnNodes,
+            ping_busy || !has_nodes,
         );
         ctx.push_button(
-            Rect::new(sub_box.right() - ref_w - 10.0, sub_box.y + 5.0, ref_w, 32.0),
-            "↻ Обновить подписку",
-            ButtonStyle::Cyan,
+            Rect::new(trig_rect.right() + ping_w + 12.0, vy + 4.0, ref_w, 32.0),
+            "↻ Обновить",
+            ButtonStyle::Default,
             ActionId::RefreshVpnSub,
             state.busy.contains("vpn_refresh"),
         );
-        vy += 50.0;
+        ctx.push_button(
+            Rect::new(
+                trig_rect.right() + ping_w + ref_w + 18.0,
+                vy + 4.0,
+                del_w,
+                32.0,
+            ),
+            "Удалить подписку",
+            ButtonStyle::Stop,
+            ActionId::ClearVpnKey,
+            state.busy.contains("vpn_save"),
+        );
+        vy += 48.0;
+    } else if state.vpn.configured {
+        let del_w = 128.0;
+        let sum_w = (w - 30.0 - del_w - 8.0).max(160.0);
+        let box_r = Rect::new(x + 15.0, vy, sum_w, 32.0);
+        ctx.d2d.fill_rounded(box_r, theme::R_MD, theme::INSET);
+        ctx.d2d
+            .stroke_rounded(box_r, theme::R_MD, 1.0, theme::OK_BORDER);
+        let key_sum = state.vpn.summary.as_deref().unwrap_or("VPN-ключ настроен");
+        ctx.d2d.draw_text(
+            Rect::new(box_r.x + 10.0, box_r.y, box_r.w - 20.0, box_r.h),
+            key_sum,
+            FontKey::Mono11,
+            theme::OK_TEXT,
+            TextAlign::Left,
+            VertAlign::Center,
+            true,
+        );
+        ctx.push_button(
+            Rect::new(box_r.right() + 8.0, vy, del_w, 32.0),
+            "Удалить ключ",
+            ButtonStyle::Stop,
+            ActionId::ClearVpnKey,
+            state.busy.contains("vpn_save"),
+        );
+        vy += 40.0;
+    }
+
+    if show_input {
+        let eye_w = 34.0;
+        let save_w = 136.0;
+        let cancel_w = if state.vpn.configured { 88.0 } else { 0.0 };
+        let gap_extra = if state.vpn.configured { 24.0 } else { 16.0 };
+        let key_in_w = (w - 30.0 - eye_w - save_w - cancel_w - gap_extra).max(120.0);
+        let key_rect = Rect::new(x + 15.0, vy, key_in_w, 32.0);
+        ctx.layout.input_rects.insert(InputId::VpnKey, key_rect);
+        let vk_kind = HitKind::Input(InputId::VpnKey);
+        let vk_hov = ctx.ui.is_hovered(&vk_kind);
+        state.vpn_key_in.masked = !state.vpn_reveal_secret;
+        ctx.d2d.draw_text_input(
+            key_rect,
+            &mut state.vpn_key_in,
+            "https://sub... · vless:// · trojan:// · hy2:// · ss:// · wg://",
+            state.focused_input == Some(InputId::VpnKey),
+            state.caret_visible,
+            vk_hov,
+        );
+        ctx.layout.hits.push(HitRegion {
+            rect: key_rect,
+            kind: vk_kind,
+            cursor_hand: false,
+            cursor_ibeam: true,
+            clip: ctx.clip,
+        });
+        ctx.push_button(
+            Rect::new(key_rect.right() + 8.0, vy, eye_w, 32.0),
+            if state.vpn_reveal_secret {
+                "✕"
+            } else {
+                "👁"
+            },
+            ButtonStyle::Default,
+            ActionId::ToggleVpnReveal,
+            false,
+        );
+        ctx.push_button(
+            Rect::new(key_rect.right() + 16.0 + eye_w, vy, save_w, 32.0),
+            "Сохранить ключ",
+            ButtonStyle::Cta,
+            ActionId::SaveVpnKey,
+            state.busy.contains("vpn_save"),
+        );
+        if state.vpn.configured {
+            ctx.push_button(
+                Rect::new(key_rect.right() + 24.0 + eye_w + save_w, vy, cancel_w, 32.0),
+                "Отмена",
+                ButtonStyle::Default,
+                ActionId::ToggleVpnKeyEditor,
+                false,
+            );
+        }
+        vy += 40.0;
     }
 
     let summary_text = if state.vpn.configured {
-        let sum = state.vpn.summary.as_deref().unwrap_or("настроен");
-        if state.vpn.is_subscription {
-            if let Some(ref n) = state.vpn.node_name {
-                format!("Сохранён локально: {sum} · узел: {n} (секреты не попадают в QR и отчёты).")
-            } else {
-                format!("Сохранён локально: {sum} (секреты не попадают в QR и отчёты).")
-            }
-        } else {
-            format!("Сохранён локально: {sum} (секреты не попадают в QR и отчёты).")
-        }
+        "Секреты подписки и ключей хранятся локально в config.yaml (не попадают в QR и отчёты)."
+            .to_string()
     } else {
         "Ключ хранится локально в config.yaml (не попадает в QR и отчёты). Используется только для доменов с IP-блокировкой.".to_string()
     };
@@ -1920,42 +2051,67 @@ fn draw_tab_routes(ctx: &mut DrawCtx<'_>, state: &mut AppState, x: f32, y: f32, 
         VertAlign::Top,
         true,
     );
-    let sep_y = vy + 26.0;
+    let sep_y = vy + 24.0;
     ctx.d2d
         .draw_line(x + 15.0, sep_y, x + w - 15.0, sep_y, 1.0, theme::GRID);
 
     let exp_w = 148.0;
     let cp_w = 132.0;
+    let repl_w = if state.vpn.configured { 208.0 } else { 0.0 };
+    let right_reserved = exp_w
+        + if has_singbox { cp_w + 8.0 } else { 0.0 }
+        + if state.vpn.configured {
+            repl_w + 8.0
+        } else {
+            0.0
+        }
+        + 16.0;
     ctx.d2d.draw_text(
         Rect::new(
             x + 15.0,
             sep_y + 10.0,
-            (w - 30.0 - exp_w - cp_w - 20.0).max(100.0),
+            (w - 30.0 - right_reserved).max(80.0),
             32.0,
         ),
-        "Экспорт JSON-правил для sing-box / Happ (учитывает сохранённый ключ)",
+        "Экспорт JSON-правил для sing-box / Happ",
         FontKey::Sans12,
         theme::MUTED,
         TextAlign::Left,
         VertAlign::Center,
         true,
     );
+    let mut bx = x + w - 15.0 - exp_w;
+    ctx.push_button(
+        Rect::new(bx, sep_y + 10.0, exp_w, 32.0),
+        "Экспорт sing-box",
+        ButtonStyle::Cyan,
+        ActionId::ExportSingbox,
+        state.busy.contains("export_singbox"),
+    );
     if has_singbox {
+        bx -= cp_w + 8.0;
         ctx.push_button(
-            Rect::new(x + w - 15.0 - exp_w - cp_w - 8.0, sep_y + 10.0, cp_w, 32.0),
+            Rect::new(bx, sep_y + 10.0, cp_w, 32.0),
             "Копировать JSON",
             ButtonStyle::Default,
             ActionId::CopySingbox,
             false,
         );
     }
-    ctx.push_button(
-        Rect::new(x + w - 15.0 - exp_w, sep_y + 10.0, exp_w, 32.0),
-        "Экспорт sing-box",
-        ButtonStyle::Cyan,
-        ActionId::ExportSingbox,
-        state.busy.contains("export_singbox"),
-    );
+    if state.vpn.configured {
+        bx -= repl_w + 8.0;
+        ctx.push_button(
+            Rect::new(bx, sep_y + 10.0, repl_w, 32.0),
+            if state.vpn_key_editor_open {
+                "Скрыть ввод ключа"
+            } else {
+                "+ Заменить подписку / ключ"
+            },
+            ButtonStyle::Default,
+            ActionId::ToggleVpnKeyEditor,
+            false,
+        );
+    }
 
     if let Some(ref json_txt) = state.singbox_output {
         let lines: Vec<String> = json_txt.lines().map(ToString::to_string).collect();
@@ -3072,7 +3228,7 @@ fn register_scroll_region(
     }
 }
 
-fn draw_vpn_dropdown_overlay(
+fn draw_vpn_picker_modal(
     d2d: &mut D2dRenderer,
     state: &mut AppState,
     ui: &UiInteract,
@@ -3080,80 +3236,380 @@ fn draw_vpn_dropdown_overlay(
     win_w: f32,
     win_h: f32,
 ) {
-    if state.vpn.nodes.is_empty() {
-        return;
-    }
-    let menu_w = 500.0_f32.min(win_w - 60.0);
-    let item_h = 30.0;
-    let menu_h = ((state.vpn.nodes.len() as f32) * item_h + 8.0).min(240.0);
-    let mx = ((win_w - menu_w) * 0.5).floor();
-    let my = ((win_h - menu_h) * 0.5).floor();
-    let menu_rect = Rect::new(mx, my, menu_w, menu_h);
-
+    let full = Rect::new(0.0, 0.0, win_w, win_h);
+    d2d.fill_rect(full, theme::SCRIM);
     layout.hits.push(HitRegion {
-        rect: Rect::new(0.0, 0.0, win_w, win_h),
-        kind: HitKind::Action(ActionId::ToggleVpnDropdown),
+        rect: full,
+        kind: HitKind::Action(ActionId::CloseVpnPicker),
         cursor_hand: false,
         cursor_ibeam: false,
         clip: None,
     });
-    d2d.fill_rounded(menu_rect, theme::R_MD, theme::PANEL_2);
-    d2d.stroke_rounded(menu_rect, theme::R_MD, 1.0, theme::ACCENT);
 
-    let list_r = menu_rect.inset(4.0, 4.0);
-    layout.scroll_rects.insert(ScrollId::VpnDropdown, list_r);
+    let mw = 740.0_f32.min(win_w - 48.0).max(460.0);
+    let mh = 540.0_f32.min(win_h - 48.0).max(360.0);
+    let mr = Rect::new(
+        ((win_w - mw) * 0.5).floor(),
+        ((win_h - mh) * 0.5).floor(),
+        mw,
+        mh,
+    );
+    d2d.fill_rounded(mr, theme::R_MD, theme::PANEL);
+    d2d.stroke_rounded(mr, theme::R_MD, 1.5, theme::ACCENT);
     layout.hits.push(HitRegion {
+        rect: mr,
+        kind: HitKind::ModalScrim,
+        cursor_hand: false,
+        cursor_ibeam: false,
+        clip: None,
+    });
+
+    let mut ctx = DrawCtx {
+        d2d,
+        ui,
+        layout,
+        clip: Some(mr),
+    };
+
+    // Modal header
+    let title_src = state
+        .vpn
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(state.vpn.subscription_summary.as_deref())
+        .unwrap_or("ПОДПИСКА");
+    let title_hdr = format!(
+        "ВЫБОР СЕРВЕРА // {} ({})",
+        title_src
+            .chars()
+            .take(22)
+            .collect::<String>()
+            .to_ascii_uppercase(),
+        state.vpn.nodes.len()
+    );
+    let close_w = 96.0;
+    let reachable: Vec<u32> = state.vpn.nodes.iter().filter_map(|n| n.ping_ms).collect();
+    let stats_txt = if let Some(best) = reachable.iter().copied().min() {
+        format!("{} онлайн · лучший {best} ms", reachable.len())
+    } else {
+        "нажмите «⚡ Пинг»".to_string()
+    };
+    let stats_w = 188.0;
+    ctx.d2d.draw_text(
+        Rect::new(
+            mr.x + 16.0,
+            mr.y + 12.0,
+            (mr.w - close_w - stats_w - 44.0).max(120.0),
+            26.0,
+        ),
+        &title_hdr,
+        FontKey::Mono11Bold,
+        theme::ACCENT,
+        TextAlign::Left,
+        VertAlign::Center,
+        true,
+    );
+    ctx.d2d.draw_text(
+        Rect::new(
+            mr.right() - close_w - stats_w - 22.0,
+            mr.y + 12.0,
+            stats_w,
+            26.0,
+        ),
+        &stats_txt,
+        FontKey::Mono105,
+        if reachable.is_empty() {
+            theme::MUTED
+        } else {
+            theme::OK_TEXT
+        },
+        TextAlign::Right,
+        VertAlign::Center,
+        true,
+    );
+    ctx.push_button(
+        Rect::new(mr.right() - close_w - 14.0, mr.y + 10.0, close_w, 28.0),
+        "✕ Закрыть",
+        ButtonStyle::Default,
+        ActionId::CloseVpnPicker,
+        false,
+    );
+
+    // Country quick-filter chips (wrap up to 2 rows)
+    let chips = build_vpn_filter_chips(&state.vpn.nodes);
+    let mut chip_x = mr.x + 16.0;
+    let mut chip_y = mr.y + 46.0;
+    let mut chip_rows = 1usize;
+    let chip_h = 26.0;
+    for (key, label, cnt) in &chips {
+        let lbl = format!("{label} ({cnt})");
+        let cw = (ctx.d2d.measure_text_width(&lbl, FontKey::Mono105Bold) + 18.0).max(58.0);
+        if chip_x + cw > mr.right() - 16.0 && chip_x > mr.x + 16.0 {
+            if chip_rows >= 2 {
+                break;
+            }
+            chip_x = mr.x + 16.0;
+            chip_y += chip_h + 6.0;
+            chip_rows += 1;
+        }
+        let active = state.vpn_country_filter == *key;
+        let cr = Rect::new(chip_x, chip_y, cw, chip_h);
+        ctx.push_button(
+            cr,
+            &lbl,
+            if active {
+                ButtonStyle::Cyan
+            } else {
+                ButtonStyle::Default
+            },
+            ActionId::SetVpnCountryFilter(key.clone()),
+            false,
+        );
+        chip_x += cw + 6.0;
+    }
+
+    // Search + Ping + Sort + Best toolbar
+    let tool_y = chip_y + chip_h + 10.0;
+    let best_w = 102.0;
+    let sort_w = 114.0;
+    let ping_w = 96.0;
+    let search_w = (mr.w - 32.0 - best_w - sort_w - ping_w - 18.0).max(140.0);
+    let search_rect = Rect::new(mr.x + 16.0, tool_y, search_w, 32.0);
+    ctx.layout
+        .input_rects
+        .insert(InputId::VpnSearch, search_rect);
+    let vs_kind = HitKind::Input(InputId::VpnSearch);
+    let vs_hov = ctx.ui.is_hovered(&vs_kind);
+    ctx.d2d.draw_text_input(
+        search_rect,
+        &mut state.vpn_search_in,
+        "Поиск по стране, названию, протоколу...",
+        state.focused_input == Some(InputId::VpnSearch),
+        state.caret_visible,
+        vs_hov,
+    );
+    ctx.layout.hits.push(HitRegion {
+        rect: search_rect,
+        kind: vs_kind,
+        cursor_hand: false,
+        cursor_ibeam: true,
+        clip: Some(mr),
+    });
+    let ping_busy = state.busy.contains("vpn_ping");
+    ctx.push_button(
+        Rect::new(search_rect.right() + 6.0, tool_y, ping_w, 32.0),
+        if ping_busy {
+            "Пинг…"
+        } else {
+            "⚡ Пинг"
+        },
+        ButtonStyle::Cyan,
+        ActionId::PingVpnNodes,
+        ping_busy || state.vpn.nodes.is_empty(),
+    );
+    ctx.push_button(
+        Rect::new(search_rect.right() + ping_w + 12.0, tool_y, sort_w, 32.0),
+        if state.vpn_sort_by_ping {
+            "По пингу ↓"
+        } else {
+            "По списку"
+        },
+        if state.vpn_sort_by_ping {
+            ButtonStyle::Cyan
+        } else {
+            ButtonStyle::Default
+        },
+        ActionId::ToggleVpnSortByPing,
+        false,
+    );
+    let has_any_ping = !reachable.is_empty();
+    ctx.push_button(
+        Rect::new(
+            search_rect.right() + ping_w + sort_w + 18.0,
+            tool_y,
+            best_w,
+            32.0,
+        ),
+        "⚡ Лучший",
+        ButtonStyle::Cta,
+        ActionId::SelectFastestVpnNode,
+        !has_any_ping || state.busy.contains("vpn_select"),
+    );
+
+    // Filtered + sorted server list inside modal
+    let q = state.vpn_search_in.text.trim().to_lowercase();
+    let country = state.vpn_country_filter.clone();
+    let mut filtered: Vec<crate::native_ui::api_client::VpnNodeItem> = state
+        .vpn
+        .nodes
+        .iter()
+        .filter(|n| {
+            let group_ok = country.is_empty()
+                || classify_vpn_node_group(&n.name).is_some_and(|(k, _)| k == country);
+            let q_ok = q.is_empty()
+                || n.name.to_lowercase().contains(&q)
+                || n.protocol.to_lowercase().contains(&q);
+            group_ok && q_ok
+        })
+        .cloned()
+        .collect();
+    if state.vpn_sort_by_ping {
+        filtered.sort_by_key(|n| {
+            let bucket = match (n.ping_tested, n.ping_ms) {
+                (_, Some(ms)) => (0u8, ms),
+                (false, None) => (1u8, u32::MAX),
+                (true, None) => (2u8, u32::MAX),
+            };
+            (bucket.0, bucket.1, n.index)
+        });
+    }
+
+    let list_y = tool_y + 42.0;
+    let list_r = Rect::new(
+        mr.x + 16.0,
+        list_y,
+        mr.w - 32.0,
+        (mr.bottom() - list_y - 16.0).max(120.0),
+    );
+    ctx.d2d.fill_rounded(list_r, theme::R_MD, theme::INSET);
+    ctx.d2d
+        .stroke_rounded(list_r, theme::R_MD, 1.0, theme::GRID);
+    let inner_r = list_r.inset(5.0, 5.0);
+    let item_h = 37.0;
+    let row_count = filtered.len().max(1);
+    let off = {
+        let sc = state.scrolls.entry(ScrollId::VpnDropdown).or_default();
+        sc.view_h = inner_r.h;
+        sc.content_h = ((row_count as f32) * item_h).max(inner_r.h);
+        sc.clamp();
+        sc.offset
+    };
+    ctx.layout
+        .scroll_rects
+        .insert(ScrollId::VpnDropdown, list_r);
+    ctx.layout.hits.push(HitRegion {
         rect: list_r,
         kind: HitKind::ScrollArea(ScrollId::VpnDropdown),
         cursor_hand: false,
         cursor_ibeam: false,
-        clip: Some(list_r),
+        clip: Some(inner_r),
     });
-    let off = {
-        let sc = state.scrolls.entry(ScrollId::VpnDropdown).or_default();
-        sc.view_h = list_r.h;
-        sc.content_h = ((state.vpn.nodes.len() as f32) * item_h).max(list_r.h);
-        sc.clamp();
-        sc.offset
-    };
 
-    d2d.push_clip(list_r);
-    for (idx, n) in state.vpn.nodes.iter().enumerate() {
-        let ir = Rect::new(
-            list_r.x,
-            list_r.y + (idx as f32) * item_h - off,
-            list_r.w - 10.0,
-            item_h - 2.0,
-        );
-        if ir.bottom() < list_r.y || ir.y > list_r.bottom() {
-            continue;
-        }
-        let kind = HitKind::Action(ActionId::SelectVpnNode(n.index));
-        let hov = ui.is_hovered(&kind);
-        let sel = n.selected || state.vpn.node_name.as_deref() == Some(n.name.as_str());
-        if sel {
-            d2d.fill_rounded(ir, theme::R_SM, theme::ACCENT_ACTIVE);
-        } else if hov {
-            d2d.fill_rounded(ir, theme::R_SM, theme::PANEL);
-        }
-        d2d.draw_text(
-            Rect::new(ir.x + 10.0, ir.y, ir.w - 20.0, ir.h),
-            &format!("{} [{}]", n.name, n.protocol),
+    ctx.d2d.push_clip(inner_r);
+    if filtered.is_empty() {
+        ctx.d2d.draw_text(
+            Rect::new(inner_r.x + 10.0, inner_r.y + 8.0, inner_r.w - 20.0, 26.0),
+            "Серверы по фильтру не найдены",
             FontKey::Mono11,
-            if sel { theme::ACCENT } else { theme::TEXT },
+            theme::MUTED,
             TextAlign::Left,
             VertAlign::Center,
             true,
         );
-        layout.hits.push(HitRegion {
-            rect: ir,
-            kind,
-            cursor_hand: true,
-            cursor_ibeam: false,
-            clip: Some(list_r),
-        });
+    } else {
+        for (vis_idx, n) in filtered.iter().enumerate() {
+            let rr = Rect::new(
+                inner_r.x,
+                inner_r.y + (vis_idx as f32) * item_h - off,
+                inner_r.w - 12.0,
+                item_h - 4.0,
+            );
+            if rr.bottom() < inner_r.y || rr.y > inner_r.bottom() {
+                continue;
+            }
+            let kind = HitKind::Action(ActionId::SelectVpnNode(n.index));
+            let hov = ctx.ui.is_hovered(&kind);
+            let sel = n.selected || state.vpn.node_name.as_deref() == Some(n.name.as_str());
+            if sel {
+                ctx.d2d.fill_rounded(rr, theme::R_SM, theme::ACCENT_ACTIVE);
+                ctx.d2d
+                    .stroke_rounded(rr, theme::R_SM, 1.0, theme::ACCENT_BORDER);
+                ctx.d2d
+                    .fill_rect(Rect::new(rr.x, rr.y + 3.0, 3.0, rr.h - 6.0), theme::ACCENT);
+            } else if hov {
+                ctx.d2d.fill_rounded(rr, theme::R_SM, theme::PANEL);
+            } else {
+                ctx.d2d.stroke_rounded(rr, theme::R_SM, 1.0, theme::GRID);
+            }
+
+            let ping_col_w = 72.0;
+            let proto_col_w = 68.0;
+            let name_w = (rr.w - ping_col_w - proto_col_w - 24.0).max(100.0);
+            ctx.d2d.draw_text(
+                Rect::new(rr.x + 12.0, rr.y, name_w, rr.h),
+                &n.name,
+                if sel {
+                    FontKey::Mono11Bold
+                } else {
+                    FontKey::Mono11
+                },
+                if sel { theme::ACCENT } else { theme::TEXT },
+                TextAlign::Left,
+                VertAlign::Center,
+                true,
+            );
+            ctx.d2d.draw_text(
+                Rect::new(
+                    rr.right() - ping_col_w - proto_col_w - 6.0,
+                    rr.y,
+                    proto_col_w,
+                    rr.h,
+                ),
+                &n.protocol.to_ascii_uppercase(),
+                FontKey::Mono10,
+                if sel { theme::OK_TEXT } else { theme::MUTED },
+                TextAlign::Right,
+                VertAlign::Center,
+                true,
+            );
+            let (ping_txt, ping_col) = match (n.ping_tested, n.ping_ms) {
+                (_, Some(ms)) if ms < 120 => (format!("{ms} ms"), theme::OK_TEXT),
+                (_, Some(ms)) if ms < 300 => (format!("{ms} ms"), theme::WARN_TEXT),
+                (_, Some(ms)) => (format!("{ms} ms"), theme::BAD_TEXT),
+                (true, None) => ("таймаут".to_string(), theme::BAD_TEXT),
+                (false, None) => ("—".to_string(), theme::MUTED_DIM),
+            };
+            ctx.d2d.draw_text(
+                Rect::new(rr.right() - ping_col_w - 10.0, rr.y, ping_col_w, rr.h),
+                &ping_txt,
+                FontKey::Mono105Bold,
+                ping_col,
+                TextAlign::Right,
+                VertAlign::Center,
+                true,
+            );
+            ctx.layout.hits.push(HitRegion {
+                rect: rr,
+                kind,
+                cursor_hand: true,
+                cursor_ibeam: false,
+                clip: Some(inner_r),
+            });
+        }
     }
-    d2d.pop_clip();
+    ctx.d2d.pop_clip();
+    if let Some(sc) = state.scrolls.get(&ScrollId::VpnDropdown)
+        && sc.is_scrollable()
+    {
+        let track = Rect::new(inner_r.right() - 8.0, inner_r.y + 2.0, 8.0, inner_r.h - 4.0);
+        let hov = ctx
+            .ui
+            .is_hovered(&HitKind::ScrollbarThumb(ScrollId::VpnDropdown));
+        ctx.d2d.draw_scrollbar(track, sc, hov);
+        ctx.layout
+            .scroll_tracks
+            .insert(ScrollId::VpnDropdown, track);
+        if let Some(tr) = sc.thumb_rect(track) {
+            ctx.layout.hits.push(HitRegion {
+                rect: tr,
+                kind: HitKind::ScrollbarThumb(ScrollId::VpnDropdown),
+                cursor_hand: true,
+                cursor_ibeam: false,
+                clip: None,
+            });
+        }
+    }
 }
 
 fn draw_confirm_modal(

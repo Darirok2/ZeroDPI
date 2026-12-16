@@ -251,18 +251,29 @@ fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>, DnsUpstreamError> {
             break;
         }
 
-        if pos + chunk_len + 2 > body.len() {
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| DnsUpstreamError::InvalidHttpResponse("chunk size overflow".into()))?;
+        let next = end
+            .checked_add(2)
+            .ok_or_else(|| DnsUpstreamError::InvalidHttpResponse("chunk size overflow".into()))?;
+        if next > body.len() {
             return Err(DnsUpstreamError::InvalidHttpResponse(
                 "truncated chunk payload".into(),
             ));
         }
-        out.extend_from_slice(&body[pos..pos + chunk_len]);
-        if &body[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+        if out.len().saturating_add(chunk_len) > MAX_DOH_RESPONSE_BYTES {
+            return Err(DnsUpstreamError::InvalidHttpResponse(
+                "DoH chunked response exceeds size limit".into(),
+            ));
+        }
+        out.extend_from_slice(&body[pos..end]);
+        if &body[end..next] != b"\r\n" {
             return Err(DnsUpstreamError::InvalidHttpResponse(
                 "missing CRLF after chunk payload".into(),
             ));
         }
-        pos += chunk_len + 2;
+        pos = next;
     }
 
     Ok(out)
@@ -391,15 +402,20 @@ impl TlsDnsClient {
                     if n == 0 {
                         break;
                     }
-                    let remaining = MAX_DOH_RESPONSE_BYTES.saturating_sub(raw.len());
-                    if remaining == 0 {
-                        break;
+                    if raw.len().saturating_add(n) > MAX_DOH_RESPONSE_BYTES {
+                        return Err(DnsUpstreamError::InvalidHttpResponse(
+                            "DoH response exceeds size limit".into(),
+                        ));
                     }
-                    raw.extend_from_slice(&chunk[..n.min(remaining)]);
-                    if raw.windows(4).any(|w| w == b"\r\n\r\n")
-                        && parse_doh_http_response(&raw).is_ok()
-                    {
-                        break;
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_lower =
+                            String::from_utf8_lossy(&raw[..hdr_end]).to_ascii_lowercase();
+                        let explicit_framing = hdr_lower.contains("content-length:")
+                            || hdr_lower.contains("transfer-encoding:");
+                        if explicit_framing && parse_doh_http_response(&raw).is_ok() {
+                            break;
+                        }
                     }
                 }
                 parse_doh_http_response(&raw)

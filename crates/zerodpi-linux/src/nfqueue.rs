@@ -68,6 +68,7 @@ impl NfqueueVerdict {
 pub struct NfqueueProcessingResult {
     pub verdict: NfqueueVerdict,
     pub reinject_packets: Vec<Vec<u8>>,
+    pub modified_payload: Option<Vec<u8>>,
 }
 
 #[inline]
@@ -187,16 +188,37 @@ pub fn build_nfq_verdict_msg(
     verdict: NfqueueVerdict,
     seq: u32,
 ) -> Vec<u8> {
+    build_nfq_verdict_msg_with_payload(queue_num, packet_id, verdict, seq, None)
+}
+
+/// Builds a `NFQNL_MSG_VERDICT` Netlink message with an optional modified `NFQA_PAYLOAD`.
+pub fn build_nfq_verdict_msg_with_payload(
+    queue_num: u16,
+    packet_id: u32,
+    verdict: NfqueueVerdict,
+    seq: u32,
+    modified_payload: Option<&[u8]>,
+) -> Vec<u8> {
     let mut hdr = [0u8; 8];
     hdr[0..4].copy_from_slice(&verdict.as_u32().to_be_bytes());
     hdr[4..8].copy_from_slice(&packet_id.to_be_bytes());
-    build_nfq_msg(
-        NLMSG_TYPE_VERDICT,
-        NLM_F_REQUEST,
-        queue_num,
-        seq,
-        &[(NFQA_VERDICT_HDR, &hdr)],
-    )
+    if let Some(payload) = modified_payload {
+        build_nfq_msg(
+            NLMSG_TYPE_VERDICT,
+            NLM_F_REQUEST,
+            queue_num,
+            seq,
+            &[(NFQA_VERDICT_HDR, &hdr), (NFQA_PAYLOAD, payload)],
+        )
+    } else {
+        build_nfq_msg(
+            NLMSG_TYPE_VERDICT,
+            NLM_F_REQUEST,
+            queue_num,
+            seq,
+            &[(NFQA_VERDICT_HDR, &hdr)],
+        )
+    }
 }
 
 /// Builds a `NFQNL_MSG_CONFIG` Netlink message that binds `queue_num` with `NFQNL_COPY_PACKET`.
@@ -227,19 +249,34 @@ pub fn process_nfqueue_packet(
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
 ) -> NfqueueProcessingResult {
-    match process_packet(&pkt.payload, true, now_ms, conntrack, policy, stats) {
+    // Netfilter hooks: 3 = NF_INET_LOCAL_OUT, 4 = NF_INET_POST_ROUTING; 0/1 = PRE_ROUTING/LOCAL_IN.
+    let is_outbound = matches!(pkt.hook, 3 | 4);
+    match process_packet(&pkt.payload, is_outbound, now_ms, conntrack, policy, stats) {
         PacketAction::Pass => NfqueueProcessingResult {
             verdict: NfqueueVerdict::Accept,
             reinject_packets: Vec::new(),
+            modified_payload: None,
         },
         PacketAction::Drop => NfqueueProcessingResult {
             verdict: NfqueueVerdict::Drop,
             reinject_packets: Vec::new(),
+            modified_payload: None,
         },
-        PacketAction::Replace(emitted) => NfqueueProcessingResult {
-            verdict: NfqueueVerdict::Drop,
-            reinject_packets: emitted,
-        },
+        PacketAction::Replace(emitted) => {
+            if !is_outbound && emitted.len() == 1 {
+                NfqueueProcessingResult {
+                    verdict: NfqueueVerdict::Accept,
+                    reinject_packets: Vec::new(),
+                    modified_payload: emitted.into_iter().next(),
+                }
+            } else {
+                NfqueueProcessingResult {
+                    verdict: NfqueueVerdict::Drop,
+                    reinject_packets: emitted,
+                    modified_payload: None,
+                }
+            }
+        }
     }
 }
 
@@ -254,7 +291,7 @@ pub mod linux_runtime {
 
     use super::{
         DEFAULT_REINJECT_MARK, NLMSG_HDR_LEN, NLMSG_TYPE_PACKET, build_nfq_config_bind_msg,
-        build_nfq_verdict_msg, parse_nfq_packet_msg, process_nfqueue_packet,
+        build_nfq_verdict_msg_with_payload, parse_nfq_packet_msg, process_nfqueue_packet,
     };
 
     const AF_INET: i32 = 2;
@@ -583,22 +620,48 @@ pub mod linux_runtime {
                 {
                     let res =
                         process_nfqueue_packet(&pkt, now_ms, &mut conntrack, policy, &mut stats);
-                    let verdict_msg = build_nfq_verdict_msg(
+                    let mut effective_verdict = res.verdict;
+                    if effective_verdict == super::NfqueueVerdict::Drop
+                        && !res.reinject_packets.is_empty()
+                    {
+                        let can_send_all = res.reinject_packets.iter().all(|seg| {
+                            seg.first()
+                                .is_some_and(|b| (b >> 4) != 6 || raw_v6.is_some())
+                        });
+                        if can_send_all {
+                            let mut sent_ok = 0usize;
+                            for raw_seg in &res.reinject_packets {
+                                if send_raw_packet(raw_v4.0, raw_v6.as_ref().map(|f| f.0), raw_seg)
+                                {
+                                    sent_ok += 1;
+                                } else {
+                                    stats.send_errors += 1;
+                                }
+                            }
+                            if sent_ok == 0 {
+                                effective_verdict = super::NfqueueVerdict::Accept;
+                            }
+                        } else {
+                            stats.send_errors += 1;
+                            effective_verdict = super::NfqueueVerdict::Accept;
+                        }
+                    }
+                    let verdict_msg = build_nfq_verdict_msg_with_payload(
                         pkt.queue_num,
                         pkt.packet_id,
-                        res.verdict,
+                        effective_verdict,
                         verdict_seq,
+                        if effective_verdict == super::NfqueueVerdict::Accept {
+                            res.modified_payload.as_deref()
+                        } else {
+                            None
+                        },
                     );
                     verdict_seq = verdict_seq.wrapping_add(1);
                     let vrc =
                         unsafe { send(nl_owned.0, verdict_msg.as_ptr(), verdict_msg.len(), 0) };
                     if vrc < 0 {
                         stats.send_errors += 1;
-                    }
-                    for raw_seg in &res.reinject_packets {
-                        if !send_raw_packet(raw_v4.0, raw_v6.as_ref().map(|f| f.0), raw_seg) {
-                            stats.send_errors += 1;
-                        }
                     }
                 }
 

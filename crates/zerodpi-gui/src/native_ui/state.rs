@@ -7,7 +7,7 @@ use zerodpi_core::{QrEcLevel, QrMatrix, encode_qr};
 
 use crate::native_ui::api_client::{
     ApiEvent, DiagExportResp, DiagLogsResp, DiscoveredStrat, ProbeResp, QrResp, RoutesResp,
-    SettingsResp, StatusResp, TgDcProbeItem, TgwsResp, TraceResp, VpnResp,
+    SettingsResp, StatusResp, TgDcProbeItem, TgwsResp, TraceResp, VpnNodeItem, VpnResp,
 };
 use crate::native_ui::widgets::{InputId, ScrollId, ScrollState, TabId, TextInputState, ToastKind};
 
@@ -35,8 +35,11 @@ pub struct AppState {
     pub routes: RoutesResp,
     pub route_lane_direct: bool,
     pub vpn: VpnResp,
-    pub vpn_dropdown_open: bool,
+    pub vpn_sort_by_ping: bool,
     pub vpn_reveal_secret: bool,
+    pub vpn_picker_open: bool,
+    pub vpn_country_filter: String,
+    pub vpn_key_editor_open: bool,
     pub tgws: TgwsResp,
     pub tg_probe_map: HashMap<u8, TgDcProbeItem>,
     pub diag_logs: DiagLogsResp,
@@ -72,6 +75,7 @@ pub struct AppState {
     pub caret_visible: bool,
     pub route_domain_in: TextInputState,
     pub vpn_key_in: TextInputState,
+    pub vpn_search_in: TextInputState,
     pub tg_relay_in: TextInputState,
 
     pub scrolls: HashMap<ScrollId, ScrollState>,
@@ -94,8 +98,11 @@ impl Default for AppState {
             routes: RoutesResp::default(),
             route_lane_direct: false,
             vpn: VpnResp::default(),
-            vpn_dropdown_open: false,
+            vpn_sort_by_ping: false,
             vpn_reveal_secret: false,
+            vpn_picker_open: false,
+            vpn_country_filter: String::new(),
+            vpn_key_editor_open: false,
             tgws: TgwsResp {
                 mtproto_link:
                     "tg://proxy?server=127.0.0.1&port=14443&secret=dd7a65726f6470697467777370726f7879"
@@ -137,6 +144,7 @@ impl Default for AppState {
             caret_visible: true,
             route_domain_in: TextInputState::new(false),
             vpn_key_in: TextInputState::new(true),
+            vpn_search_in: TextInputState::new(false),
             tg_relay_in: TextInputState::new(false),
             scrolls: HashMap::new(),
             probe_log_autoscroll: true,
@@ -181,6 +189,7 @@ impl AppState {
         match id {
             InputId::RouteDomain => &mut self.route_domain_in,
             InputId::VpnKey => &mut self.vpn_key_in,
+            InputId::VpnSearch => &mut self.vpn_search_in,
             InputId::TgRelay => &mut self.tg_relay_in,
         }
     }
@@ -189,6 +198,7 @@ impl AppState {
         match id {
             InputId::RouteDomain => &self.route_domain_in,
             InputId::VpnKey => &self.vpn_key_in,
+            InputId::VpnSearch => &self.vpn_search_in,
             InputId::TgRelay => &self.tg_relay_in,
         }
     }
@@ -384,12 +394,19 @@ impl AppState {
             ApiEvent::VpnSaved { cleared, res } => match res {
                 Ok(v) => {
                     self.vpn_key_in.clear();
-                    self.vpn_dropdown_open = false;
+                    self.vpn_search_in.clear();
+                    self.vpn_country_filter.clear();
+                    self.vpn_picker_open = false;
+                    self.vpn_key_editor_open = false;
+                    self.vpn_sort_by_ping = false;
+                    if let Some(sc) = self.scrolls.get_mut(&ScrollId::VpnDropdown) {
+                        sc.offset = 0.0;
+                    }
                     let is_sub = v.is_subscription;
                     let conf = v.configured;
                     self.vpn = v;
                     if cleared {
-                        self.show_toast("VPN-ключ удалён", ToastKind::Warn);
+                        self.show_toast("Подписка и VPN-ключ удалены", ToastKind::Warn);
                     } else if is_sub {
                         self.show_toast("Подписка загружена и узел сохранён", ToastKind::Ok);
                     } else if conf {
@@ -402,14 +419,45 @@ impl AppState {
             },
             ApiEvent::VpnRefreshed(res) => match res {
                 Ok(v) => {
+                    self.vpn_search_in.clear();
+                    self.vpn_country_filter.clear();
+                    self.vpn_sort_by_ping = false;
+                    if let Some(sc) = self.scrolls.get_mut(&ScrollId::VpnDropdown) {
+                        sc.offset = 0.0;
+                    }
                     self.vpn = v;
                     self.show_toast("Список узлов подписки обновлён", ToastKind::Ok);
                 }
                 Err(e) => self.show_toast(e, ToastKind::Err),
             },
+            ApiEvent::VpnPinged(res) => match res {
+                Ok(v) => {
+                    let total = v.nodes.len();
+                    let reachable = v.nodes.iter().filter_map(|n| n.ping_ms).collect::<Vec<_>>();
+                    let ok_count = reachable.len();
+                    let best_ms = reachable.into_iter().min();
+                    self.vpn = v;
+                    self.vpn_sort_by_ping = true;
+                    if let Some(sc) = self.scrolls.get_mut(&ScrollId::VpnDropdown) {
+                        sc.offset = 0.0;
+                    }
+                    if let Some(min_ms) = best_ms {
+                        self.show_toast(
+                            format!("Пинг готов: {ok_count}/{total} доступно (лучший {min_ms} ms)"),
+                            ToastKind::Ok,
+                        );
+                    } else {
+                        self.show_toast("Ни один сервер не ответил на TCP-пинг", ToastKind::Warn);
+                    }
+                }
+                Err(e) => self.show_toast(e, ToastKind::Err),
+            },
             ApiEvent::VpnSelected(res) => match res {
                 Ok(v) => {
-                    self.vpn_dropdown_open = false;
+                    self.vpn_picker_open = false;
+                    if self.focused_input == Some(InputId::VpnSearch) {
+                        self.focused_input = None;
+                    }
                     let name = v.node_name.clone().unwrap_or_else(|| "узел".into());
                     self.vpn = v;
                     self.show_toast(format!("Выбран узел: {name}"), ToastKind::Ok);
@@ -740,6 +788,112 @@ pub fn short_dc_err_reason(msg: Option<&str>) -> &'static str {
     "ошибка"
 }
 
+const COUNTRY_META: &[(&str, &str, &[&str])] = &[
+    ("PL", "PL Польша", &["польша", "poland", "warsaw"]),
+    ("CZ", "CZ Чехия", &["чехия", "czech", "prague"]),
+    ("DE", "DE Германия", &["германия", "germany", "frankfurt"]),
+    (
+        "NL",
+        "NL Нидерланды",
+        &["нидерланд", "голландия", "netherlands", "amsterdam"],
+    ),
+    ("FI", "FI Финляндия", &["финляндия", "finland", "helsinki"]),
+    ("US", "US США", &["сша", "usa", "united states", "america"]),
+    (
+        "GB",
+        "GB Британия",
+        &["британия", "великобритания", "uk", "london"],
+    ),
+    ("FR", "FR Франция", &["франция", "france", "paris"]),
+    ("TR", "TR Турция", &["турция", "turkey", "istanbul"]),
+    ("SE", "SE Швеция", &["швеция", "sweden", "stockholm"]),
+    (
+        "CH",
+        "CH Швейцария",
+        &["швейцария", "switzerland", "zurich"],
+    ),
+    ("AT", "AT Австрия", &["австрия", "austria", "vienna"]),
+    ("EE", "EE Эстония", &["эстония", "estonia", "tallinn"]),
+    ("LV", "LV Латвия", &["латвия", "latvia", "riga"]),
+    ("LT", "LT Литва", &["литва", "lithuania", "vilnius"]),
+    ("KZ", "KZ Казахстан", &["казахстан", "kazakhstan", "almaty"]),
+    ("JP", "JP Япония", &["япония", "japan", "tokyo"]),
+    ("SG", "SG Сингапур", &["сингапур", "singapore"]),
+    ("ES", "ES Испания", &["испания", "spain", "madrid"]),
+    ("IT", "IT Италия", &["италия", "italy", "milan"]),
+    ("NO", "NO Норвегия", &["норвегия", "norway", "oslo"]),
+    ("IE", "IE Ирландия", &["ирландия", "ireland", "dublin"]),
+    ("UA", "UA Украина", &["украина", "ukraine", "kyiv"]),
+    ("AE", "AE ОАЭ", &["оаэ", "uae", "dubai"]),
+    ("CA", "CA Канада", &["канада", "canada", "toronto"]),
+];
+
+fn extract_flag_iso(name: &str) -> Option<String> {
+    let mut prev: Option<char> = None;
+    for ch in name.chars() {
+        let code = ch as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&code) {
+            if let Some(first) = prev {
+                let c1 = char::from_u32(('A' as u32) + (first as u32 - 0x1F1E6))?;
+                let c2 = char::from_u32(('A' as u32) + (code - 0x1F1E6))?;
+                return Some(format!("{c1}{c2}"));
+            }
+            prev = Some(ch);
+        } else {
+            prev = None;
+        }
+    }
+    None
+}
+
+pub fn classify_vpn_node_group(name: &str) -> Option<(String, String)> {
+    let low = name.to_ascii_lowercase();
+    let lower_utf = name.to_lowercase();
+    if lower_utf.contains("авто")
+        || low.contains("auto")
+        || lower_utf.contains("турбо")
+        || low.contains("turbo")
+    {
+        return Some(("auto".to_string(), "⚡ Авто".to_string()));
+    }
+    if let Some(iso) = extract_flag_iso(name) {
+        if let Some((_, label, _)) = COUNTRY_META.iter().find(|(c, _, _)| *c == iso) {
+            return Some((iso, (*label).to_string()));
+        }
+        return Some((iso.clone(), iso));
+    }
+    for (iso, label, keywords) in COUNTRY_META {
+        if keywords.iter().any(|kw| lower_utf.contains(kw)) {
+            return Some(((*iso).to_string(), (*label).to_string()));
+        }
+    }
+    None
+}
+
+pub fn build_vpn_filter_chips(nodes: &[VpnNodeItem]) -> Vec<(String, String, usize)> {
+    let mut chips = vec![(String::new(), "Все".to_string(), nodes.len())];
+    let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+    for n in nodes {
+        if let Some((key, label)) = classify_vpn_node_group(&n.name) {
+            counts
+                .entry(key)
+                .and_modify(|(_, c)| *c += 1)
+                .or_insert((label, 1));
+        }
+    }
+    if let Some((label, c)) = counts.remove("auto") {
+        chips.push(("auto".to_string(), label, c));
+    }
+    let mut rest: Vec<(String, String, usize)> = counts
+        .into_iter()
+        .map(|(k, (lbl, c))| (k, lbl, c))
+        .collect();
+    rest.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    rest.truncate(7);
+    chips.extend(rest);
+    chips
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,5 +928,44 @@ mod tests {
         assert!(!f.fetch_status);
         let m = st.qr_matrix.as_ref().expect("QR matrix must be encoded");
         assert!(m.size >= 21);
+    }
+
+    #[test]
+    fn classify_vpn_node_group_and_filter_chips_work() {
+        assert_eq!(
+            classify_vpn_node_group("▶️ YouTube без рекламы | Авто"),
+            Some(("auto".into(), "⚡ Авто".into()))
+        );
+        assert_eq!(
+            classify_vpn_node_group("🇵🇱 Дарвин ВПН | Польша"),
+            Some(("PL".into(), "PL Польша".into()))
+        );
+        assert_eq!(
+            classify_vpn_node_group("Чехия Node 1"),
+            Some(("CZ".into(), "CZ Чехия".into()))
+        );
+        let nodes = vec![
+            VpnNodeItem {
+                name: "🌐 Авто".into(),
+                ..Default::default()
+            },
+            VpnNodeItem {
+                name: "🇵🇱 PL 1".into(),
+                ..Default::default()
+            },
+            VpnNodeItem {
+                name: "🇵🇱 PL 2".into(),
+                ..Default::default()
+            },
+            VpnNodeItem {
+                name: "🇩🇪 DE 1".into(),
+                ..Default::default()
+            },
+        ];
+        let chips = build_vpn_filter_chips(&nodes);
+        assert_eq!(chips[0], (String::new(), "Все".into(), 4));
+        assert_eq!(chips[1], ("auto".into(), "⚡ Авто".into(), 1));
+        assert_eq!(chips[2], ("PL".into(), "PL Польша".into(), 2));
+        assert_eq!(chips[3], ("DE".into(), "DE Германия".into(), 1));
     }
 }

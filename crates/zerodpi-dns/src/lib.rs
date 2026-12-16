@@ -332,4 +332,17 @@ mod tests {
         let _ = tx_shutdown.send(true);
         server_task.await.unwrap().unwrap();
     }
+
+    #[test]
+    fn doh_chunk_overflow_and_wire_ancount_dos_are_rejected_cleanly() {
+        let overflow_http = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(upstream::parse_doh_http_response(overflow_http).is_err());
+
+        // 12-byte DNS header claiming ANCOUNT = 65535 must not pre-allocate huge memory or panic.
+        let crafted = [
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(extract_min_ttl_secs(&crafted), None);
+        assert_eq!(strip_https_rrs_from_response(&crafted), crafted.to_vec());
+    }
 }

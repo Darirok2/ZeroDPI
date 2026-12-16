@@ -273,12 +273,15 @@ pub(crate) fn parse_subscription_body_json_str(raw: &str) -> String {
         Ok(nodes) => {
             let out_nodes: Vec<serde_json::Value> = nodes
                 .into_iter()
-                .map(|(n, _profile)| {
+                .map(|(n, profile)| {
+                    let (host, port) = profile.endpoint();
                     serde_json::json!({
                         "name": n.name,
                         "uri": n.uri,
                         "protocol": n.protocol,
                         "summary": n.summary,
+                        "host": host,
+                        "port": port,
                     })
                 })
                 .collect();
@@ -783,6 +786,7 @@ mod android_jni {
     const IDX_GET_JAVA_VM: usize = 219;
     const IDX_EXCEPTION_CHECK: usize = 228;
 
+    const VM_IDX_DETACH: usize = 5;
     const VM_IDX_GET_ENV: usize = 6;
     const VM_IDX_ATTACH_AS_DAEMON: usize = 7;
 
@@ -907,61 +911,86 @@ mod android_jni {
         Ok(())
     }
 
-    extern "C" fn jni_vpn_protect_fd(fd: i32) -> bool {
-        if fd < 0 {
-            return false;
-        }
-        let guard = match protect_lock().read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let Some(ctx) = guard.as_ref() else {
-            return false;
-        };
-        if ctx.vm.is_null() || ctx.vpn_service_global.is_null() || ctx.protect_mid.is_null() {
-            return false;
-        }
-        unsafe {
-            let vm_vtable = *ctx.vm;
-            let get_env_fn: unsafe extern "system" fn(JavaVm, *mut *mut c_void, JInt) -> JInt =
-                std::mem::transmute(*vm_vtable.add(VM_IDX_GET_ENV));
-            let mut raw_env: *mut c_void = std::ptr::null_mut();
-            let rc = get_env_fn(ctx.vm, &mut raw_env, JNI_VERSION_1_6);
-            let env: JniEnv = if rc == JNI_OK && !raw_env.is_null() {
-                raw_env as JniEnv
-            } else if rc == JNI_EDETACHED {
-                let attach_fn: unsafe extern "system" fn(JavaVm, *mut JniEnv, *mut c_void) -> JInt =
-                    std::mem::transmute(*vm_vtable.add(VM_IDX_ATTACH_AS_DAEMON));
-                let mut attached: JniEnv = std::ptr::null_mut();
-                if attach_fn(ctx.vm, &mut attached, std::ptr::null_mut()) != JNI_OK
-                    || attached.is_null()
-                {
-                    return false;
+    struct DetachGuard(JavaVm);
+    impl Drop for DetachGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vm_vtable = *self.0;
+                    let detach_fn: unsafe extern "system" fn(JavaVm) -> JInt =
+                        std::mem::transmute(*vm_vtable.add(VM_IDX_DETACH));
+                    let _ = detach_fn(self.0);
                 }
-                attached
-            } else {
-                return false;
-            };
+            }
+        }
+    }
 
-            let vtable = *env;
-            let call_fn: unsafe extern "system" fn(
-                JniEnv,
-                JObject,
-                JMethodId,
-                *const JValue,
-            ) -> JBoolean = std::mem::transmute(*vtable.add(IDX_CALL_BOOLEAN_METHOD_A));
-            let arg = JValue { i: fd };
-            let ok = call_fn(env, ctx.vpn_service_global, ctx.protect_mid, &arg);
-            if clear_exception_if_pending(env) {
+    extern "C" fn jni_vpn_protect_fd(fd: i32) -> bool {
+        catch_unwind(AssertUnwindSafe(|| {
+            if fd < 0 {
                 return false;
             }
-            ok != 0
-        }
+            let guard = match protect_lock().read() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let Some(ctx) = guard.as_ref() else {
+                return false;
+            };
+            if ctx.vm.is_null() || ctx.vpn_service_global.is_null() || ctx.protect_mid.is_null() {
+                return false;
+            }
+            unsafe {
+                let vm_vtable = *ctx.vm;
+                let get_env_fn: unsafe extern "system" fn(JavaVm, *mut *mut c_void, JInt) -> JInt =
+                    std::mem::transmute(*vm_vtable.add(VM_IDX_GET_ENV));
+                let mut raw_env: *mut c_void = std::ptr::null_mut();
+                let rc = get_env_fn(ctx.vm, &mut raw_env, JNI_VERSION_1_6);
+                let mut _detach_guard: Option<DetachGuard> = None;
+                let env: JniEnv = if rc == JNI_OK && !raw_env.is_null() {
+                    raw_env as JniEnv
+                } else if rc == JNI_EDETACHED {
+                    let attach_fn: unsafe extern "system" fn(
+                        JavaVm,
+                        *mut JniEnv,
+                        *mut c_void,
+                    ) -> JInt = std::mem::transmute(*vm_vtable.add(VM_IDX_ATTACH_AS_DAEMON));
+                    let mut attached: JniEnv = std::ptr::null_mut();
+                    if attach_fn(ctx.vm, &mut attached, std::ptr::null_mut()) != JNI_OK
+                        || attached.is_null()
+                    {
+                        return false;
+                    }
+                    _detach_guard = Some(DetachGuard(ctx.vm));
+                    attached
+                } else {
+                    return false;
+                };
+
+                let vtable = *env;
+                let call_fn: unsafe extern "system" fn(
+                    JniEnv,
+                    JObject,
+                    JMethodId,
+                    *const JValue,
+                ) -> JBoolean = std::mem::transmute(*vtable.add(IDX_CALL_BOOLEAN_METHOD_A));
+                let arg = JValue { i: fd };
+                let ok = call_fn(env, ctx.vpn_service_global, ctx.protect_mid, &arg);
+                if clear_exception_if_pending(env) {
+                    return false;
+                }
+                ok != 0
+            }
+        }))
+        .unwrap_or(false)
     }
 
     unsafe fn new_jstring(env: JniEnv, s: &str) -> JString {
         if env.is_null() {
             return std::ptr::null_mut();
+        }
+        unsafe {
+            let _ = clear_exception_if_pending(env);
         }
         let units = utf16_from_str(s);
         let len = JSize::try_from(units.len()).unwrap_or(JSize::MAX);
@@ -995,6 +1024,7 @@ mod android_jni {
 
             let len = len_fn(env, jstr);
             if len < 0 {
+                let _ = clear_exception_if_pending(env);
                 return Err("GetStringLength returned negative length".to_string());
             }
             if len == 0 {
@@ -1002,6 +1032,7 @@ mod android_jni {
             }
             let chars = get_fn(env, jstr, std::ptr::null_mut());
             if chars.is_null() {
+                let _ = clear_exception_if_pending(env);
                 return Err("GetStringChars returned NULL".to_string());
             }
             let slice = std::slice::from_raw_parts(chars, len as usize);
@@ -1047,7 +1078,10 @@ mod android_jni {
         cfg_json: JString,
     ) -> JString {
         jni_wrap(env, || match unsafe { jstring_to_string(env, cfg_json) } {
-            Ok(raw) => start_json_str(&raw),
+            Ok(raw) => {
+                clear_vpn_protect_ctx(env);
+                start_json_str(&raw)
+            }
             Err(err) => json_error(&err),
         })
     }
@@ -1258,5 +1292,16 @@ mod tests {
         let err_json: serde_json::Value =
             serde_json::from_str(&parse_subscription_body_json_str("   \n")).unwrap();
         assert_eq!(err_json["ok"], false);
+
+        let xray_sub = r#"[{"remarks":"📱 Mobile Node","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"192.0.2.10","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"cdn.example.com"}}},{"tag":"direct","protocol":"freedom"}]}]"#;
+        let xray_json: serde_json::Value =
+            serde_json::from_str(&parse_subscription_body_json_str(xray_sub)).unwrap();
+        assert_eq!(xray_json["ok"], true);
+        let xray_nodes = xray_json["nodes"].as_array().unwrap();
+        assert_eq!(xray_nodes.len(), 1);
+        assert_eq!(xray_nodes[0]["name"], "📱 Mobile Node");
+        assert_eq!(xray_nodes[0]["protocol"], "vless");
+        assert_eq!(xray_nodes[0]["host"], "192.0.2.10");
+        assert_eq!(xray_nodes[0]["port"], 443);
     }
 }

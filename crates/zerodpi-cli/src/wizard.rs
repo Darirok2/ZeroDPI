@@ -4,7 +4,6 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -227,9 +226,12 @@ pub async fn run_wizard(
             }
             let open = prompt_line("Открыть страницу релизов в браузере? [y/N]: ")?;
             if parse_yes_no(&open, false) {
-                let _ = Command::new("cmd")
-                    .args(["/C", "start", "", &open_url])
-                    .spawn();
+                if is_safe_release_url(&open_url, app_cfg.hub.url.as_deref()) {
+                    let _ = crate::win::process::open_shell_target(std::ffi::OsStr::new(&open_url));
+                } else {
+                    audit.warn("update", "blocked_unsafe_release_url");
+                    eprintln!("Отклонено открытие небезопасного URL обновления.");
+                }
             }
             continue;
         }
@@ -1078,11 +1080,60 @@ async fn handle_report_and_open(app_cfg: &AppConfig, audit: &AuditLogger) -> Res
 
     let open = prompt_line("Открыть отчёт в браузере? [Y/n]: ")?;
     if parse_yes_no(&open, true) {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", &out.to_string_lossy()])
-            .spawn();
+        let _ = crate::win::process::open_shell_target(out.as_os_str());
     }
     Ok(())
+}
+
+pub(crate) fn is_safe_release_url(url: &str, configured_hub: Option<&str>) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '&' | '|' | '^' | '%' | '<' | '>' | '\\' | '`'
+                )
+        })
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "github.com" || host == "zerodpi.space" || host.ends_with(".zerodpi.space") {
+        return true;
+    }
+    if let Some(hub) = configured_hub
+        && let Some(hub_rest) = hub.trim().strip_prefix("https://")
+    {
+        let hub_host = hub_rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !hub_host.is_empty() && host == hub_host {
+            return true;
+        }
+    }
+    false
 }
 
 fn quote_win_arg(arg: &str) -> String {
@@ -1132,7 +1183,9 @@ fn prompt_line(label: &str) -> Result<String> {
     print!("{label}");
     io::stdout().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    if io::stdin().read_line(&mut line)? == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(line.trim().to_string())
 }
 
@@ -1892,5 +1945,28 @@ mod tests {
             ),
             "wizard --no-elevate --no-update-check --config \"my dir/cfg.yaml\" --targets custom-targets.yaml"
         );
+    }
+
+    #[test]
+    fn test_is_safe_release_url() {
+        assert!(is_safe_release_url(
+            "https://github.com/Darirok2/ZeroDPI/releases/latest",
+            None
+        ));
+        assert!(is_safe_release_url("https://zerodpi.space/releases", None));
+        assert!(is_safe_release_url(
+            "https://mirror.example.org/app",
+            Some("https://mirror.example.org")
+        ));
+        assert!(!is_safe_release_url("http://github.com/test", None));
+        assert!(!is_safe_release_url(
+            "https://github.com/test&calc.exe",
+            None
+        ));
+        assert!(!is_safe_release_url(
+            "https://evil.example/payload.exe",
+            None
+        ));
+        assert!(!is_safe_release_url("https://user@github.com/test", None));
     }
 }

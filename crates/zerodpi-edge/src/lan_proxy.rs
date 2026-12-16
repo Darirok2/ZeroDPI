@@ -208,9 +208,12 @@ impl EdgeProxyServer {
     /// Runs the accept loop until `shutdown` transitions to `true`.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), EdgeError> {
         let listener = self.listener;
-        let config = self.config;
+        let mut config = self.config;
+        Arc::make_mut(&mut config).listen_addr = listener.local_addr()?;
+        config.validate()?;
         let stats = self.stats;
 
+        let slots = Arc::new(tokio::sync::Semaphore::new(512));
         loop {
             if *shutdown.borrow() {
                 break;
@@ -223,10 +226,15 @@ impl EdgeProxyServer {
                     }
                 }
                 accepted = listener.accept() => {
-                    let (stream, peer_addr) = accepted?;
+                    let Ok((stream, peer_addr)) = accepted else {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                     let cfg = Arc::clone(&config);
                     let st = Arc::clone(&stats);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_connection(stream, peer_addr, cfg, st).await;
                     });
                 }
@@ -311,7 +319,8 @@ pub(crate) async fn handle_connection(
     let _ = stream.set_nodelay(true);
     let io_timeout = Duration::from_millis(config.connect_timeout_ms.max(1));
     let mut first = [0u8; 1];
-    let peeked = tokio::time::timeout(io_timeout, stream.peek(&mut first))
+    let deadline = tokio::time::Instant::now() + io_timeout;
+    let peeked = tokio::time::timeout_at(deadline, stream.peek(&mut first))
         .await
         .map_err(|_| EdgeError::Timeout)??;
     if peeked == 0 {
@@ -319,9 +328,9 @@ pub(crate) async fn handle_connection(
     }
 
     if first[0] == SOCKS_VERSION {
-        handle_socks5(stream, config, stats).await
+        handle_socks5(stream, deadline, config, stats).await
     } else if first[0].is_ascii_alphabetic() {
-        handle_http_connect(stream, config, stats).await
+        handle_http_connect(stream, deadline, config, stats).await
     } else {
         Err(EdgeError::Protocol(format!(
             "unrecognized proxy protocol prefix byte: 0x{:02x}",
@@ -332,71 +341,77 @@ pub(crate) async fn handle_connection(
 
 async fn handle_socks5(
     mut client: TcpStream,
+    deadline: tokio::time::Instant,
     config: Arc<EdgeProxyConfig>,
     stats: Arc<EdgeStats>,
 ) -> Result<(), EdgeError> {
-    let mut head = [0u8; 2];
-    client.read_exact(&mut head).await?;
-    if head[0] != SOCKS_VERSION {
-        return Err(EdgeError::Protocol(format!(
-            "unsupported SOCKS version: {}",
-            head[0]
-        )));
-    }
-
-    let mut methods = vec![0u8; head[1] as usize];
-    client.read_exact(&mut methods).await?;
-
-    if let Some((expected_user, expected_pass)) = &config.lan_auth {
-        if !methods.contains(&AUTH_USERPASS) {
-            client
-                .write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE])
-                .await?;
-            stats.rejected_unauthorized.fetch_add(1, Ordering::Relaxed);
-            return Err(EdgeError::Unauthorized(
-                "SOCKS5 client did not offer username/password auth".into(),
-            ));
+    let target = tokio::time::timeout_at(deadline, async {
+        let mut head = [0u8; 2];
+        client.read_exact(&mut head).await?;
+        if head[0] != SOCKS_VERSION {
+            return Err(EdgeError::Protocol(format!(
+                "unsupported SOCKS version: {}",
+                head[0]
+            )));
         }
-        client.write_all(&[SOCKS_VERSION, AUTH_USERPASS]).await?;
-        if !verify_socks5_userpass(&mut client, expected_user, expected_pass).await? {
-            stats.rejected_unauthorized.fetch_add(1, Ordering::Relaxed);
-            return Err(EdgeError::Unauthorized(
-                "invalid SOCKS5 username or password".into(),
-            ));
-        }
-    } else {
-        if !methods.contains(&AUTH_NONE) {
-            client
-                .write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE])
-                .await?;
-            return Err(EdgeError::Protocol(
-                "SOCKS5 client did not offer no-auth method".into(),
-            ));
-        }
-        client.write_all(&[SOCKS_VERSION, AUTH_NONE]).await?;
-    }
 
-    let mut req_head = [0u8; 4];
-    client.read_exact(&mut req_head).await?;
-    if req_head[0] != SOCKS_VERSION {
-        return Err(EdgeError::Protocol("invalid SOCKS5 request version".into()));
-    }
-    if req_head[1] != CMD_CONNECT {
-        send_socks_reply(&mut client, REP_CMD_NOT_SUPPORTED).await?;
-        return Err(EdgeError::Protocol(format!(
-            "unsupported SOCKS5 command: 0x{:02x}",
-            req_head[1]
-        )));
-    }
+        let mut methods = vec![0u8; head[1] as usize];
+        client.read_exact(&mut methods).await?;
 
-    let target = match read_socks_target(&mut client, req_head[3]).await {
-        Ok(addr) => addr,
-        Err(err) => {
-            let _ = send_socks_reply(&mut client, REP_ATYP_NOT_SUPPORTED).await;
-            return Err(err);
+        if let Some((expected_user, expected_pass)) = &config.lan_auth {
+            if !methods.contains(&AUTH_USERPASS) {
+                client
+                    .write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE])
+                    .await?;
+                stats.rejected_unauthorized.fetch_add(1, Ordering::Relaxed);
+                return Err(EdgeError::Unauthorized(
+                    "SOCKS5 client did not offer username/password auth".into(),
+                ));
+            }
+            client.write_all(&[SOCKS_VERSION, AUTH_USERPASS]).await?;
+            if !verify_socks5_userpass(&mut client, expected_user, expected_pass).await? {
+                stats.rejected_unauthorized.fetch_add(1, Ordering::Relaxed);
+                return Err(EdgeError::Unauthorized(
+                    "invalid SOCKS5 username or password".into(),
+                ));
+            }
+        } else {
+            if !methods.contains(&AUTH_NONE) {
+                client
+                    .write_all(&[SOCKS_VERSION, AUTH_NO_ACCEPTABLE])
+                    .await?;
+                return Err(EdgeError::Protocol(
+                    "SOCKS5 client did not offer no-auth method".into(),
+                ));
+            }
+            client.write_all(&[SOCKS_VERSION, AUTH_NONE]).await?;
         }
-    };
 
+        let mut req_head = [0u8; 4];
+        client.read_exact(&mut req_head).await?;
+        if req_head[0] != SOCKS_VERSION {
+            return Err(EdgeError::Protocol("invalid SOCKS5 request version".into()));
+        }
+        if req_head[1] != CMD_CONNECT {
+            send_socks_reply(&mut client, REP_CMD_NOT_SUPPORTED).await?;
+            return Err(EdgeError::Protocol(format!(
+                "unsupported SOCKS5 command: 0x{:02x}",
+                req_head[1]
+            )));
+        }
+
+        let target = match read_socks_target(&mut client, req_head[3]).await {
+            Ok(addr) => addr,
+            Err(err) => {
+                let _ = send_socks_reply(&mut client, REP_ATYP_NOT_SUPPORTED).await;
+                return Err(err);
+            }
+        };
+
+        Ok::<_, EdgeError>(target)
+    })
+    .await
+    .map_err(|_| EdgeError::Timeout)??;
     let target_host = target.host();
     let target_port = target.port();
 
@@ -461,82 +476,88 @@ async fn handle_socks5(
 
 async fn handle_http_connect(
     mut client: TcpStream,
+    deadline: tokio::time::Instant,
     config: Arc<EdgeProxyConfig>,
     stats: Arc<EdgeStats>,
 ) -> Result<(), EdgeError> {
-    let mut read_buf = BytesMut::with_capacity(2048);
-    let header_end = loop {
-        if let Some(pos) = find_double_crlf(&read_buf) {
-            break pos;
+    let (target, leftover) = tokio::time::timeout_at(deadline, async {
+        let mut read_buf = BytesMut::with_capacity(2048);
+        let header_end = loop {
+            if let Some(pos) = find_double_crlf(&read_buf) {
+                break pos;
+            }
+            if read_buf.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
+                let _ = write_http_error(&mut client, "431 Request Header Fields Too Large").await;
+                return Err(EdgeError::Protocol(
+                    "HTTP CONNECT headers exceeded 16 KiB limit".into(),
+                ));
+            }
+            let n = client.read_buf(&mut read_buf).await?;
+            if n == 0 {
+                return Err(EdgeError::Protocol(
+                    "EOF while reading HTTP CONNECT request".into(),
+                ));
+            }
+        };
+
+        let header_bytes = read_buf.split_to(header_end);
+        let leftover = read_buf.to_vec();
+
+        let header_str = std::str::from_utf8(&header_bytes)
+            .map_err(|_| EdgeError::Protocol("non-UTF-8 HTTP CONNECT headers".into()))?;
+        let mut lines = header_str.split("\r\n");
+        let request_line = lines
+            .next()
+            .ok_or_else(|| EdgeError::Protocol("empty HTTP CONNECT request".into()))?;
+
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let authority = parts.next().unwrap_or_default();
+        let version = parts.next().unwrap_or_default();
+
+        if !method.eq_ignore_ascii_case("CONNECT") {
+            let _ = write_http_error(&mut client, "405 Method Not Allowed").await;
+            return Err(EdgeError::Protocol(format!(
+                "unsupported HTTP proxy method: {method}"
+            )));
         }
-        if read_buf.len() >= MAX_HTTP_CONNECT_HEADER_BYTES {
-            let _ = write_http_error(&mut client, "431 Request Header Fields Too Large").await;
-            return Err(EdgeError::Protocol(
-                "HTTP CONNECT headers exceeded 16 KiB limit".into(),
-            ));
-        }
-        let n = client.read_buf(&mut read_buf).await?;
-        if n == 0 {
-            return Err(EdgeError::Protocol(
-                "EOF while reading HTTP CONNECT request".into(),
-            ));
-        }
-    };
-
-    let header_bytes = read_buf.split_to(header_end);
-    let leftover = read_buf.to_vec();
-
-    let header_str = std::str::from_utf8(&header_bytes)
-        .map_err(|_| EdgeError::Protocol("non-UTF-8 HTTP CONNECT headers".into()))?;
-    let mut lines = header_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| EdgeError::Protocol("empty HTTP CONNECT request".into()))?;
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let authority = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-
-    if !method.eq_ignore_ascii_case("CONNECT") {
-        let _ = write_http_error(&mut client, "405 Method Not Allowed").await;
-        return Err(EdgeError::Protocol(format!(
-            "unsupported HTTP proxy method: {method}"
-        )));
-    }
-    if !version.starts_with("HTTP/1.") {
-        let _ = write_http_error(&mut client, "400 Bad Request").await;
-        return Err(EdgeError::Protocol(format!(
-            "unsupported HTTP version: {version}"
-        )));
-    }
-
-    let target = match parse_connect_authority(authority) {
-        Ok(t) => t,
-        Err(err) => {
+        if !version.starts_with("HTTP/1.") {
             let _ = write_http_error(&mut client, "400 Bad Request").await;
-            return Err(err);
+            return Err(EdgeError::Protocol(format!(
+                "unsupported HTTP version: {version}"
+            )));
         }
-    };
 
-    if let Some((expected_user, expected_pass)) = &config.lan_auth
-        && !verify_http_basic_auth(lines, expected_user, expected_pass)
-    {
-        stats.rejected_unauthorized.fetch_add(1, Ordering::Relaxed);
-        client
-            .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+        let target = match parse_connect_authority(authority) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = write_http_error(&mut client, "400 Bad Request").await;
+                return Err(err);
+            }
+        };
+
+        if let Some((expected_user, expected_pass)) = &config.lan_auth
+            && !verify_http_basic_auth(lines, expected_user, expected_pass)
+        {
+            stats.rejected_unauthorized.fetch_add(1, Ordering::Relaxed);
+            client
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
                   Proxy-Authenticate: Basic realm=\"ZeroDPI Edge\"\r\n\
                   Connection: close\r\n\
                   \r\n",
-            )
-            .await?;
-        client.flush().await?;
-        return Err(EdgeError::Unauthorized(
-            "missing or invalid HTTP Proxy-Authorization".into(),
-        ));
-    }
+                )
+                .await?;
+            client.flush().await?;
+            return Err(EdgeError::Unauthorized(
+                "missing or invalid HTTP Proxy-Authorization".into(),
+            ));
+        }
 
+        Ok::<_, EdgeError>((target, leftover))
+    })
+    .await
+    .map_err(|_| EdgeError::Timeout)??;
     let target_host = target.host();
     let target_port = target.port();
 
@@ -646,7 +667,9 @@ async fn verify_socks5_userpass(
     let mut pbuf = vec![0u8; plen];
     client.read_exact(&mut pbuf).await?;
 
-    let valid = ubuf == expected_user.as_bytes() && pbuf == expected_pass.as_bytes();
+    let user_ok = ct_bytes_eq(&ubuf, expected_user.as_bytes());
+    let pass_ok = ct_bytes_eq(&pbuf, expected_pass.as_bytes());
+    let valid = user_ok & pass_ok;
     if valid {
         client.write_all(&[0x01, 0x00]).await?;
         Ok(true)
@@ -654,6 +677,28 @@ async fn verify_socks5_userpass(
         client.write_all(&[0x01, 0x01]).await?;
         Ok(false)
     }
+}
+
+fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let ha = ring::digest::digest(&ring::digest::SHA256, a);
+    let hb = ring::digest::digest(&ring::digest::SHA256, b);
+    let mut diff = 0u8;
+    for (&x, &y) in ha.as_ref().iter().zip(hb.as_ref().iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn validate_proxy_host(host: &str) -> Result<(), EdgeError> {
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return Err(EdgeError::Protocol("invalid target host".into()));
+    }
+    Ok(())
 }
 
 fn verify_http_basic_auth<'a>(
@@ -672,7 +717,9 @@ fn verify_http_basic_auth<'a>(
         let mut auth_parts = value.trim().splitn(2, char::is_whitespace);
         let scheme = auth_parts.next().unwrap_or_default();
         let token = auth_parts.next().unwrap_or_default().trim();
-        if scheme.eq_ignore_ascii_case("basic") && token == expected_token {
+        if scheme.eq_ignore_ascii_case("basic")
+            && ct_bytes_eq(token.as_bytes(), expected_token.as_bytes())
+        {
             return true;
         }
     }
@@ -704,9 +751,7 @@ fn parse_connect_authority(authority: &str) -> Result<TargetAddr, EdgeError> {
     let (host, port_str) = trimmed
         .rsplit_once(':')
         .ok_or_else(|| EdgeError::Protocol("CONNECT target must be host:port".into()))?;
-    if host.is_empty() {
-        return Err(EdgeError::Protocol("empty host in CONNECT target".into()));
-    }
+    validate_proxy_host(host)?;
     let port: u16 = port_str
         .parse()
         .map_err(|_| EdgeError::Protocol("invalid port in CONNECT target".into()))?;
@@ -736,6 +781,7 @@ async fn read_socks_target(client: &mut TcpStream, atyp: u8) -> Result<TargetAdd
             client.read_exact(&mut buf).await?;
             let host = String::from_utf8(buf[..len].to_vec())
                 .map_err(|_| EdgeError::Protocol("invalid UTF-8 domain name".into()))?;
+            validate_proxy_host(&host)?;
             let port = u16::from_be_bytes([buf[len], buf[len + 1]]);
             Ok(TargetAddr::Domain(host, port))
         }
@@ -783,6 +829,46 @@ mod tests {
     use crate::policy::{RELAY_ROUTE_LABEL, RelayEligibilityDecision};
 
     #[tokio::test]
+    async fn prebound_listener_checks_auth_before_accepting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = EdgeProxyServer::from_listener(
+            listener,
+            EdgeProxyConfig {
+                lan_mode: true,
+                ..Default::default()
+            },
+        );
+        let (_tx, rx) = watch::channel(true);
+        assert!(matches!(
+            server.run(rx).await,
+            Err(EdgeError::InvalidConfig(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn incomplete_handshakes_expire() {
+        for prefix in [b"\x05".as_slice(), b"CONNECT "] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, peer) = listener.accept().await.unwrap();
+            client.write_all(prefix).await.unwrap();
+            let cfg = Arc::new(EdgeProxyConfig {
+                connect_timeout_ms: 50,
+                ..Default::default()
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                handle_connection(socket, peer, cfg, Arc::new(EdgeStats::default())),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(EdgeError::Timeout)));
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_non_lan_peer_ip_when_private_only_enabled() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -826,5 +912,28 @@ mod tests {
             EdgeProxyConfig::from_relay_plan("127.0.0.1:1081".parse().unwrap(), &plan, Vec::new());
         assert!(cfg.relay_hosts.contains("blocked.example"));
         assert!(!cfg.whitelist_suspected);
+    }
+
+    #[tokio::test]
+    async fn rejects_crlf_injection_in_connect_and_socks5_domain() {
+        assert!(parse_connect_authority("evil.com\r\nX-Injected: 1:443").is_err());
+        assert!(parse_connect_authority("evil.com/path?a=1:443").is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server_sock, _) = listener.accept().await.unwrap();
+
+        let bad_dom = b"evil.com\r\nX-Evil: 1";
+        let mut payload = vec![bad_dom.len() as u8];
+        payload.extend_from_slice(bad_dom);
+        payload.extend_from_slice(&443u16.to_be_bytes());
+        client.write_all(&payload).await.unwrap();
+
+        assert!(
+            read_socks_target(&mut server_sock, ATYP_DOMAIN)
+                .await
+                .is_err()
+        );
     }
 }

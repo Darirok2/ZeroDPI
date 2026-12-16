@@ -58,6 +58,8 @@ fn append_chain_body(out: &mut String, cfg: &NftablesConfig) {
     if game_start > 0 && game_start <= game_end {
         let _ = writeln!(out, "        udp dport {game_start}-{game_end} return");
     }
+    // Axiom 4: never intercept Riot/Valorant UDP game traffic.
+    out.push_str("        udp dport { 5000-5500, 7000-8500 } return\n");
 
     if !cfg.tcp_ports.is_empty() {
         let tcp_list = format_port_set(&cfg.tcp_ports);
@@ -112,7 +114,12 @@ pub fn generate_nftables_rules(cfg: &NftablesConfig) -> String {
         out.push_str("        ip6 saddr { ::1/128, fc00::/7, fe80::/10 } return\n");
         let _ = writeln!(
             out,
-            "        tcp sport {{ {tcp_list} }} tcp flags & (syn|ack|rst) != 0 ct bytes < 8192 queue num {} bypass",
+            "        tcp sport {{ {tcp_list} }} tcp flags & (syn|ack) == (syn|ack) ct bytes < 8192 queue num {} bypass",
+            cfg.queue_num
+        );
+        let _ = writeln!(
+            out,
+            "        tcp sport {{ {tcp_list} }} tcp flags & (rst|fin) != 0 ct bytes < 65536 queue num {} bypass",
             cfg.queue_num
         );
         out.push_str("    }\n");
@@ -121,8 +128,18 @@ pub fn generate_nftables_rules(cfg: &NftablesConfig) -> String {
     out
 }
 
+fn posix_shell_quote(s: &str) -> String {
+    let sanitized: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+        .collect();
+    format!("'{}'", sanitized.replace('\'', "'\\''"))
+}
+
 /// Generates an OpenWrt `/etc/init.d/zerodpi` `procd` service script.
 pub fn generate_openwrt_init_script(bin_path: &str, cfg_path: &str, queue_num: u16) -> String {
+    let q_bin = posix_shell_quote(bin_path);
+    let q_cfg = posix_shell_quote(cfg_path);
     format!(
         r#"#!/bin/sh /etc/rc.common
 # OpenWrt procd init script for ZeroDPI (/etc/init.d/zerodpi)
@@ -131,8 +148,8 @@ START=99
 STOP=10
 USE_PROCD=1
 
-PROG="{bin_path}"
-CONF="{cfg_path}"
+PROG={q_bin}
+CONF={q_cfg}
 QUEUE_NUM={queue_num}
 
 start_service() {{
@@ -154,14 +171,16 @@ stop_service() {{
 
 /// Generates a Keenetic Entware `/opt/etc/init.d/S99zerodpi` SysV init script.
 pub fn generate_entware_init_script(bin_path: &str, cfg_path: &str, queue_num: u16) -> String {
+    let q_bin = posix_shell_quote(bin_path);
+    let q_cfg = posix_shell_quote(cfg_path);
     format!(
         r#"#!/bin/sh
 # Keenetic Entware SysV init script for ZeroDPI (/opt/etc/init.d/S99zerodpi)
 
 ENABLED=yes
 PROCS=zerodpi-linux
-BIN="{bin_path}"
-CONF="{cfg_path}"
+BIN={q_bin}
+CONF={q_cfg}
 QUEUE_NUM={queue_num}
 PIDFILE="/opt/var/run/zerodpi.pid"
 
@@ -229,10 +248,14 @@ mod tests {
         assert!(rules.contains("fc00::/7"));
         assert!(rules.contains("fe80::/10"));
         assert!(rules.contains("udp dport 27000-27100 return"));
+        assert!(rules.contains("udp dport { 5000-5500, 7000-8500 } return"));
         assert!(rules.contains("tcp dport { 80, 443 } queue num 200 bypass"));
         assert!(rules.contains("udp dport { 443 } queue num 200 bypass"));
         assert!(rules.contains("chain prerouting"));
-        assert!(rules.contains("tcp sport { 80, 443 } tcp flags & (syn|ack|rst) != 0 ct bytes < 8192 queue num 200 bypass"));
+        assert!(rules.contains("tcp sport { 80, 443 } tcp flags & (syn|ack) == (syn|ack) ct bytes < 8192 queue num 200 bypass"));
+        assert!(rules.contains(
+            "tcp sport { 80, 443 } tcp flags & (rst|fin) != 0 ct bytes < 65536 queue num 200 bypass"
+        ));
     }
 
     #[test]

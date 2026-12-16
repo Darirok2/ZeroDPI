@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::net::{TcpListener, TcpStream, lookup_host};
+use tokio::sync::{Semaphore, oneshot, watch};
 use zerodpi_core::{
     AppConfig, AuditLogger, CacheStore, QrEcLevel, RankedStrategy, SyncBundleV1, SyncTgProxyConfig,
     atomic_write, encode_compact_qr_code, encode_qr, encode_sync_code, patch_yaml_section_key,
@@ -440,6 +440,7 @@ struct GuiState {
     tgws: Mutex<Option<TgWsHandle>>,
     subscription_nodes: Mutex<Vec<SubscriptionNode>>,
     subscription_title: Mutex<Option<String>>,
+    subscription_pings: Mutex<HashMap<usize, Option<u32>>>,
     audit: Option<Arc<AuditLogger>>,
 }
 
@@ -1049,6 +1050,7 @@ impl GuiServer {
             tgws: Mutex::new(None),
             subscription_nodes: Mutex::new(Vec::new()),
             subscription_title: Mutex::new(None),
+            subscription_pings: Mutex::new(HashMap::new()),
             audit,
         });
         Ok(Self {
@@ -1105,14 +1107,17 @@ impl GuiServer {
     }
 
     pub async fn run_until_shutdown(self, mut shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
+        let slots = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
+                            let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                             let state = Arc::clone(&self.state);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let _ = handle_connection(stream, state).await;
                             });
                         }
@@ -1155,6 +1160,7 @@ pub fn is_protected_bank_or_gov_domain(host: &str) -> bool {
 fn validate_strategy_id(id: &str) -> Result<&str> {
     let trimmed = id.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('-')
         || trimmed.len() > 64
         || !trimmed.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' ' | b'(' | b')')
@@ -1171,10 +1177,6 @@ fn resolve_cli_exe(zapret_dir: &Path) -> PathBuf {
     } else {
         "zerodpi"
     };
-    let local = zapret_dir.join(exe_name);
-    if local.is_file() {
-        return local;
-    }
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
     {
@@ -1183,7 +1185,11 @@ fn resolve_cli_exe(zapret_dir: &Path) -> PathBuf {
             return sibling;
         }
     }
-    PathBuf::from("zerodpi")
+    let local = zapret_dir.join(exe_name);
+    if local.is_file() {
+        return local;
+    }
+    PathBuf::from(exe_name)
 }
 
 fn read_hostlist(
@@ -1245,12 +1251,14 @@ struct ParsedRequest {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest> {
-    let mut reader = BufReader::new(stream);
+    let mut buffered = BufReader::new(stream);
+    // Keep prefetched body bytes when the header budget expires.
+    let mut reader = (&mut buffered).take(MAX_HEADER_BYTES as u64 + 1);
     let mut head_bytes = 0usize;
     let mut lines = Vec::new();
     loop {
         let mut line = String::new();
-        let n = tokio::time::timeout(IO_TIMEOUT, reader.read_line(&mut line)).await??;
+        let n = reader.read_line(&mut line).await?;
         if n == 0 {
             bail!("eof");
         }
@@ -1270,22 +1278,49 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest> {
     let target = parts.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    let mut headers = HashMap::new();
+    const SINGLETON_HEADERS: &[&str] = &[
+        "content-length",
+        "host",
+        "authorization",
+        "origin",
+        "cookie",
+        "x-zerodpi-csrf",
+        "x-zerodpi-token",
+        "x-requested-with",
+    ];
+    let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines.iter().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        let (k, v) = line.split_once(':').context("invalid header")?;
+        let key = k.to_ascii_lowercase();
+        if key.is_empty() || k.trim() != k || key == "transfer-encoding" {
+            bail!("unsupported header");
+        }
+        let val = v.trim();
+        if SINGLETON_HEADERS.contains(&key.as_str()) {
+            if headers.insert(key, val.to_string()).is_some() {
+                bail!("duplicate singleton header");
+            }
+        } else {
+            headers
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(val);
+                })
+                .or_insert_with(|| val.to_string());
         }
     }
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    let content_len = match headers.get("content-length") {
+        Some(v) if v.bytes().all(|b| b.is_ascii_digit()) => v.parse::<usize>()?,
+        Some(_) => bail!("invalid content length"),
+        None => 0,
+    };
     if content_len > MAX_BODY_BYTES {
         bail!("body too large");
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        tokio::time::timeout(IO_TIMEOUT, reader.read_exact(&mut body)).await??;
+        buffered.read_exact(&mut body).await?;
     }
     Ok(ParsedRequest {
         method,
@@ -1359,8 +1394,11 @@ async fn write_http_response(
          {csp}Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
+    tokio::time::timeout(IO_TIMEOUT, async {
+        stream.write_all(hdr.as_bytes()).await?;
+        stream.write_all(body).await
+    })
+    .await??;
     Ok(())
 }
 
@@ -1381,8 +1419,11 @@ async fn write_text_download_response(
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
+    tokio::time::timeout(IO_TIMEOUT, async {
+        stream.write_all(hdr.as_bytes()).await?;
+        stream.write_all(body).await
+    })
+    .await??;
     Ok(())
 }
 
@@ -1402,7 +1443,7 @@ async fn write_auth_cookie_redirect(
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );
-    stream.write_all(hdr.as_bytes()).await?;
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(hdr.as_bytes())).await??;
     Ok(())
 }
 
@@ -1492,9 +1533,18 @@ struct SelectVpnNodeReq {
 }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<GuiState>) -> Result<()> {
-    let req = match read_http_request(&mut stream).await {
-        Ok(r) => r,
+    let req = match tokio::time::timeout(IO_TIMEOUT, read_http_request(&mut stream)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return write_err(&mut stream, 400, "invalid request").await,
         Err(_) => return Ok(()),
+    };
+    if !req.headers.get("host").is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host.eq_ignore_ascii_case(&format!("localhost:{}", state.bind_port))
+            || host == &format!("127.0.0.1:{}", state.bind_port)
+    }) {
+        return write_err(&mut stream, 403, "invalid host").await;
     };
 
     if let Err(err) = dispatch_request(&mut stream, &req, &state).await {
@@ -2546,6 +2596,7 @@ async fn dispatch_request(
                 patch_yaml_section_key(&cfg_path, "routing", "personal_vpn_node_name", "null")?;
                 *state.subscription_nodes.lock().unwrap() = Vec::new();
                 *state.subscription_title.lock().unwrap() = None;
+                state.subscription_pings.lock().unwrap().clear();
                 let cfg = AppConfig::load_or_default(&cfg_path).unwrap_or_default();
                 write_json(stream, 200, &build_vpn_status_json(&cfg, state)).await?;
                 return Ok(());
@@ -2595,6 +2646,7 @@ async fn dispatch_request(
                     )?;
                     *state.subscription_nodes.lock().unwrap() = nodes;
                     *state.subscription_title.lock().unwrap() = resolved.title;
+                    state.subscription_pings.lock().unwrap().clear();
                 }
                 _ => {
                     let yaml_quoted = serde_json::to_string(trimmed)?;
@@ -2608,6 +2660,7 @@ async fn dispatch_request(
                     patch_yaml_section_key(&cfg_path, "routing", "personal_vpn_node_name", "null")?;
                     *state.subscription_nodes.lock().unwrap() = Vec::new();
                     *state.subscription_title.lock().unwrap() = None;
+                    state.subscription_pings.lock().unwrap().clear();
                 }
             }
             let cfg = AppConfig::load_or_default(&cfg_path).unwrap_or_default();
@@ -2654,6 +2707,39 @@ async fn dispatch_request(
             )?;
             *state.subscription_nodes.lock().unwrap() = nodes;
             *state.subscription_title.lock().unwrap() = resolved.title;
+            state.subscription_pings.lock().unwrap().clear();
+            let cfg = AppConfig::load_or_default(&cfg_path).unwrap_or_default();
+            write_json(stream, 200, &build_vpn_status_json(&cfg, state)).await?;
+        }
+        ("POST", "/api/routes/vpn/ping") => {
+            let nodes_snapshot = { state.subscription_nodes.lock().unwrap().clone() };
+            if nodes_snapshot.is_empty() {
+                write_err(stream, 400, "Нет узлов для пинга — нажмите «Обновить»").await?;
+                return Ok(());
+            }
+            let endpoints: Vec<(String, u16)> = nodes_snapshot
+                .iter()
+                .map(|n| {
+                    PersonalVpnProfile::parse(&n.uri)
+                        .map(|p| {
+                            let (h, port) = p.endpoint();
+                            (h.to_string(), port)
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            let results = ping_vpn_endpoints_dedup(&endpoints, Duration::from_millis(2500)).await;
+            {
+                let cur_len = state.subscription_nodes.lock().unwrap().len();
+                let mut pings = state.subscription_pings.lock().unwrap();
+                pings.clear();
+                for (idx, rtt) in results.into_iter().enumerate() {
+                    if idx < cur_len {
+                        pings.insert(idx, rtt);
+                    }
+                }
+            }
+            let cfg_path = state.zapret_dir.join("config.yaml");
             let cfg = AppConfig::load_or_default(&cfg_path).unwrap_or_default();
             write_json(stream, 200, &build_vpn_status_json(&cfg, state)).await?;
         }
@@ -3956,6 +4042,78 @@ async fn dispatch_request(
     Ok(())
 }
 
+async fn ping_single_public_endpoint(host: &str, port: u16, timeout_dur: Duration) -> Option<u32> {
+    let host_trimmed = host.trim();
+    if host_trimmed.is_empty() || port == 0 {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout_at(deadline, lookup_host((host_trimmed, port)))
+            .await
+            .ok()?
+            .ok()?
+            .collect();
+    let target = addrs
+        .into_iter()
+        .find(|a| zerodpi_core::https_fetch::is_public_routable_ip(a.ip()))?;
+    let started = Instant::now();
+    let res = tokio::time::timeout_at(deadline, TcpStream::connect(target)).await;
+    if matches!(res, Ok(Ok(_))) {
+        let ms = started.elapsed().as_millis().clamp(1, 9999) as u32;
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+async fn ping_vpn_endpoints_dedup(
+    endpoints: &[(String, u16)],
+    timeout_dur: Duration,
+) -> Vec<Option<u32>> {
+    let mut unique: Vec<(String, u16)> = Vec::new();
+    let mut index_of: HashMap<(String, u16), usize> = HashMap::new();
+    let mut mapping: Vec<Option<usize>> = Vec::with_capacity(endpoints.len());
+
+    for (host, port) in endpoints {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() || *port == 0 {
+            mapping.push(None);
+            continue;
+        }
+        let key = (h.clone(), *port);
+        let uid = if let Some(&existing) = index_of.get(&key) {
+            existing
+        } else {
+            let next = unique.len();
+            index_of.insert(key, next);
+            unique.push((h, *port));
+            next
+        };
+        mapping.push(Some(uid));
+    }
+
+    let sem = Arc::new(Semaphore::new(32));
+    let mut handles = Vec::with_capacity(unique.len());
+    for (host, port) in unique {
+        let permit_sem = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.ok();
+            ping_single_public_endpoint(&host, port, timeout_dur).await
+        }));
+    }
+
+    let mut unique_rtts = Vec::with_capacity(handles.len());
+    for h in handles {
+        unique_rtts.push(h.await.ok().flatten());
+    }
+
+    mapping
+        .into_iter()
+        .map(|opt_id| opt_id.and_then(|id| unique_rtts[id]))
+        .collect()
+}
+
 fn build_vpn_status_json(cfg: &AppConfig, state: &GuiState) -> serde_json::Value {
     let raw_uri = cfg
         .routing
@@ -3994,16 +4152,22 @@ fn build_vpn_status_json(cfg: &AppConfig, state: &GuiState) -> serde_json::Value
 
     let nodes_json = {
         let guard = state.subscription_nodes.lock().unwrap();
+        let pings = state.subscription_pings.lock().unwrap();
         guard
             .iter()
             .enumerate()
             .map(|(idx, n)| {
+                let ping_entry = pings.get(&idx);
+                let ping_tested = ping_entry.is_some();
+                let ping_ms = ping_entry.copied().flatten();
                 serde_json::json!({
                     "index": idx,
                     "name": n.name,
                     "protocol": n.protocol,
                     "summary": n.summary,
                     "selected": node_name.as_deref() == Some(n.name.as_str()),
+                    "ping_ms": ping_ms,
+                    "ping_tested": ping_tested,
                 })
             })
             .collect::<Vec<_>>()
@@ -4960,6 +5124,51 @@ fn append_dir_inventory(out: &mut String, label: &str, dir: &Path, count_txt_lin
     }
 }
 
+fn is_trusted_trace_file(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let valid_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.starts_with("trace_") && lower.ends_with(".log")
+        });
+    if !valid_name {
+        return false;
+    }
+    let Ok(canon_file) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    roots.iter().any(|r| {
+        fs::canonicalize(r).ok().is_some_and(|canon_root| {
+            #[cfg(windows)]
+            {
+                let f_norm = canon_file
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                let r_norm = canon_root
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                f_norm
+                    .strip_prefix(&r_norm)
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            }
+            #[cfg(not(windows))]
+            {
+                canon_file.starts_with(&canon_root)
+            }
+        })
+    })
+}
+
 fn build_diagnostic_report_text(
     zapret_dir: &Path,
     pipe_name: Option<&str>,
@@ -5227,7 +5436,10 @@ fn build_diagnostic_report_text(
     if let Some(ref f) = ipc_trace_file
         && !f.trim().is_empty()
     {
-        trace_candidates.push(PathBuf::from(f.trim()));
+        let candidate = PathBuf::from(f.trim());
+        if is_trusted_trace_file(&candidate, &roots) {
+            trace_candidates.push(candidate);
+        }
     }
     for r in &roots {
         let p = r.join("trace_latest.log");
@@ -5766,5 +5978,21 @@ mod tests {
         assert!(build_explorer_uri_cmdline("explorer.exe", "").is_none());
         assert!(build_explorer_uri_cmdline("explorer.exe", "tg://bad\"quote").is_none());
         assert!(build_explorer_uri_cmdline("explorer.exe", "tg://bad\ncrlf").is_none());
+    }
+
+    #[tokio::test]
+    async fn ping_vpn_endpoints_dedup_rejects_private_and_measures_public_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoints = vec![
+            ("127.0.0.1".to_string(), port),
+            ("0.0.0.0".to_string(), 1),
+            ("10.0.0.1".to_string(), 443),
+            ("127.0.0.1".to_string(), port),
+            (String::new(), 443),
+        ];
+        let rtts = ping_vpn_endpoints_dedup(&endpoints, Duration::from_millis(300)).await;
+        assert_eq!(rtts, vec![None, None, None, None, None]);
+        drop(listener);
     }
 }

@@ -374,27 +374,59 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         </section>
 
         <section class="block">
-          <div class="sec-head"><span>03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL</span><span class="dim" id="vpnKeyBadge">НЕ ЗАДАН</span></div>
-          <div style="display:flex;gap:8px;margin-bottom:8px;">
+          <div class="sec-head"><span id="vpnSecTitle">03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL</span><span class="dim" id="vpnKeyBadge">НЕ ЗАДАН</span></div>
+          <div id="vpnSubBox" style="display:none;margin-bottom:8px;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button id="btnOpenVpnPicker" type="button" style="flex:1;min-width:220px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 12px;background:var(--inset);border:1px solid rgba(34,211,238,0.48);border-radius:3px;color:var(--text);cursor:pointer;text-align:left;">
+              <div style="min-width:0;">
+                <div id="vpnActiveNodeName" style="font-family:var(--mono);font-size:12px;font-weight:700;color:#22D3EE;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Сервер подписки</div>
+                <div id="vpnActiveNodeSub" style="font-size:10.5px;color:var(--muted);">Нажмите, чтобы выбрать сервер ▾</div>
+              </div>
+              <span id="vpnActiveNodePing" style="font-family:var(--mono);font-size:11.5px;font-weight:700;"></span>
+            </button>
+            <button class="btn btn-cy" id="btnPingVpnNodes" type="button">⚡ Пинг</button>
+            <button class="btn" id="btnRefreshVpnSub" type="button">↻ Обновить</button>
+            <button class="btn btn-stop" id="btnDeleteVpnSub" type="button">Удалить подписку</button>
+          </div>
+          <div id="vpnSingleKeyBox" style="display:none;margin-bottom:8px;gap:8px;align-items:center;">
+            <div id="vpnSingleKeyText" style="flex:1;padding:7px 10px;background:var(--inset);border:1px solid rgba(34,197,94,0.42);border-radius:3px;font-family:var(--mono);font-size:11.5px;color:#4ADE80;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>
+            <button class="btn btn-stop" id="btnDeleteSingleKey" type="button">Удалить ключ</button>
+          </div>
+          <div id="vpnKeyInputRow" style="display:flex;gap:8px;margin-bottom:8px;">
             <input id="vpnKeyIn" type="text" class="secret-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" name="zerodpi_vpn_uri" style="flex:1;" placeholder="https://sub... · vless:// · trojan:// · hy2:// · ss:// · wg://">
             <button class="btn btn-cta" id="btnSaveVpnKey" type="button">Сохранить ключ</button>
-            <button class="btn btn-stop" id="btnClearVpnKey" type="button">Очистить</button>
-          </div>
-          <div id="vpnSubBox" style="display:none;margin-bottom:10px;padding:9px 11px;background:var(--inset);border:1px solid var(--grid);border-radius:3px;gap:8px;align-items:center;flex-wrap:wrap;">
-            <span class="chip c-cy" id="vpnSubBadge">ПОДПИСКА</span>
-            <select id="vpnNodeSelect" style="flex:1;min-width:210px;"></select>
-            <button class="btn btn-cy" id="btnRefreshVpnSub" type="button">↻ Обновить подписку</button>
+            <button class="btn" id="btnCancelVpnEdit" type="button" style="display:none;">Отмена</button>
           </div>
           <div class="lane-sub" id="vpnKeySummary" style="margin-bottom:10px;">Ключ хранится локально в config.yaml (не попадает в QR и отчёты). Используется только для доменов с IP-блокировкой.</div>
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding-top:8px;border-top:1px solid var(--grid);">
-            <span style="font-size:12px;color:var(--muted);">Экспорт JSON-правил для sing-box / Happ (учитывает сохранённый ключ)</span>
-            <div style="display:flex;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding-top:8px;border-top:1px solid var(--grid);flex-wrap:wrap;">
+            <span style="font-size:12px;color:var(--muted);">Экспорт JSON-правил для sing-box / Happ</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn" id="btnToggleVpnEdit" type="button" style="display:none;">+ Заменить подписку / ключ</button>
               <button class="btn" id="btnCopySingbox" type="button" style="display:none;">Копировать JSON</button>
               <button class="btn btn-cy" id="btnExportSingbox" type="button">Экспорт sing-box</button>
             </div>
           </div>
           <pre class="code-line" id="singboxOut" style="display:none;max-height:140px;overflow:auto;"></pre>
         </section>
+
+        <div id="vpnPickerModal" style="display:none;position:fixed;inset:0;background:rgba(4,7,12,0.74);z-index:1200;align-items:center;justify-content:center;padding:24px;">
+          <div id="vpnPickerCard" style="width:min(740px,100%);max-height:85vh;background:var(--panel);border:1.5px solid #22D3EE;border-radius:5px;padding:16px;display:flex;flex-direction:column;gap:10px;box-shadow:0 24px 60px rgba(0,0,0,0.65);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <span id="vpnPickerTitle" style="font-family:var(--mono);font-size:12px;font-weight:700;color:#22D3EE;">ВЫБОР СЕРВЕРА</span>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span id="vpnPickerStats" style="font-family:var(--mono);font-size:11px;color:#4ADE80;"></span>
+                <button class="btn" id="btnCloseVpnPicker" type="button" style="height:28px;padding:0 10px;">✕ Закрыть</button>
+              </div>
+            </div>
+            <div id="vpnCountryChips" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <input id="vpnNodeSearch" type="text" autocomplete="off" spellcheck="false" style="flex:1;min-width:180px;" placeholder="Поиск по стране, названию, протоколу...">
+              <button class="btn btn-cy" id="btnModalPingVpn" type="button">⚡ Пинг</button>
+              <button class="btn" id="btnSortVpnPing" type="button">По списку</button>
+              <button class="btn btn-cta" id="btnBestVpnNode" type="button">⚡ Лучший</button>
+            </div>
+            <div id="vpnNodeList" style="flex:1;min-height:220px;max-height:380px;overflow-y:auto;background:var(--inset);border:1px solid var(--grid);border-radius:3px;padding:6px;display:flex;flex-direction:column;gap:5px;"></div>
+          </div>
+        </div>
       </div>
 
       <!-- TAB 04: TG-WS -->
@@ -1071,54 +1103,230 @@ async function fetchHubTop() {
   });
 }
 
+let lastVpnState = null;
+let vpnSortByPing = false;
+let vpnCountryFilter = '';
+let vpnKeyEditorOpen = false;
+
+const VPN_COUNTRY_META = [
+  ['PL', '🇵🇱 Польша', ['польша', 'poland', 'warsaw']],
+  ['CZ', '🇨🇿 Чехия', ['чехия', 'czech', 'prague']],
+  ['DE', '🇩🇪 Германия', ['германия', 'germany', 'frankfurt']],
+  ['NL', '🇳🇱 Нидерланды', ['нидерланд', 'голландия', 'netherlands', 'amsterdam']],
+  ['FI', '🇫🇮 Финляндия', ['финляндия', 'finland', 'helsinki']],
+  ['US', '🇺🇸 США', ['сша', 'usa', 'united states']],
+  ['GB', '🇬🇧 Британия', ['британия', 'великобритания', 'london']],
+  ['FR', '🇫🇷 Франция', ['франция', 'france', 'paris']],
+  ['TR', '🇹🇷 Турция', ['турция', 'turkey', 'istanbul']],
+  ['SE', '🇸🇪 Швеция', ['швеция', 'sweden', 'stockholm']],
+  ['CH', '🇨🇭 Швейцария', ['швейцария', 'switzerland', 'zurich']],
+  ['AT', '🇦🇹 Австрия', ['австрия', 'austria', 'vienna']],
+  ['EE', '🇪🇪 Эстония', ['эстония', 'estonia']],
+  ['LV', '🇱🇻 Латвия', ['латвия', 'latvia']],
+  ['LT', '🇱🇹 Литва', ['литва', 'lithuania']],
+  ['KZ', '🇰🇿 Казахстан', ['казахстан', 'kazakhstan']],
+  ['JP', '🇯🇵 Япония', ['япония', 'japan']],
+  ['SG', '🇸🇬 Сингапур', ['сингапур', 'singapore']]
+];
+
+function classifyVpnGroup(name) {
+  const low = String(name || '').toLowerCase();
+  if (low.indexOf('авто') !== -1 || low.indexOf('auto') !== -1 || low.indexOf('турбо') !== -1 || low.indexOf('turbo') !== -1) {
+    return ['auto', '⚡ Авто'];
+  }
+  const chars = Array.from(String(name || ''));
+  for (let i = 0; i + 1 < chars.length; i++) {
+    const c1 = chars[i].codePointAt(0);
+    const c2 = chars[i + 1].codePointAt(0);
+    if (c1 >= 0x1F1E6 && c1 <= 0x1F1FF && c2 >= 0x1F1E6 && c2 <= 0x1F1FF) {
+      const iso = String.fromCharCode(65 + (c1 - 0x1F1E6), 65 + (c2 - 0x1F1E6));
+      const found = VPN_COUNTRY_META.find(function (m) { return m[0] === iso; });
+      return [iso, found ? found[1] : (chars[i] + chars[i + 1] + ' ' + iso)];
+    }
+  }
+  for (let j = 0; j < VPN_COUNTRY_META.length; j++) {
+    const kws = VPN_COUNTRY_META[j][2];
+    if (kws.some(function (k) { return low.indexOf(k) !== -1; })) {
+      return [VPN_COUNTRY_META[j][0], VPN_COUNTRY_META[j][1]];
+    }
+  }
+  return null;
+}
+
+function formatPingBadge(n) {
+  if (n && n.ping_ms !== null && n.ping_ms !== undefined) {
+    const ms = Number(n.ping_ms);
+    const col = ms < 120 ? '#4ADE80' : (ms < 300 ? '#FBBF24' : '#FCA5A5');
+    return `<span style="font-family:var(--mono);font-size:11px;font-weight:700;color:${col};min-width:62px;text-align:right;">${ms} ms</span>`;
+  }
+  if (n && n.ping_tested) {
+    return '<span style="font-family:var(--mono);font-size:11px;color:#FCA5A5;min-width:62px;text-align:right;">таймаут</span>';
+  }
+  return '<span style="font-family:var(--mono);font-size:11px;color:var(--muted);min-width:62px;text-align:right;">—</span>';
+}
+
+function renderVpnNodeList() {
+  const listEl = document.getElementById('vpnNodeList');
+  const chipsEl = document.getElementById('vpnCountryChips');
+  const statsEl = document.getElementById('vpnPickerStats');
+  const titleEl = document.getElementById('vpnPickerTitle');
+  const sortBtn = document.getElementById('btnSortVpnPing');
+  const bestBtn = document.getElementById('btnBestVpnNode');
+  const searchEl = document.getElementById('vpnNodeSearch');
+  if (!listEl) return;
+  const vpn = lastVpnState;
+  const nodes = (vpn && vpn.nodes) ? vpn.nodes.slice() : [];
+  if (titleEl && vpn) {
+    const t = String(vpn.title || vpn.subscription_summary || 'ПОДПИСКА').slice(0, 24).toUpperCase();
+    titleEl.textContent = 'ВЫБОР СЕРВЕРА // ' + t + ' (' + nodes.length + ')';
+  }
+  const rtts = nodes.map(function (n) { return n.ping_ms; }).filter(function (v) { return v !== null && v !== undefined; });
+  if (statsEl) {
+    if (rtts.length > 0) {
+      statsEl.textContent = rtts.length + ' онлайн · лучший ' + Math.min.apply(null, rtts) + ' ms';
+      statsEl.style.color = '#4ADE80';
+    } else {
+      statsEl.textContent = 'нажмите «⚡ Пинг»';
+      statsEl.style.color = 'var(--muted)';
+    }
+  }
+  if (chipsEl) {
+    const counts = {};
+    nodes.forEach(function (n) {
+      const g = classifyVpnGroup(n.name);
+      if (g) {
+        if (!counts[g[0]]) counts[g[0]] = { key: g[0], label: g[1], count: 0 };
+        counts[g[0]].count += 1;
+      }
+    });
+    const chips = [{ key: '', label: 'Все', count: nodes.length }];
+    if (counts['auto']) { chips.push(counts['auto']); delete counts['auto']; }
+    Object.keys(counts).map(function (k) { return counts[k]; })
+      .sort(function (a, b) { return b.count - a.count; })
+      .slice(0, 7)
+      .forEach(function (c) { chips.push(c); });
+    chipsEl.innerHTML = chips.map(function (c) {
+      const on = vpnCountryFilter === c.key;
+      return `<button type="button" data-vpn-country="${esc(c.key)}" class="btn ${on ? 'btn-cy' : ''}" style="height:26px;padding:0 9px;font-size:11px;">${esc(c.label)} (${c.count})</button>`;
+    }).join('');
+  }
+  if (sortBtn) {
+    sortBtn.textContent = vpnSortByPing ? 'По пингу ↓' : 'По списку';
+    sortBtn.className = vpnSortByPing ? 'btn btn-cy' : 'btn';
+  }
+  if (bestBtn) bestBtn.disabled = rtts.length === 0;
+  if (nodes.length === 0) {
+    listEl.innerHTML = '<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:8px;">Список серверов ещё не загружен — нажмите «↻ Обновить».</div>';
+    return;
+  }
+  const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
+  let filtered = nodes.filter(function (n) {
+    if (vpnCountryFilter) {
+      const g = classifyVpnGroup(n.name);
+      if (!g || g[0] !== vpnCountryFilter) return false;
+    }
+    if (!q) return true;
+    return String(n.name || '').toLowerCase().indexOf(q) !== -1 ||
+      String(n.protocol || '').toLowerCase().indexOf(q) !== -1;
+  });
+  if (vpnSortByPing) {
+    filtered.sort(function (a, b) {
+      const ba = (a.ping_ms !== null && a.ping_ms !== undefined) ? 0 : (a.ping_tested ? 2 : 1);
+      const bb = (b.ping_ms !== null && b.ping_ms !== undefined) ? 0 : (b.ping_tested ? 2 : 1);
+      if (ba !== bb) return ba - bb;
+      if (ba === 0 && Number(a.ping_ms) !== Number(b.ping_ms)) return Number(a.ping_ms) - Number(b.ping_ms);
+      return Number(a.index || 0) - Number(b.index || 0);
+    });
+  }
+  if (filtered.length === 0) {
+    listEl.innerHTML = '<div style="font-family:var(--mono);font-size:11px;color:var(--muted);padding:8px;">Серверы по фильтру не найдены</div>';
+    return;
+  }
+  listEl.innerHTML = filtered.map(function (n, idx) {
+    const sel = !!(n.selected || (vpn && vpn.node_name && n.name === vpn.node_name));
+    const border = sel ? '1px solid rgba(34,211,238,0.55)' : '1px solid var(--grid)';
+    const bg = sel ? 'rgba(34,211,238,0.14)' : 'var(--panel)';
+    const nameCol = sel ? '#22D3EE' : 'var(--text)';
+    return `<div data-vpn-idx="${Number(n.index ?? idx)}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border:${border};background:${bg};border-radius:3px;cursor:pointer;">` +
+      `<span style="font-family:var(--mono);font-size:11.5px;font-weight:${sel ? '700' : '500'};color:${nameCol};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${esc(n.name)}</span>` +
+      `<span style="font-family:var(--mono);font-size:10px;color:${sel ? '#4ADE80' : 'var(--muted)'};">${esc(String(n.protocol || '').toUpperCase())}</span>` +
+      formatPingBadge(n) +
+      `</div>`;
+  }).join('');
+}
+
 function renderVpnState(vpn) {
+  lastVpnState = vpn;
+  const secTitle = document.getElementById('vpnSecTitle');
   const badge = document.getElementById('vpnKeyBadge');
   const cntVpn = document.getElementById('cntVpn');
   const sumEl = document.getElementById('vpnKeySummary');
   const subBox = document.getElementById('vpnSubBox');
-  const subBadge = document.getElementById('vpnSubBadge');
-  const nodeSelect = document.getElementById('vpnNodeSelect');
+  const singleBox = document.getElementById('vpnSingleKeyBox');
+  const singleText = document.getElementById('vpnSingleKeyText');
+  const inputRow = document.getElementById('vpnKeyInputRow');
+  const cancelBtn = document.getElementById('btnCancelVpnEdit');
+  const toggleBtn = document.getElementById('btnToggleVpnEdit');
+  const activeNameEl = document.getElementById('vpnActiveNodeName');
+  const activeSubEl = document.getElementById('vpnActiveNodeSub');
+  const activePingEl = document.getElementById('vpnActiveNodePing');
+
   if (cntVpn) {
     cntVpn.textContent = (vpn && (vpn.is_subscription || vpn.subscription_url))
       ? 'ПОДПИСКА'
       : ((vpn && vpn.configured) ? 'КЛЮЧ' : 'НЕТ');
   }
-  if (vpn && vpn.configured) {
-    badge.textContent = vpn.is_subscription ? 'ПОДПИСКА АКТИВНА' : 'КЛЮЧ АКТИВЕН';
-    badge.style.color = '#4ADE80';
-    let text = 'Сохранён локально: ' + (vpn.summary || 'настроен');
-    if (vpn.is_subscription && vpn.node_name) {
-      text += ' · узел: ' + vpn.node_name;
+  const conf = !!(vpn && vpn.configured);
+  const isSub = !!(vpn && vpn.is_subscription);
+  if (secTitle) {
+    if (isSub) {
+      const t = String(vpn.title || vpn.subscription_summary || 'ПОДПИСКА').slice(0, 24).toUpperCase();
+      const cnt = (vpn.nodes || []).length;
+      secTitle.textContent = '03 // ЛИЧНАЯ ПОДПИСКА (' + t + (cnt > 0 ? (' · ' + cnt + ' СЕРВЕРОВ') : '') + ')';
+    } else {
+      secTitle.textContent = '03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL';
     }
-    text += ' (секреты не попадают в QR и отчёты).';
-    sumEl.textContent = text;
-    if (subBox) {
-      if (vpn.is_subscription) {
-        subBox.style.display = 'flex';
-        if (subBadge) {
-          subBadge.textContent = (vpn.subscription_summary || 'ПОДПИСКА').slice(0, 42);
-        }
-        if (nodeSelect) {
-          const nodes = vpn.nodes || [];
-          if (nodes.length > 0) {
-            nodeSelect.innerHTML = nodes.map(function (n, idx) {
-              const sel = (n.selected || (vpn.node_name && n.name === vpn.node_name)) ? 'selected' : '';
-              return `<option value="${Number(n.index ?? idx)}" ${sel}>${esc(n.name)} [${esc(n.protocol)}]</option>`;
-            }).join('');
-            nodeSelect.disabled = false;
-          } else {
-            nodeSelect.innerHTML = `<option value="0">${esc(vpn.node_name || 'Активный узел (нажмите «Обновить подписку»)')}</option>`;
-            nodeSelect.disabled = true;
-          }
-        }
-      } else {
-        subBox.style.display = 'none';
+  }
+  if (toggleBtn) {
+    toggleBtn.style.display = conf ? 'inline-flex' : 'none';
+    toggleBtn.textContent = vpnKeyEditorOpen ? 'Скрыть ввод ключа' : '+ Заменить подписку / ключ';
+  }
+  if (inputRow) inputRow.style.display = (!conf || vpnKeyEditorOpen) ? 'flex' : 'none';
+  if (cancelBtn) cancelBtn.style.display = conf ? 'inline-flex' : 'none';
+
+  if (conf) {
+    badge.textContent = isSub ? 'ПОДПИСКА АКТИВНА' : 'КЛЮЧ АКТИВЕН';
+    badge.style.color = '#4ADE80';
+    sumEl.textContent = 'Секреты подписки и ключей хранятся локально в config.yaml (не попадают в QR и отчёты).';
+    if (subBox) subBox.style.display = isSub ? 'flex' : 'none';
+    if (singleBox) singleBox.style.display = isSub ? 'none' : 'flex';
+    if (singleText && !isSub) singleText.textContent = vpn.summary || 'VPN-ключ настроен';
+    if (isSub) {
+      const nodes = vpn.nodes || [];
+      const activeNode = nodes.find(function (n) {
+        return n.selected || (vpn.node_name && n.name === vpn.node_name);
+      });
+      if (activeNameEl) activeNameEl.textContent = (activeNode && activeNode.name) || vpn.node_name || 'Сервер подписки';
+      if (activeSubEl) {
+        activeSubEl.textContent = nodes.length > 0
+          ? ('Нажмите, чтобы выбрать из ' + nodes.length + ' серверов ▾')
+          : 'Нажмите «↻ Обновить» для загрузки списка серверов';
       }
+      if (activePingEl) {
+        activePingEl.innerHTML = activeNode ? formatPingBadge(activeNode) : '';
+      }
+      const pingBtn = document.getElementById('btnPingVpnNodes');
+      if (pingBtn) pingBtn.disabled = nodes.length === 0;
+      renderVpnNodeList();
     }
   } else {
+    vpnKeyEditorOpen = false;
     badge.textContent = 'НЕ ЗАДАН';
     badge.style.color = 'var(--muted)';
     if (subBox) subBox.style.display = 'none';
+    if (singleBox) singleBox.style.display = 'none';
+    const modal = document.getElementById('vpnPickerModal');
+    if (modal) modal.style.display = 'none';
     sumEl.textContent = 'Ключ хранится локально в config.yaml (не попадает в QR и отчёты). Используется только для доменов с IP-блокировкой.';
   }
 }
@@ -1161,8 +1369,25 @@ async function refreshVpnSubscription() {
   await withBusyButton(document.getElementById('btnRefreshVpnSub'), async function () {
     try {
       const r = await api('/api/routes/vpn/refresh', { method: 'POST', body: '{}' });
+      vpnSortByPing = false;
       renderVpnState(r);
       toast('Список узлов подписки обновлён', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function pingVpnNodes() {
+  await withBusyButton(document.getElementById('btnPingVpnNodes'), async function () {
+    try {
+      const r = await api('/api/routes/vpn/ping', { method: 'POST', body: '{}' });
+      vpnSortByPing = true;
+      renderVpnState(r);
+      const rtts = (r.nodes || []).map(function (n) { return n.ping_ms; }).filter(function (v) { return v !== null && v !== undefined; });
+      if (rtts.length > 0) {
+        toast('Пинг готов: ' + rtts.length + '/' + (r.nodes || []).length + ' доступно (лучший ' + Math.min.apply(null, rtts) + ' ms)', 'ok');
+      } else {
+        toast('Ни один сервер не ответил на пинг', 'warn');
+      }
     } catch (e) { toast(e.message, 'err'); }
   });
 }
@@ -1170,18 +1395,24 @@ async function refreshVpnSubscription() {
 async function selectVpnNode(idx) {
   try {
     const r = await api('/api/routes/vpn/select', { method: 'POST', body: JSON.stringify({ index: Number(idx) || 0 }) });
+    const modal = document.getElementById('vpnPickerModal');
+    if (modal) modal.style.display = 'none';
     renderVpnState(r);
     toast('Выбран узел: ' + (r.node_name || '#' + idx), 'ok');
   } catch (e) { toast(e.message, 'err'); }
 }
 
 async function clearVpnKey() {
-  await withBusyButton(document.getElementById('btnClearVpnKey'), async function () {
+  const trigger = document.getElementById('btnDeleteVpnSub') || document.getElementById('btnDeleteSingleKey');
+  await withBusyButton(trigger || { disabled: false }, async function () {
     try {
       const r = await api('/api/routes/vpn', { method: 'POST', body: JSON.stringify({ vpn_uri: '' }) });
       document.getElementById('vpnKeyIn').value = '';
+      vpnKeyEditorOpen = false;
+      vpnCountryFilter = '';
+      vpnSortByPing = false;
       renderVpnState(r);
-      toast('VPN-ключ удалён', 'warn');
+      toast('Подписка и VPN-ключ удалены', 'warn');
     } catch (e) { toast(e.message, 'err'); }
   });
 }
@@ -1664,10 +1895,63 @@ document.getElementById('vpnKeyIn').addEventListener('keydown', function (ev) {
   if (ev.key === 'Enter') { ev.preventDefault(); saveVpnKey(); }
 });
 document.getElementById('btnSaveVpnKey').addEventListener('click', saveVpnKey);
-document.getElementById('btnClearVpnKey').addEventListener('click', clearVpnKey);
+document.getElementById('btnDeleteVpnSub').addEventListener('click', clearVpnKey);
+document.getElementById('btnDeleteSingleKey').addEventListener('click', clearVpnKey);
+document.getElementById('btnToggleVpnEdit').addEventListener('click', function () {
+  vpnKeyEditorOpen = !vpnKeyEditorOpen;
+  renderVpnState(lastVpnState);
+});
+document.getElementById('btnCancelVpnEdit').addEventListener('click', function () {
+  vpnKeyEditorOpen = false;
+  renderVpnState(lastVpnState);
+});
+document.getElementById('btnOpenVpnPicker').addEventListener('click', function () {
+  const nodes = (lastVpnState && lastVpnState.nodes) ? lastVpnState.nodes : [];
+  if (nodes.length === 0) {
+    refreshVpnSubscription();
+    return;
+  }
+  const modal = document.getElementById('vpnPickerModal');
+  if (modal) modal.style.display = 'flex';
+  renderVpnNodeList();
+});
+document.getElementById('btnCloseVpnPicker').addEventListener('click', function () {
+  const modal = document.getElementById('vpnPickerModal');
+  if (modal) modal.style.display = 'none';
+});
+document.getElementById('vpnPickerModal').addEventListener('click', function (ev) {
+  if (ev.target === this) this.style.display = 'none';
+});
 document.getElementById('btnRefreshVpnSub').addEventListener('click', refreshVpnSubscription);
-document.getElementById('vpnNodeSelect').addEventListener('change', function () {
-  selectVpnNode(this.value);
+document.getElementById('btnPingVpnNodes').addEventListener('click', pingVpnNodes);
+document.getElementById('btnModalPingVpn').addEventListener('click', pingVpnNodes);
+document.getElementById('vpnNodeSearch').addEventListener('input', renderVpnNodeList);
+document.getElementById('vpnCountryChips').addEventListener('click', function (ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('[data-vpn-country]') : null;
+  if (btn) {
+    vpnCountryFilter = btn.getAttribute('data-vpn-country') || '';
+    renderVpnNodeList();
+  }
+});
+document.getElementById('btnSortVpnPing').addEventListener('click', function () {
+  vpnSortByPing = !vpnSortByPing;
+  renderVpnNodeList();
+});
+document.getElementById('btnBestVpnNode').addEventListener('click', function () {
+  const nodes = (lastVpnState && lastVpnState.nodes) ? lastVpnState.nodes : [];
+  let best = null;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.ping_ms !== null && n.ping_ms !== undefined) {
+      if (!best || Number(n.ping_ms) < Number(best.ping_ms)) best = n;
+    }
+  }
+  if (best) selectVpnNode(best.index);
+  else toast('Сначала нажмите «Пинг»', 'warn');
+});
+document.getElementById('vpnNodeList').addEventListener('click', function (ev) {
+  const row = ev.target && ev.target.closest ? ev.target.closest('[data-vpn-idx]') : null;
+  if (row) selectVpnNode(row.getAttribute('data-vpn-idx'));
 });
 document.getElementById('btnExportSingbox').addEventListener('click', exportSingbox);
 document.getElementById('btnCopySingbox').addEventListener('click', function () {

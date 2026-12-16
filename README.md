@@ -246,3 +246,11 @@ cargo build --release --workspace --locked
 - `installer/src-tauri` — кастомный установщик `ZeroDPI-Setup` на базе Tauri v2 + вложенный пакет `ZDPAK1`.
 
 </details>
+
+---
+
+## Подпись кода и лицензия
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Подробности о политике подписи, ролях и приватности — в [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md). Проект распространяется под лицензией MIT ([LICENSE](LICENSE)).

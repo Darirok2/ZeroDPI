@@ -23,6 +23,7 @@ android/app/src/main/jniLibs/
 Thumbs.db
 
 # AI instructions, design drafts, prompts & agent caches
+AUDIT_REVIEW_PROMPT.md
 AGENTS.md
 CLAUDE.md
 DESIGN.md
@@ -44,4 +45,6 @@ references/
 *.pk8
 *.p12
 *.pfx
+*.jks
+*.keystore
 *.sqlite

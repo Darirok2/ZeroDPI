@@ -114,6 +114,38 @@ pub fn elevate_self_runas(_args: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Opens a validated URL or local report path using Win32 `ShellExecuteW("open")`
+/// without invoking `cmd.exe`.
+#[cfg(windows)]
+pub fn open_shell_target(target: &OsStr) -> Result<()> {
+    const SW_SHOWNORMAL: i32 = 1;
+    let op_w = to_wide_null(OsStr::new("open"));
+    let target_w = to_wide_null(target);
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            op_w.as_ptr(),
+            target_w.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc > 32 {
+        Ok(())
+    } else {
+        bail!(
+            "ShellExecuteW(open) failed (rc={rc}, os_err={})",
+            std::io::Error::last_os_error()
+        )
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_shell_target(_target: &OsStr) -> Result<()> {
+    Ok(())
+}
+
 pub fn find_running_processes(targets: &[String]) -> Vec<String> {
     if targets.is_empty() {
         return Vec::new();

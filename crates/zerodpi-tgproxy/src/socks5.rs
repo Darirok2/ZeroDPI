@@ -390,6 +390,7 @@ where
     let config = Arc::new(config);
     let dialer = Arc::new(dialer);
 
+    let slots = Arc::new(tokio::sync::Semaphore::new(512));
     loop {
         if *shutdown.borrow() {
             break;
@@ -402,12 +403,17 @@ where
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let Ok((stream, _)) = accepted else {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                 let _ = stream.set_nodelay(true);
                 let cfg = Arc::clone(&config);
                 let st = Arc::clone(&stats);
                 let dl = Arc::clone(&dialer);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _guard = ActiveConnGuard::enter(Arc::clone(&st));
                     let _ = handle_client(stream, cfg, st, dl).await;
                 });
@@ -429,16 +435,22 @@ where
     Fut: Future<Output = Result<WsStream<W>, WsError>> + Send + 'static,
     W: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(config.connect_timeout_ms.max(1));
     // Peek protocol from the first 2 bytes + validate RFC 1928 method list before treating as SOCKS5:
     // - SOCKS5 greeting has VER=0x05, NMETHODS in 1..=4, valid RFC 1928 method IDs, and includes NO_AUTH or USERPASS
     // - Otherwise treat the connection as a 64-byte MTProto Obfuscated2 stream (preserving read prefix bytes)
     let mut head = [0u8; 2];
-    client.read_exact(&mut head).await?;
+    tokio::time::timeout_at(deadline, client.read_exact(&mut head))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     let mut methods = Vec::new();
     let is_socks5 = if head[0] == SOCKS_VERSION && (1..=4).contains(&head[1]) {
         let nmethods = head[1] as usize;
         methods.resize(nmethods, 0);
-        client.read_exact(&mut methods).await?;
+        tokio::time::timeout_at(deadline, client.read_exact(&mut methods))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         let valid_methods = methods
             .iter()
             .all(|m| matches!(m, 0x00 | 0x01 | 0x02 | 0x80..=0xFE));
@@ -451,7 +463,7 @@ where
         let mut prefix = Vec::with_capacity(2 + methods.len());
         prefix.extend_from_slice(&head);
         prefix.extend_from_slice(&methods);
-        return handle_mtproto_client(client, &prefix, config, stats, dialer).await;
+        return handle_mtproto_client(client, deadline, &prefix, config, stats, dialer).await;
     }
 
     if let Some(expected_auth) = &config.auth {
@@ -464,7 +476,9 @@ where
             ));
         }
         client.write_all(&[SOCKS_VERSION, AUTH_USERPASS]).await?;
-        verify_userpass_auth(&mut client, expected_auth).await?;
+        tokio::time::timeout_at(deadline, verify_userpass_auth(&mut client, expected_auth))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     } else {
         if !methods.contains(&AUTH_NONE) {
             client
@@ -479,7 +493,9 @@ where
 
     // 2. Request: VER + CMD + RSV + ATYP + DST.ADDR + DST.PORT
     let mut req_head = [0u8; 4];
-    client.read_exact(&mut req_head).await?;
+    tokio::time::timeout_at(deadline, client.read_exact(&mut req_head))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     if req_head[0] != SOCKS_VERSION {
         return Err(TgProxyError::Protocol(
             "invalid request SOCKS version".into(),
@@ -493,7 +509,10 @@ where
         )));
     }
 
-    let target = match read_target_addr(&mut client, req_head[3]).await {
+    let target = match tokio::time::timeout_at(deadline, read_target_addr(&mut client, req_head[3]))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    {
         Ok(addr) => addr,
         Err(err) => {
             let _ = send_socks_reply(&mut client, REP_ATYP_NOT_SUPPORTED).await;
@@ -683,6 +702,7 @@ async fn read_initial_socks5_payload(client: &mut TcpStream) -> Vec<u8> {
 
 async fn handle_mtproto_client<F, Fut, W>(
     mut client: TcpStream,
+    deadline: tokio::time::Instant,
     prefix: &[u8],
     config: Arc<TgProxyConfig>,
     stats: Arc<TgProxyStats>,
@@ -704,7 +724,9 @@ where
     let copy_len = prefix.len().min(64);
     init[..copy_len].copy_from_slice(&prefix[..copy_len]);
     if copy_len < 64 {
-        client.read_exact(&mut init[copy_len..]).await?;
+        tokio::time::timeout_at(deadline, client.read_exact(&mut init[copy_len..]))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     }
 
     let state = handshake_client_mtproto(&init, &secret).map_err(|e| {
@@ -773,7 +795,18 @@ async fn verify_userpass_auth(
     let mut pbuf = vec![0u8; plen];
     client.read_exact(&mut pbuf).await?;
 
-    let valid = ubuf == expected.username.as_bytes() && pbuf == expected.password.as_bytes();
+    let ct_sha_eq = |a: &[u8], b: &[u8]| -> bool {
+        let ha = ring::digest::digest(&ring::digest::SHA256, a);
+        let hb = ring::digest::digest(&ring::digest::SHA256, b);
+        let mut diff = 0u8;
+        for (&x, &y) in ha.as_ref().iter().zip(hb.as_ref().iter()) {
+            diff |= x ^ y;
+        }
+        std::hint::black_box(diff) == 0
+    };
+    let user_ok = ct_sha_eq(&ubuf, expected.username.as_bytes());
+    let pass_ok = ct_sha_eq(&pbuf, expected.password.as_bytes());
+    let valid = user_ok & pass_ok;
     if valid {
         client.write_all(&[0x01, 0x00]).await?;
         Ok(())

@@ -6,7 +6,7 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 
 /// Generates a random 128-bit lowercase hex nonce for Hub replay-protected requests.
 pub fn generate_nonce_hex() -> String {
-    static FALLBACK_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static FALLBACK_CTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let rng = SystemRandom::new();
     let mut raw = [0u8; 16];
     if rng.fill(&mut raw).is_err() {

@@ -428,6 +428,7 @@ pub fn detect_physical_if_index() -> Option<u32> {
 }
 
 /// Lists operational network adapters (`ifIdx`, type, virtual flag, and name) for diagnostics.
+#[cfg(any(windows, test))]
 fn is_ndis_filter_subinterface(descr: &str) -> bool {
     let low = descr.to_ascii_lowercase();
     [

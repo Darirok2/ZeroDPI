@@ -965,6 +965,9 @@ pub async fn write_fake_ttl_sendfile_client_hello(
     if cut > 1200 {
         return write_fake_head_sendfile_client_hello(stream, payload, 2, fake_ttl).await;
     }
+    if stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+        return write_disorder_client_hello(stream, payload, split_chunk_len, fake_ttl).await;
+    }
 
     let Ok(memfd) = create_fake_memfd(cut) else {
         return write_disorder_client_hello(stream, payload, split_chunk_len, fake_ttl).await;
@@ -1084,6 +1087,9 @@ pub async fn write_fake_head_sendfile_client_hello(
     let cut = head_len
         .clamp(1, 5)
         .min(payload.len().saturating_sub(3).max(1));
+    if stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+        return write_disorder_head_client_hello(stream, payload, cut, fake_ttl).await;
+    }
 
     let Ok(memfd) = create_fake_memfd(cut) else {
         return write_disorder_head_client_hello(stream, payload, cut, fake_ttl).await;
@@ -1200,6 +1206,9 @@ pub async fn write_tlsrec_fake_ttl_client_hello(
     {
         use std::os::fd::AsRawFd;
 
+        if stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+            return write_tls_record_disorder(stream, payload, split_chunk_len, fake_ttl).await;
+        }
         let Ok(memfd) = create_fake_memfd(rec1.len()) else {
             return write_fake_ttl_sendfile_client_hello(
                 stream,

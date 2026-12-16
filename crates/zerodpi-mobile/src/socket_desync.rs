@@ -1203,12 +1203,9 @@ pub async fn write_tlsrec_fake_ttl_client_hello(
     rec2.extend_from_slice(&payload[sni_cut..]);
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
+    if !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
         use std::os::fd::AsRawFd;
 
-        if stream.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
-            return write_tls_record_disorder(stream, payload, split_chunk_len, fake_ttl).await;
-        }
         let Ok(memfd) = create_fake_memfd(rec1.len()) else {
             return write_fake_ttl_sendfile_client_hello(
                 stream,
@@ -1278,16 +1275,13 @@ pub async fn write_tlsrec_fake_ttl_client_hello(
         return write_tail_three_chunks(stream, &rec2).await;
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let Ok(ttl_guard) = TtlHopGuard::enter(stream, fake_ttl.clamp(1, 32)) else {
-            return write_tls_record_disorder(stream, payload, split_chunk_len, fake_ttl).await;
-        };
-        write_all_immut(stream, &rec1).await?;
-        tokio::time::sleep(Duration::from_millis(3)).await;
-        drop(ttl_guard);
-        write_tail_three_chunks(stream, &rec2).await
-    }
+    let Ok(ttl_guard) = TtlHopGuard::enter(stream, fake_ttl.clamp(1, 32)) else {
+        return write_tls_record_disorder(stream, payload, split_chunk_len, fake_ttl).await;
+    };
+    write_all_immut(stream, &rec1).await?;
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    drop(ttl_guard);
+    write_tail_three_chunks(stream, &rec2).await
 }
 
 /// Splits ClientHello into valid TLS records and drops `records[0]` at low TTL (`disorder_ttl`)

@@ -39,6 +39,61 @@ pub fn validate_relative_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true for transient OS sharing/lock errors (e.g. ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION).
+pub fn is_transient_lock_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Some(hasher.finalize().into())
+}
+
+/// Returns true if `path` is a non-symlink regular file whose SHA-256 matches `expected_sha`.
+pub fn file_matches_sha256(path: &Path, expected_sha: &[u8]) -> bool {
+    expected_sha.len() == 32 && file_sha256(path).is_some_and(|h| h.as_slice() == expected_sha)
+}
+
+/// Returns true if `a` and `b` are both regular non-symlink files with equal lengths and SHA-256 hashes.
+pub fn files_have_same_sha256(a: &Path, b: &Path) -> bool {
+    let Ok(meta_a) = fs::symlink_metadata(a) else {
+        return false;
+    };
+    let Ok(meta_b) = fs::symlink_metadata(b) else {
+        return false;
+    };
+    if !meta_a.file_type().is_file()
+        || !meta_b.file_type().is_file()
+        || meta_a.len() != meta_b.len()
+    {
+        return false;
+    }
+    matches!((file_sha256(a), file_sha256(b)), (Some(ha), Some(hb)) if ha == hb)
+}
+
 /// Atomically writes `bytes` into `dest_dir / rel_path` creating validated subdirectories if needed.
 pub fn atomic_write_relative(dest_dir: &Path, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
     validate_relative_path(rel_path)?;
@@ -87,7 +142,7 @@ pub fn atomic_write_relative(dest_dir: &Path, rel_path: &str, bytes: &[u8]) -> R
     loop {
         match fs::rename(&tmp_path, &canonical_target) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 20 => {
+            Err(e) if is_transient_lock_error(&e) && attempt < 20 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
@@ -287,8 +342,14 @@ where
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&rel))
             && target_path.exists();
+        let already_identical = !should_preserve
+            && target_path
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .is_some_and(|cp| cp.starts_with(&canonical_dest))
+            && file_matches_sha256(&target_path, expected_sha);
 
-        if !should_preserve {
+        if !should_preserve && !already_identical {
             atomic_write_relative(&canonical_dest, &rel, &raw)?;
         }
 
@@ -402,5 +463,40 @@ mod tests {
         assert!(validate_relative_path("bin//WinDivert.dll").is_err());
         assert!(validate_relative_path("bin/WinDivert.dll").is_ok());
         assert!(validate_relative_path("extensions/browser/manifest.json").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unpack_skips_locked_file_when_sha256_already_matches() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = temp_dir("locked_same_sha");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(dst.join("bin")).unwrap();
+
+        let driver_bytes = b"SYS_WINDIVERT_IDENTICAL_BYTES";
+        fs::write(src.join("bin").join("WinDivert64.sys"), driver_bytes).unwrap();
+        let locked_dst = dst.join("bin").join("WinDivert64.sys");
+        fs::write(&locked_dst, driver_bytes).unwrap();
+
+        let pak_path = root.join("payload.zdpak");
+        pack_directory(&src, &pak_path).unwrap();
+        let bytes = fs::read(&pak_path).unwrap();
+
+        // Hold FILE_SHARE_READ only so overwriting/renaming triggers Windows os error 32.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked_dst)
+            .unwrap();
+
+        let unpacked = unpack_and_verify(&bytes, &dst, &[], |_, _, _| {}).unwrap();
+        assert_eq!(unpacked.len(), 1);
+        assert_eq!(unpacked[0].name, "bin/WinDivert64.sys");
+
+        drop(lock_handle);
+        let _ = fs::remove_dir_all(&root);
     }
 }

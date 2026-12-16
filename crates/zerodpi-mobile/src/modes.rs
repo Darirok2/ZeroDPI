@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zerodpi_core::TargetSpec;
 use zerodpi_core::probe::DomainStatus;
-use zerodpi_engine::genome::StrategyGenome;
+use zerodpi_core::sync_bundle::map_branch_to_mobile_compact;
+use zerodpi_engine::genome::{BranchKind, BranchPolicy, StrategyGenome};
 use zerodpi_router::{PersonalVpnProfile, try_build_profile_outbound};
+
+use crate::auto_probe::MobileDesyncKind;
 
 /// Maximum allowed TLS ClientHello split chunk length in bytes.
 pub const MAX_SPLIT_CHUNK_LEN: usize = 1500;
@@ -85,6 +88,263 @@ pub const DEFAULT_DISALLOWED_ANDROID_PACKAGES: &[&str] = &[
     "com.miHoYo.GenshinImpact",
 ];
 
+/// SNI-classified traffic branch for mobile per-domain routing (`Coevolved Super`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileBranchKind {
+    Google,
+    DiscordCloudflare,
+    General,
+}
+
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || (host.len() > suffix.len()
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+}
+
+fn normalize_domain_pattern(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let no_path = no_scheme.split('/').next().unwrap_or(no_scheme).trim();
+    let host_no_port = if let Some((h, port_str)) = no_path.rsplit_once(':')
+        && !h.contains(':')
+        && port_str.parse::<u16>().is_ok()
+    {
+        h
+    } else {
+        no_path
+    };
+    host_no_port
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when `host` matches any domain suffix rule in `patterns`.
+pub fn is_domain_in_list(host: &str, patterns: &[String]) -> bool {
+    let norm_host = normalize_domain_pattern(host);
+    if norm_host.is_empty() {
+        return false;
+    }
+    patterns.iter().any(|p| {
+        let pat = normalize_domain_pattern(p);
+        !pat.is_empty() && host_matches_suffix(&norm_host, &pat)
+    })
+}
+
+/// Classifies an SNI hostname (or `host:port` label) into a mobile routing branch.
+pub fn classify_sni_branch(sni: &str) -> MobileBranchKind {
+    let trimmed = sni.trim();
+    let host_no_port = if let Some((h, port_str)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+        && port_str.parse::<u16>().is_ok()
+    {
+        h
+    } else {
+        trimmed
+    };
+    let host = host_no_port
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return MobileBranchKind::General;
+    }
+
+    const GOOGLE_DOMAINS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "googlevideo.com",
+        "ytimg.com",
+        "ggpht.com",
+        "googleapis.com",
+        "google.com",
+        "googleusercontent.com",
+        "gstatic.com",
+        "gvt1.com",
+        "gvt2.com",
+    ];
+    if GOOGLE_DOMAINS.iter().any(|d| host_matches_suffix(&host, d)) {
+        return MobileBranchKind::Google;
+    }
+
+    const DISCORD_CF_DOMAINS: &[&str] = &[
+        "discord.com",
+        "discord.gg",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+        "discordcdn.com",
+        "cloudflare.com",
+        "cloudflare-dns.com",
+        "cloudflare-ech.com",
+        "1dot1dot1dot1.cloudflare-dns.com",
+        "cloudflareinsights.com",
+        "workers.dev",
+        "pages.dev",
+    ];
+    if DISCORD_CF_DOMAINS
+        .iter()
+        .any(|d| host_matches_suffix(&host, d))
+    {
+        return MobileBranchKind::DiscordCloudflare;
+    }
+
+    MobileBranchKind::General
+}
+
+/// Single rootless socket desync rule bound to a branch or global fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MobileDesyncRule {
+    pub desync_kind: MobileDesyncKind,
+    pub split_chunk_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_ttl: Option<u8>,
+}
+
+/// Per-branch mobile desync overrides (`Coevolved Super` + translated desktop genomes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileBranchMap {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google: Option<MobileDesyncRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_cf: Option<MobileDesyncRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general: Option<MobileDesyncRule>,
+}
+
+impl MobileBranchMap {
+    /// Returns the number of configured branch rules.
+    pub fn branch_count(&self) -> usize {
+        usize::from(self.google.is_some())
+            + usize::from(self.discord_cf.is_some())
+            + usize::from(self.general.is_some())
+    }
+
+    /// Returns `true` when no branch rules are configured.
+    pub fn is_empty(&self) -> bool {
+        self.branch_count() == 0
+    }
+
+    /// Returns the explicit override for `branch`, if any.
+    pub fn rule_for_branch(&self, branch: MobileBranchKind) -> Option<MobileDesyncRule> {
+        match branch {
+            MobileBranchKind::Google => self.google,
+            MobileBranchKind::DiscordCloudflare => self.discord_cf,
+            MobileBranchKind::General => self.general,
+        }
+    }
+}
+
+/// Parses a compact QR technique short tag (`fh`, `ft`, `dh`, `td`, `tf`, `do`, `ob`, `rs`, `r4`, `sp`).
+pub fn parse_compact_tag(tag: &str) -> Option<MobileDesyncKind> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "fh" | "tcp_fake_head" => Some(MobileDesyncKind::TcpFakeHead),
+        "ft" | "tcp_fake_ttl" => Some(MobileDesyncKind::TcpFakeTtl),
+        "dh" | "tcp_disorder_head" => Some(MobileDesyncKind::TcpDisorderHead),
+        "td" | "tcp_disorder" => Some(MobileDesyncKind::TcpDisorder),
+        "tf" | "tlsrec_fake_ttl" => Some(MobileDesyncKind::TlsRecFakeTtl),
+        "do" | "disoob" => Some(MobileDesyncKind::Disoob),
+        "ob" | "oob_split" => Some(MobileDesyncKind::OobSplit),
+        "ro" | "tls_record_oob" => Some(MobileDesyncKind::TlsRecordOob),
+        "rs" | "tls_record_split" => Some(MobileDesyncKind::TlsRecordSplit),
+        "rm" | "tls_record_multi" => Some(MobileDesyncKind::TlsRecordMulti),
+        "r4" | "tls_record_sni_one" => Some(MobileDesyncKind::TlsRecordSniOne),
+        "sp" | "tcp_split" => Some(MobileDesyncKind::TcpSplit),
+        "dr" | "direct" => Some(MobileDesyncKind::Direct),
+        _ => None,
+    }
+}
+
+/// Parses a compact branch override string `"<tag>:<split>:<ttl>"` into a [`MobileDesyncRule`].
+pub fn parse_compact_branch_spec(spec: &str) -> Option<MobileDesyncRule> {
+    let mut parts = spec.trim().split(':');
+    let tag = parts.next()?;
+    let split_str = parts.next()?;
+    let ttl_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let desync_kind = parse_compact_tag(tag)?;
+    let split_chunk_len = split_str.trim().parse::<usize>().ok()?;
+    if split_chunk_len > MAX_SPLIT_CHUNK_LEN {
+        return None;
+    }
+    let raw_ttl = ttl_str.trim().parse::<u8>().ok()?;
+    let fake_ttl = if raw_ttl == 0 { None } else { Some(raw_ttl) };
+    Some(MobileDesyncRule {
+        desync_kind,
+        split_chunk_len,
+        fake_ttl,
+    })
+}
+
+fn map_branch_policy_to_rule(branch: &BranchPolicy) -> MobileDesyncRule {
+    let (tag, split_chunk_len, fake_ttl) = map_branch_to_mobile_compact(branch);
+    let desync_kind = parse_compact_tag(&tag).unwrap_or(MobileDesyncKind::TlsRecordSplit);
+    MobileDesyncRule {
+        desync_kind,
+        split_chunk_len: split_chunk_len.min(MAX_SPLIT_CHUNK_LEN),
+        fake_ttl,
+    }
+}
+
+/// Translates a desktop [`StrategyGenome`] into a primary rule and per-SNI [`MobileBranchMap`].
+pub fn translate_pc_genome_to_mobile(
+    genome: &StrategyGenome,
+) -> (MobileDesyncRule, MobileBranchMap) {
+    let find_rule = |kinds: &[BranchKind]| -> Option<MobileDesyncRule> {
+        kinds.iter().find_map(|bk| {
+            genome
+                .branches
+                .iter()
+                .find(|b| b.enabled && b.branch == *bk)
+                .map(map_branch_policy_to_rule)
+        })
+    };
+
+    let google = find_rule(&[BranchKind::TcpGoogle]);
+    let discord_cf = find_rule(&[BranchKind::TcpCloudflare, BranchKind::TcpDiscordMedia]);
+    let general_explicit = find_rule(&[BranchKind::TcpGeneral443]);
+
+    let primary = general_explicit
+        .or(google)
+        .or(discord_cf)
+        .or_else(|| {
+            genome
+                .branches
+                .iter()
+                .find(|b| b.enabled)
+                .or_else(|| genome.branches.first())
+                .map(map_branch_policy_to_rule)
+        })
+        .unwrap_or(MobileDesyncRule {
+            desync_kind: MobileDesyncKind::TlsRecordSplit,
+            split_chunk_len: 2,
+            fake_ttl: None,
+        });
+
+    let branch_map = MobileBranchMap {
+        google,
+        discord_cf,
+        general: Some(general_explicit.unwrap_or(primary)),
+    };
+    (primary, branch_map)
+}
+
+fn default_enable_doh() -> bool {
+    true
+}
+
 /// Configuration payload shared between Android/Kotlin UI and the Rust mobile core.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -92,13 +352,20 @@ pub struct MobileConfig {
     pub mode: AndroidCompatMode,
     pub listen_addr: String,
     pub tg_proxy_addr: Option<String>,
+    pub tg_relay_url: Option<String>,
     pub upstream_vpn_socks: Option<String>,
     pub personal_vpn_uri: Option<String>,
     pub strategy_share_code: Option<String>,
     pub split_chunk_len: usize,
     pub fake_ttl: Option<u8>,
     pub desync_kind: Option<crate::auto_probe::MobileDesyncKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_policies: Option<MobileBranchMap>,
     pub needs_tunnel: Vec<String>,
+    #[serde(default)]
+    pub direct_domains: Vec<String>,
+    #[serde(default = "default_enable_doh")]
+    pub enable_doh: bool,
     pub disallowed_packages: Vec<String>,
     pub custom_targets: Vec<TargetSpec>,
 }
@@ -108,14 +375,21 @@ impl Default for MobileConfig {
         Self {
             mode: AndroidCompatMode::ModeAStandaloneProxy,
             listen_addr: "127.0.0.1:10808".to_string(),
-            tg_proxy_addr: Some("127.0.0.1:1080".to_string()),
+            tg_proxy_addr: Some(format!(
+                "127.0.0.1:{}",
+                zerodpi_tgproxy::DEFAULT_TG_PROXY_PORT
+            )),
+            tg_relay_url: None,
             upstream_vpn_socks: None,
             personal_vpn_uri: None,
             strategy_share_code: None,
             split_chunk_len: 2,
             fake_ttl: None,
             desync_kind: None,
+            branch_policies: None,
             needs_tunnel: Vec::new(),
+            direct_domains: Vec::new(),
+            enable_doh: true,
             disallowed_packages: DEFAULT_DISALLOWED_ANDROID_PACKAGES
                 .iter()
                 .map(|pkg| (*pkg).to_string())
@@ -130,13 +404,17 @@ impl PartialEq for MobileConfig {
         self.mode == other.mode
             && self.listen_addr == other.listen_addr
             && self.tg_proxy_addr == other.tg_proxy_addr
+            && self.tg_relay_url == other.tg_relay_url
             && self.upstream_vpn_socks == other.upstream_vpn_socks
             && self.personal_vpn_uri == other.personal_vpn_uri
             && self.strategy_share_code == other.strategy_share_code
             && self.split_chunk_len == other.split_chunk_len
             && self.fake_ttl == other.fake_ttl
             && self.desync_kind == other.desync_kind
+            && self.branch_policies == other.branch_policies
             && self.needs_tunnel == other.needs_tunnel
+            && self.direct_domains == other.direct_domains
+            && self.enable_doh == other.enable_doh
             && self.disallowed_packages == other.disallowed_packages
             && targets_equal(&self.custom_targets, &other.custom_targets)
     }
@@ -171,6 +449,8 @@ impl MobileConfig {
             parse_socket_addr("tg_proxy_addr", tg_addr)?;
         }
 
+        validate_relay_url(self.tg_relay_url.as_ref())?;
+
         if let Some(ref upstream) = self.upstream_vpn_socks {
             let addr = parse_socket_addr("upstream_vpn_socks", upstream)?;
             if addr.port() == 0 {
@@ -204,6 +484,28 @@ impl MobileConfig {
             ));
         }
 
+        if let Some(ref map) = self.branch_policies {
+            for (name, rule_opt) in [
+                ("google", map.google),
+                ("discord_cf", map.discord_cf),
+                ("general", map.general),
+            ] {
+                if let Some(rule) = rule_opt {
+                    if rule.split_chunk_len > MAX_SPLIT_CHUNK_LEN {
+                        return Err(MobileError::InvalidConfig(format!(
+                            "branch_policies.{name}.split_chunk_len ({}) exceeds maximum {MAX_SPLIT_CHUNK_LEN}",
+                            rule.split_chunk_len
+                        )));
+                    }
+                    if rule.fake_ttl == Some(0) {
+                        return Err(MobileError::InvalidConfig(format!(
+                            "branch_policies.{name}.fake_ttl must be within 1..=255"
+                        )));
+                    }
+                }
+            }
+        }
+
         if let Some(ref share_code) = self.strategy_share_code {
             let trimmed = share_code.trim();
             if trimmed.is_empty() {
@@ -227,6 +529,15 @@ impl MobileConfig {
             {
                 return Err(MobileError::InvalidConfig(format!(
                     "Android package name contains invalid characters: '{pkg}'"
+                )));
+            }
+        }
+
+        for dom in &self.direct_domains {
+            let norm = normalize_domain_pattern(dom);
+            if norm.is_empty() || dom.chars().any(char::is_whitespace) {
+                return Err(MobileError::InvalidConfig(format!(
+                    "invalid direct_domains entry '{dom}'"
                 )));
             }
         }
@@ -493,7 +804,7 @@ impl Default for SyncTgProxyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            bind_addr: "127.0.0.1:1080".to_string(),
+            bind_addr: format!("127.0.0.1:{}", zerodpi_tgproxy::DEFAULT_TG_PROXY_PORT),
             relay_url: None,
             split_chunk_len: 2,
         }
@@ -533,39 +844,34 @@ pub struct ImportedSyncBundle {
     #[serde(default)]
     pub fake_ttl: Option<u8>,
     #[serde(default)]
+    pub desync_kind: Option<MobileDesyncKind>,
+    #[serde(default)]
+    pub branch_policies: Option<MobileBranchMap>,
+    #[serde(default)]
     pub needs_tunnel: Vec<String>,
 }
 
 fn validate_relay_url(relay_url: Option<&String>) -> Result<(), MobileError> {
     if let Some(relay) = relay_url {
         let relay_trimmed = relay.trim();
+        let valid_cfproxy = relay_trimmed
+            .strip_prefix("cfproxy://")
+            .is_some_and(|rest| {
+                let host = rest.split(['/', '?']).next().unwrap_or("").trim();
+                !host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+            });
         if relay_trimmed.is_empty()
-            || (!relay_trimmed.starts_with("wss://") && !relay_trimmed.starts_with("ws://"))
+            || (!relay_trimmed.starts_with("wss://")
+                && !relay_trimmed.starts_with("ws://")
+                && !valid_cfproxy)
         {
             return Err(MobileError::InvalidSyncBundle(
-                "tg_proxy.relay_url must use ws:// or wss:// scheme".to_string(),
+                "tg_proxy.relay_url must use ws://, wss://, or cfproxy://<domain> scheme"
+                    .to_string(),
             ));
         }
     }
     Ok(())
-}
-
-fn extract_genome_split_and_ttl(genome: &StrategyGenome) -> (Option<usize>, Option<u8>) {
-    for branch in &genome.branches {
-        if branch.enabled {
-            let split = branch.split_pos.iter().find_map(|p| match p {
-                zerodpi_engine::genome::SplitPos::Abs(v) if *v > 0 => {
-                    Some((*v as usize).min(MAX_SPLIT_CHUNK_LEN))
-                }
-                _ => None,
-            });
-            let ttl = branch.ttl.filter(|&v| v > 0);
-            if split.is_some() || ttl.is_some() {
-                return (split, ttl);
-            }
-        }
-    }
-    (None, None)
 }
 
 /// Parses and validates a desktop sync bundle JSON payload, `zdpi-qr1:...`, `zdpi-sync1:...`, or `zdpi1:...` code.
@@ -588,6 +894,27 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
         };
         parse_socket_addr("tg_proxy.bind_addr", &tg_proxy.bind_addr)?;
         validate_relay_url(tg_proxy.relay_url.as_ref())?;
+        let primary_desync = compact
+            .k
+            .as_deref()
+            .and_then(parse_compact_tag)
+            .unwrap_or_else(|| {
+                if compact.t.is_some() {
+                    MobileDesyncKind::TcpFakeHead
+                } else {
+                    MobileDesyncKind::TlsRecordSplit
+                }
+            });
+        let primary_rule = MobileDesyncRule {
+            desync_kind: primary_desync,
+            split_chunk_len: compact.s.min(MAX_SPLIT_CHUNK_LEN),
+            fake_ttl: compact.t,
+        };
+        let branch_map = MobileBranchMap {
+            google: compact.g.as_deref().and_then(parse_compact_branch_spec),
+            discord_cf: compact.c.as_deref().and_then(parse_compact_branch_spec),
+            general: Some(primary_rule),
+        };
         return Ok(ImportedSyncBundle {
             strategy_name: Some(compact.n),
             strategy_id: None,
@@ -595,8 +922,10 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
             tg_proxy,
             custom_targets: Vec::new(),
             healthy_observations: 0,
-            split_chunk_len: Some(compact.s),
-            fake_ttl: compact.t,
+            split_chunk_len: Some(primary_rule.split_chunk_len),
+            fake_ttl: primary_rule.fake_ttl,
+            desync_kind: Some(primary_rule.desync_kind),
+            branch_policies: Some(branch_map),
             needs_tunnel: compact.d,
         });
     }
@@ -604,13 +933,13 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
     if trimmed.starts_with(zerodpi_core::SYNC_CODE_PREFIX) {
         let (decoded, genome) = zerodpi_core::decode_sync_code(trimmed)
             .map_err(|e| MobileError::InvalidSyncBundle(format!("invalid zdpi-sync1 code: {e}")))?;
-        let (split_len, fake_ttl) = extract_genome_split_and_ttl(&genome);
+        let (primary_rule, branch_map) = translate_pc_genome_to_mobile(&genome);
         let tg_proxy = SyncTgProxyConfig {
             enabled: decoded.tg_proxy.enabled,
             bind_addr: decoded.tg_proxy.listen_addr,
             relay_url: decoded.tg_proxy.relay_url,
             split_chunk_len: if decoded.tg_proxy.split_client_hello {
-                split_len.unwrap_or(2)
+                primary_rule.split_chunk_len.max(1)
             } else {
                 0
             },
@@ -624,8 +953,10 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
             tg_proxy,
             custom_targets: Vec::new(),
             healthy_observations: 0,
-            split_chunk_len: split_len,
-            fake_ttl,
+            split_chunk_len: Some(primary_rule.split_chunk_len),
+            fake_ttl: primary_rule.fake_ttl,
+            desync_kind: Some(primary_rule.desync_kind),
+            branch_policies: Some(branch_map),
             needs_tunnel: decoded.needs_tunnel,
         });
     }
@@ -647,6 +978,8 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
     let mut strategy_id = None;
     let mut split_chunk_len = None;
     let mut fake_ttl = None;
+    let mut desync_kind = None;
+    let mut branch_policies = None;
     let strategy_share_code = bundle
         .strategy_share_code
         .as_deref()
@@ -657,9 +990,11 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
     if let Some(ref code) = strategy_share_code {
         let genome =
             StrategyGenome::from_share_code(code).map_err(MobileError::InvalidShareCode)?;
-        let (s, t) = extract_genome_split_and_ttl(&genome);
-        split_chunk_len = s;
-        fake_ttl = t;
+        let (primary_rule, branch_map) = translate_pc_genome_to_mobile(&genome);
+        split_chunk_len = Some(primary_rule.split_chunk_len);
+        fake_ttl = primary_rule.fake_ttl;
+        desync_kind = Some(primary_rule.desync_kind);
+        branch_policies = Some(branch_map);
         strategy_name = Some(genome.name);
         strategy_id = Some(genome.id);
     }
@@ -709,6 +1044,8 @@ pub fn parse_sync_bundle(raw_input: &str) -> Result<ImportedSyncBundle, MobileEr
         healthy_observations,
         split_chunk_len,
         fake_ttl,
+        desync_kind,
+        branch_policies,
         needs_tunnel: Vec::new(),
     })
 }

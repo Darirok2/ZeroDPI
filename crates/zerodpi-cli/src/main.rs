@@ -275,6 +275,8 @@ enum Commands {
     Doctor {
         #[arg(long, default_value = "config.yaml")]
         config: PathBuf,
+        #[arg(long)]
+        zapret_dir: Option<PathBuf>,
     },
     /// Export `needs_tunnel` IP-blocked domains for Happ / sing-box split-tunnel rules
     ExportTunnel {
@@ -370,10 +372,14 @@ enum Commands {
     },
     /// Run built-in local SOCKS5 -> Telegram WebSocket proxy (zero WinDivert, unprivileged)
     TgProxy {
-        #[arg(long, default_value = "127.0.0.1:1080")]
+        #[arg(long, default_value = "127.0.0.1:14443")]
         listen: String,
         #[arg(long)]
         relay: Option<String>,
+        #[arg(long = "dc-ip", value_name = "DC:IP")]
+        dc_ips: Vec<String>,
+        #[arg(long)]
+        relay_only: bool,
         #[arg(long)]
         check_dcs: bool,
         #[arg(long)]
@@ -612,12 +618,13 @@ pub(crate) fn find_windivert_dll(app_cfg: &AppConfig) -> Result<PathBuf> {
     );
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     harden_dll_search_order();
     enable_utf8_console();
     let start = Instant::now();
     let cli = Cli::parse();
+    let logs_dir = cli.logs_dir;
+    let no_elevate = cli.no_elevate;
 
     let command = cli.command.unwrap_or(Commands::Wizard {
         config: PathBuf::from("config.yaml"),
@@ -642,7 +649,7 @@ async fn main() -> Result<()> {
         allow_coexist,
     } = command
     {
-        let resolved_logs = resolve_service_logs_dir(&cli.logs_dir, &config);
+        let resolved_logs = resolve_service_logs_dir(&logs_dir, &config);
         return run_policy_service(
             &service_name,
             &config,
@@ -652,6 +659,32 @@ async fn main() -> Result<()> {
         );
     }
 
+    let handle = std::thread::Builder::new()
+        .name("zerodpi-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("failed to initialize Tokio runtime")?;
+            rt.block_on(Box::pin(run_cli_async(
+                logs_dir, no_elevate, command, start,
+            )))
+        })
+        .context("failed to spawn main worker thread")?;
+
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn run_cli_async(
+    logs_dir: PathBuf,
+    no_elevate: bool,
+    command: Commands,
+    start: Instant,
+) -> Result<()> {
     let action_name = match &command {
         Commands::Scan { .. } => "scan",
         Commands::Seeds { .. } => "seeds",
@@ -705,7 +738,7 @@ async fn main() -> Result<()> {
             | Commands::SyncQr { json: true, .. }
             | Commands::ImportSync { json: true, .. }
     );
-    let resolved_logs_dir = resolve_writable_logs_dir(&cli.logs_dir);
+    let resolved_logs_dir = resolve_writable_logs_dir(&logs_dir);
     let audit = AuditLogger::new(&resolved_logs_dir, action_name)?;
 
     match command {
@@ -1265,7 +1298,7 @@ async fn main() -> Result<()> {
                 &targets,
                 status_only,
                 no_update_check,
-                cli.no_elevate,
+                no_elevate,
                 &audit,
             )
             .await
@@ -1285,11 +1318,16 @@ async fn main() -> Result<()> {
         Commands::TgProxy {
             listen,
             relay,
+            dc_ips,
+            relay_only,
             check_dcs,
             no_split,
             json,
         } => {
-            run_tg_proxy_cli(&listen, relay, check_dcs, !no_split, json, &audit).await?;
+            run_tg_proxy_cli(
+                &listen, relay, &dc_ips, relay_only, check_dcs, !no_split, json, &audit,
+            )
+            .await?;
         }
         Commands::Fingerprint {
             config,
@@ -1494,8 +1532,11 @@ async fn main() -> Result<()> {
             let app_cfg = AppConfig::load_or_default(&config)?;
             run_test_domain_command(&host, &app_cfg, repeats, &audit).await?;
         }
-        Commands::Doctor { config } => {
-            let app_cfg = AppConfig::load_or_default(&config)?;
+        Commands::Doctor { config, zapret_dir } => {
+            let mut app_cfg = AppConfig::load_or_default(&config)?;
+            if let Some(dir) = zapret_dir {
+                app_cfg.zapret_dir = dir;
+            }
             run_doctor_command(&app_cfg, &audit).await?;
         }
         Commands::ExportTunnel {
@@ -3024,16 +3065,141 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
                     .or_else(detect_physical_if_index);
                 let filter = build_configured_network_filter(app_cfg, phys_if);
                 match api.compile_filter_dry_run(&filter) {
-                    Ok(_) => println!(
-                        "[OK]   WinDivert.dll ({}) + фильтр скомпилирован",
-                        dll.display()
-                    ),
+                    Ok(_) => {
+                        println!(
+                            "[OK]   WinDivert.dll ({}) + фильтр скомпилирован",
+                            dll.display()
+                        );
+                        println!(
+                            "[INFO] Параметры обхода: phys_if={phys_if:?} | process_bypass={} | discord_any_udp_port={} | enable_discord_voice={} | live_reflex={}",
+                            app_cfg.safety.process_bypass,
+                            app_cfg.safety.discord_any_udp_port,
+                            app_cfg.probe.enable_discord_voice,
+                            app_cfg.safety.live_reflex
+                        );
+                        println!("[INFO] Фильтр WinDivert: {filter}");
+                    }
                     Err(e) => println!("[FAIL] Ошибка компиляции фильтра WinDivert: {e:#}"),
                 }
             }
             Err(e) => println!("[FAIL] Не удалось загрузить {}: {e:#}", dll.display()),
         },
         Err(e) => println!("[FAIL] {e:#}"),
+    }
+
+    let adapters = zerodpi_engine::windivert::list_network_adapters();
+    if adapters.is_empty() {
+        println!("[INFO] Активные сетевые адаптеры: не обнаружены");
+    } else {
+        println!("[INFO] Активные сетевые адаптеры ({}):", adapters.len());
+        for a in &adapters {
+            println!("[INFO]   {a}");
+        }
+    }
+
+    let format_bin_dir = |bin_dir: &Path| -> String {
+        let Ok(entries) = fs::read_dir(bin_dir) else {
+            return "папка отсутствует".to_string();
+        };
+        let mut bins: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                if name.to_ascii_lowercase().ends_with(".bin") {
+                    let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    Some(format!("{name}({len}B)"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        bins.sort();
+        if bins.is_empty() {
+            "нет .bin (используются встроенные декои)".to_string()
+        } else {
+            bins.truncate(32);
+            bins.join(", ")
+        }
+    };
+    let local_bin = app_cfg.zapret_dir.join("bin");
+    println!(
+        "[INFO] Payloads .bin ({}): {}",
+        local_bin.display(),
+        format_bin_dir(&local_bin)
+    );
+    if let Ok(pf) = std::env::var("ProgramFiles")
+        && !pf.trim().is_empty()
+    {
+        let pf_bin = PathBuf::from(pf.trim()).join("ZeroDPI").join("bin");
+        if pf_bin.is_dir() && pf_bin != local_bin {
+            println!(
+                "[INFO] Payloads .bin ({}): {}",
+                pf_bin.display(),
+                format_bin_dir(&pf_bin)
+            );
+        }
+    }
+
+    if zd_run {
+        match query_service_stats(None) {
+            Ok(st) => {
+                let s = &st.stats;
+                let h12: String = st.genome_hash.chars().take(12).collect();
+                println!(
+                    "[INFO] Служба live: strategy={} | hash={h12} | uptime={}s | seen={} | desynced={} | discord_voice={} | discord_proc_udp={} | quic={} | rsts_dropped={} | reflex_promoted={} | recv_err={} | send_err={}",
+                    st.strategy_name,
+                    st.uptime_secs,
+                    s.packets_seen,
+                    s.packets_desynced,
+                    s.discord_voice_desynced,
+                    s.discord_process_udp_desynced,
+                    s.quic_desynced,
+                    s.fake_rsts_dropped,
+                    s.reflex_promoted_hosts,
+                    s.recv_errors,
+                    s.send_errors
+                );
+            }
+            Err(e) => {
+                println!("[WARN] Нет ответа IPC от службы ZeroDPI: {e:#}");
+            }
+        }
+    }
+
+    match win::scm::read_driver_service_state(win::scm::WINDIVERT_SERVICE_NAME) {
+        Some(st) => {
+            let level = if !st.running
+                && (st.delete_pending || st.start_type == win::scm::START_TYPE_DISABLED)
+            {
+                "[WARN]"
+            } else {
+                "[OK]  "
+            };
+            let note = if st.running && st.delete_pending {
+                " (норма для активного WinDivert)"
+            } else {
+                ""
+            };
+            println!(
+                "{level} Драйвер WinDivert: start={} ({}) | running={} | delete_pending={} | path={}{note}",
+                st.start_type,
+                win::scm::start_type_label_ru(st.start_type),
+                st.running,
+                st.delete_pending,
+                st.image_path
+            );
+        }
+        None => println!(
+            "[INFO] Драйвер WinDivert ещё не зарегистрирован в SCM (будет загружен при запуске)"
+        ),
+    }
+    if win::scm::read_driver_service_state(win::scm::BFE_SERVICE_NAME)
+        .is_some_and(|s| s.start_type == win::scm::START_TYPE_DISABLED)
+    {
+        println!(
+            "[WARN] Системная служба BFE отключена (start=4) — без неё WinDivert не запустится (sc config BFE start= auto)"
+        );
     }
 
     let gf = app_cfg.safety.game_filter_locked_port;
@@ -3078,6 +3244,19 @@ pub(crate) async fn run_doctor_command(app_cfg: &AppConfig, audit: &AuditLogger)
         net_snap.profile.as_str(),
         net_snap.if_index,
         net_snap.adapter_name
+    );
+
+    let pd_logs = std::env::var("ProgramData")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()).join("ZeroDPI").join("logs"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\ZeroDPI\logs"));
+    let local_logs = app_cfg.zapret_dir.join("logs");
+    println!(
+        "[INFO] Папки логов: служба={} | клиент={} | текущий лог={}",
+        pd_logs.display(),
+        local_logs.display(),
+        audit.path().display()
     );
 
     let _ = DomainStatus::Ok;
@@ -3177,9 +3356,31 @@ pub(crate) fn print_dc_probe_table(results: &[zerodpi_tgproxy::DcProbeResult]) {
     }
 }
 
+fn parse_dc_ip_override(spec: &str) -> Result<(u8, std::net::IpAddr)> {
+    let trimmed = spec.trim();
+    let (dc_raw, ip_raw) = trimmed.split_once(':').with_context(|| {
+        format!("некорректный --dc-ip '{spec}': ожидается формат DC:IP, например 2:149.154.167.220")
+    })?;
+    let dc: u8 = dc_raw
+        .trim()
+        .parse()
+        .with_context(|| format!("некорректный номер DC в --dc-ip '{spec}' (допустимо 1..=5)"))?;
+    if !(1..=5).contains(&dc) {
+        bail!("номер DC в --dc-ip '{spec}' должен быть от 1 до 5");
+    }
+    let ip: std::net::IpAddr = ip_raw
+        .trim()
+        .parse()
+        .with_context(|| format!("некорректный IP в --dc-ip '{spec}'"))?;
+    Ok((dc, ip))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_tg_proxy_cli(
     listen: &str,
     relay: Option<String>,
+    dc_ips: &[String],
+    relay_only: bool,
     check_dcs: bool,
     split_client_hello: bool,
     json: bool,
@@ -3189,10 +3390,16 @@ async fn run_tg_proxy_cli(
         let probe_res = check_all_telegram_dcs(4000, relay.as_deref()).await;
         if json {
             println!("{}", serde_json::to_string_pretty(&probe_res)?);
-            return Ok(());
+        } else {
+            print_dc_probe_table(&probe_res);
         }
-        print_dc_probe_table(&probe_res);
+        return Ok(());
     }
+
+    let dc_ip_overrides = dc_ips
+        .iter()
+        .map(|s| parse_dc_ip_override(s))
+        .collect::<Result<Vec<_>>>()?;
 
     let bind_addr: std::net::SocketAddr = listen
         .parse()
@@ -3206,6 +3413,8 @@ async fn run_tg_proxy_cli(
         bind_addr,
         split_client_hello,
         relay_url: relay.clone(),
+        dc_ip_overrides,
+        relay_fallback_only: !relay_only,
         ..TgProxyConfig::default()
     };
     let stats = Arc::new(TgProxyStats::default());
@@ -4049,7 +4258,7 @@ pub(crate) fn run_sync_qr_cli(
         "windows",
         SyncTgProxyConfig {
             enabled: true,
-            listen_addr: "127.0.0.1:1080".to_string(),
+            listen_addr: "127.0.0.1:14443".to_string(),
             relay_url: None,
             split_client_hello: true,
         },
@@ -4320,7 +4529,7 @@ mod tests {
             "--listen",
             "127.0.0.1:1090",
             "--tg-proxy",
-            "127.0.0.1:1080",
+            "127.0.0.1:14443",
             "--upstream-socks",
             "socks5://127.0.0.1:10808",
         ])

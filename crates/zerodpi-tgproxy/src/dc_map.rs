@@ -35,6 +35,47 @@ impl DcRoute {
     }
 }
 
+/// Default Telegram edge IPv4 address used for DC2 and DC4 WebSocket endpoints
+/// (`149.154.167.220`) when public DNS returns blocked or slow-routed IPs.
+pub const DEFAULT_DC24_WS_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(149, 154, 167, 220));
+
+/// Returns the default pinned WebSocket edge IP for `dc`, if one is known
+/// (`149.154.167.220` for DC2 and DC4; `None` for DC1, DC3, and DC5).
+pub fn default_ws_ip_for_dc(dc: u8) -> Option<IpAddr> {
+    match dc {
+        2 | 4 => Some(DEFAULT_DC24_WS_IP),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `host` matches the official Telegram WebSocket hostname
+/// (`kws{dc}.web.telegram.org` or `kws{dc}-1.web.telegram.org`, case-insensitive).
+pub fn is_official_kws_host(host: &str, dc: u8) -> bool {
+    let primary = format!("kws{dc}.web.telegram.org");
+    let media = format!("kws{dc}-1.web.telegram.org");
+    host.eq_ignore_ascii_case(&primary) || host.eq_ignore_ascii_case(&media)
+}
+
+/// Resolves the target IP address for a Telegram WebSocket connection.
+///
+/// Honors explicit `(dc, ip)` entries in `ip_overrides` first, otherwise falls
+/// back to [`default_ws_ip_for_dc`] only for official `kws{dc}[-1].web.telegram.org`
+/// hosts (never pinning custom domain overrides to `149.154.167.220`).
+pub fn resolve_ws_target_ip(
+    dc: u8,
+    ws_host: &str,
+    ip_overrides: &[(u8, IpAddr)],
+) -> Option<IpAddr> {
+    if let Some((_, ip)) = ip_overrides.iter().find(|(id, _)| *id == dc) {
+        return Some(*ip);
+    }
+    if is_official_kws_host(ws_host, dc) {
+        default_ws_ip_for_dc(dc)
+    } else {
+        None
+    }
+}
+
 /// Returns the WebSocket hostname for `dc`, honoring user `overrides` if present.
 pub fn ws_host_for_dc(dc: u8, media: bool, overrides: &[(u8, String)]) -> String {
     if let Some((_, host)) = overrides.iter().find(|(id, _)| *id == dc) {
@@ -248,5 +289,47 @@ mod tests {
             ws_host_for_dc(1, true, &overrides),
             "kws1-1.web.telegram.org"
         );
+    }
+
+    #[test]
+    fn resolves_pinned_ws_target_ips_with_overrides() {
+        let pinned = IpAddr::V4(Ipv4Addr::new(149, 154, 167, 220));
+        let custom_ip: IpAddr = "198.51.100.42".parse().unwrap();
+
+        assert_eq!(default_ws_ip_for_dc(2), Some(pinned));
+        assert_eq!(default_ws_ip_for_dc(4), Some(pinned));
+        assert_eq!(default_ws_ip_for_dc(1), None);
+        assert_eq!(default_ws_ip_for_dc(3), None);
+        assert_eq!(default_ws_ip_for_dc(5), None);
+
+        assert_eq!(
+            resolve_ws_target_ip(2, "kws2.web.telegram.org", &[]),
+            Some(pinned)
+        );
+        assert_eq!(
+            resolve_ws_target_ip(4, "kws4-1.web.telegram.org", &[]),
+            Some(pinned)
+        );
+        assert_eq!(resolve_ws_target_ip(1, "kws1.web.telegram.org", &[]), None);
+        assert_eq!(resolve_ws_target_ip(3, "kws3.web.telegram.org", &[]), None);
+        assert_eq!(resolve_ws_ip_for_dc5_helper(), None);
+
+        // Custom --dc-ip override takes precedence over built-in defaults
+        let overrides = vec![(1, custom_ip), (2, custom_ip)];
+        assert_eq!(
+            resolve_ws_target_ip(1, "kws1.web.telegram.org", &overrides),
+            Some(custom_ip)
+        );
+        assert_eq!(
+            resolve_ws_target_ip(2, "kws2.web.telegram.org", &overrides),
+            Some(custom_ip)
+        );
+
+        // Custom hostname override must NOT receive 149.154.167.220
+        assert_eq!(resolve_ws_target_ip(2, "custom-dc2.example.com", &[]), None);
+    }
+
+    fn resolve_ws_ip_for_dc5_helper() -> Option<IpAddr> {
+        resolve_ws_target_ip(5, "kws5-1.web.telegram.org", &[])
     }
 }

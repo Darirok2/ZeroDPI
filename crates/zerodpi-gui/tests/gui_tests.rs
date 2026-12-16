@@ -138,6 +138,10 @@ async fn gui_security_routes_qr_and_bank_lock() {
     assert!(!html.contains("zdpi-token"));
     assert!(!html.contains("onclick="));
     assert!(!html.contains("<script>"));
+    assert!(!html.contains("type=\"password\""));
+    assert!(html.contains("Расширение для Chrome / Edge"));
+    assert!(html.contains("12×3"));
+    assert!(html.contains("24×8"));
 
     // /app.js serves external script with session cookie
     let (st_js, hdr_js, body_js) = send_http(
@@ -305,7 +309,7 @@ async fn gui_security_routes_qr_and_bank_lock() {
     .await;
     assert_eq!(st_bank, 400);
 
-    let (st_good, _, _) = send_http(
+    let (st_good, _, body_good) = send_http(
         addr,
         &format!(
             "POST /api/routes/add HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nX-ZeroDPI-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
@@ -315,6 +319,23 @@ async fn gui_security_routes_qr_and_bank_lock() {
     )
     .await;
     assert_eq!(st_good, 200);
+    let good_json: serde_json::Value = serde_json::from_slice(&body_good).unwrap();
+    let reload_err = good_json["reload_error"].as_str().unwrap_or("");
+    assert!(reload_err.contains("Служба ZeroDPI остановлена"));
+    assert!(!reload_err.contains("os error 2"));
+
+    // 4b. Offline /api/service/reload returns friendly 409 Russian error (never raw os error 2)
+    let (st_rel, _, body_rel) = send_http(
+        addr,
+        &format!(
+            "POST /api/service/reload HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nX-ZeroDPI-CSRF: {csrf}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert_eq!(st_rel, 409);
+    let rel_str = String::from_utf8_lossy(&body_rel);
+    assert!(rel_str.contains("Служба ZeroDPI сейчас не запущена"));
+    assert!(!rel_str.contains("os error 2"));
 
     // 5. Destructive rollback/uninstall actions require confirm=true
     for act in ["rollback", "uninstall"] {
@@ -411,6 +432,57 @@ async fn gui_security_routes_qr_and_bank_lock() {
     let stop_json: serde_json::Value = serde_json::from_slice(&body_stop_ok).unwrap();
     assert_eq!(stop_json["ok"], true);
     assert_eq!(stop_json["stopped"], false);
+
+    // 8. /api/tgws/status includes 5-element dc_stats, and /api/tgws/config validates + persists wss:// relay_url
+    let (st_tg, _, body_tg) = send_http(
+        addr,
+        &format!("GET /api/tgws/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_tg, 200);
+    let tg_json: serde_json::Value = serde_json::from_slice(&body_tg).unwrap();
+    assert_eq!(tg_json["dc_stats"].as_array().unwrap().len(), 5);
+
+    let bad_relay = serde_json::json!({ "relay_url": "https://not-wss.example.com" }).to_string();
+    let (st_bad_relay, _, _) = send_http(
+        addr,
+        &format!(
+            "POST /api/tgws/config HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nX-ZeroDPI-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            bad_relay.len(),
+            bad_relay
+        ),
+    )
+    .await;
+    assert_eq!(st_bad_relay, 400);
+
+    let good_relay =
+        serde_json::json!({ "relay_url": "wss://tg-relay.example.com/ws" }).to_string();
+    let (st_good_relay, _, body_good_relay) = send_http(
+        addr,
+        &format!(
+            "POST /api/tgws/config HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nX-ZeroDPI-CSRF: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            good_relay.len(),
+            good_relay
+        ),
+    )
+    .await;
+    assert_eq!(st_good_relay, 200);
+    let good_relay_json: serde_json::Value = serde_json::from_slice(&body_good_relay).unwrap();
+    assert_eq!(
+        good_relay_json["relay_url"].as_str(),
+        Some("wss://tg-relay.example.com/ws")
+    );
+
+    let (_, _, body_tg_after) = send_http(
+        addr,
+        &format!("GET /api/tgws/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+    )
+    .await;
+    let tg_after: serde_json::Value = serde_json::from_slice(&body_tg_after).unwrap();
+    assert_eq!(
+        tg_after["relay_url"].as_str(),
+        Some("wss://tg-relay.example.com/ws")
+    );
 
     let _ = tx.send(());
     let _ = fs::remove_dir_all(&tmp);

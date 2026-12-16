@@ -135,9 +135,13 @@ pub fn verify_windivert_integrity(dll_path: &Path) -> Result<PathBuf> {
 use crate::conntrack::ConntrackTable;
 #[cfg(windows)]
 use crate::desync::{
-    DesyncStats, LiveDesyncCounters, PacketAction, process_packet_with_process,
-    process_packet_with_reflex,
+    DesyncStats, LiveDesyncCounters, PacketAction, is_discord_ip_discovery, is_dtls_client_hello,
+    is_stun_packet, process_packet_with_process, process_packet_with_reflex,
 };
+#[cfg(windows)]
+use crate::genome::BranchKind;
+#[cfg(windows)]
+use crate::packet::ParsedPacket;
 #[cfg(any(windows, test))]
 use crate::packet::{IPPROTO_TCP, IPPROTO_UDP};
 #[cfg(windows)]
@@ -146,6 +150,8 @@ use crate::policy::{LocalPolicyCache, PolicyHotSwap};
 use crate::process_map::{ProcessRole, ProcessSocketMap};
 #[cfg(windows)]
 use crate::reflex::LiveReflexTable;
+#[cfg(windows)]
+use crate::trace::{PacketTraceInput, PacketTraceRing};
 
 pub const WINDIVERT_LAYER_NETWORK: u32 = 0;
 pub const WINDIVERT_LAYER_SOCKET: u32 = 3;
@@ -402,7 +408,7 @@ pub fn detect_physical_if_index() -> Option<u32> {
         }
         let dlen = (row.dwDescrLen as usize).min(row.bDescr.len());
         let descr = String::from_utf8_lossy(&row.bDescr[..dlen]);
-        if is_virtual_adapter_name(&descr) {
+        if is_virtual_adapter_name(&descr) || is_ndis_filter_subinterface(&descr) {
             continue;
         }
         if best_ok && row.dwIndex == best_idx {
@@ -419,6 +425,111 @@ pub fn detect_physical_if_index() -> Option<u32> {
 #[cfg(not(windows))]
 pub fn detect_physical_if_index() -> Option<u32> {
     None
+}
+
+/// Lists operational network adapters (`ifIdx`, type, virtual flag, and name) for diagnostics.
+fn is_ndis_filter_subinterface(descr: &str) -> bool {
+    let low = descr.to_ascii_lowercase();
+    [
+        "-wfp ",
+        "-qos packet scheduler",
+        "-native wifi filter driver",
+        "-virtual filtering platform",
+        "-hyper-v virtual switch extension filter",
+        "lightweight filter",
+        "wan miniport",
+        "network monitor",
+        "npcap",
+        "virtual wifi filter",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+#[cfg(windows)]
+pub fn list_network_adapters() -> Vec<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetBestInterface, GetIfTable, MIB_IFROW, MIB_IFTABLE,
+    };
+
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+    const IF_TYPE_IEEE80211: u32 = 71;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    const MIB_IF_OPER_STATUS_OPERATIONAL: i32 = 5;
+
+    let mut best_idx: u32 = 0;
+    let dest_ip = u32::from_ne_bytes([1, 1, 1, 1]);
+    let best_ok = unsafe { GetBestInterface(dest_ip, &mut best_idx) == 0 };
+
+    let mut size: u32 = 0;
+    unsafe {
+        GetIfTable(null_mut(), &mut size, 0);
+    }
+    if size < size_of::<MIB_IFTABLE>() as u32 {
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u8; size as usize];
+    let rc = unsafe { GetIfTable(buf.as_mut_ptr() as *mut MIB_IFTABLE, &mut size, 0) };
+    if rc != 0 {
+        return Vec::new();
+    }
+
+    let table = unsafe { &*(buf.as_ptr() as *const MIB_IFTABLE) };
+    let count = table.dwNumEntries as usize;
+    let rows_ptr = table.table.as_ptr();
+    let mut rows = Vec::new();
+
+    for i in 0..count {
+        let row: &MIB_IFROW = unsafe { &*rows_ptr.add(i) };
+        if row.dwOperStatus != MIB_IF_OPER_STATUS_OPERATIONAL {
+            continue;
+        }
+        let ty = match row.dwType {
+            IF_TYPE_ETHERNET_CSMACD => "eth",
+            IF_TYPE_IEEE80211 => "wifi",
+            IF_TYPE_PROP_VIRTUAL => "virt",
+            IF_TYPE_TUNNEL => "tun",
+            _ => continue,
+        };
+        let dlen = (row.dwDescrLen as usize).min(row.bDescr.len());
+        let raw_descr = String::from_utf8_lossy(&row.bDescr[..dlen]);
+        let clean_descr: String = raw_descr
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let is_best = best_ok && row.dwIndex == best_idx;
+        if is_ndis_filter_subinterface(&clean_descr) && !is_best {
+            continue;
+        }
+        let virt = is_virtual_adapter_name(&clean_descr);
+        let best = if is_best { " best=true" } else { "" };
+        rows.push((
+            !is_best,
+            virt,
+            row.dwIndex,
+            format!(
+                "ifIdx={} type={ty} virt={virt}{best} name=\"{clean_descr}\"",
+                row.dwIndex
+            ),
+        ));
+    }
+
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    rows.truncate(32);
+    rows.into_iter().map(|r| r.3).collect()
+}
+
+#[cfg(not(windows))]
+pub fn list_network_adapters() -> Vec<String> {
+    Vec::new()
 }
 
 /// Builds a strict kernel-level WinDivert filter:
@@ -473,9 +584,9 @@ pub fn build_safe_filter_with_process_mode(
 /// Builds a `WINDIVERT_LAYER_SOCKET` filter for tracking TCP/UDP socket ownership events.
 ///
 /// `WINDIVERT_LAYER_SOCKET` operates above interface routing, so `ifIdx` is not valid at this layer
-/// and `_if_idx` is accepted for call-site symmetry.
+/// and `_if_idx` is accepted for call-site symmetry. WinDivert 2.2 exposes `protocol` (not `socket.Protocol`).
 pub fn build_socket_tracker_filter(_if_idx: Option<u32>) -> String {
-    "!loopback and (socket.Protocol == 6 or socket.Protocol == 17)".to_string()
+    "!loopback and (protocol == 6 or protocol == 17)".to_string()
 }
 
 #[cfg(windows)]
@@ -520,6 +631,39 @@ type FnWinDivertHelperCompileFilter = unsafe extern "system" fn(
 #[cfg(windows)]
 type FnWinDivertHelperEvalFilter =
     unsafe extern "system" fn(*const c_char, *const c_void, u32, *const WinDivertAddress) -> i32;
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct WinDivertOpenError {
+    pub label: &'static str,
+    pub raw_code: Option<i32>,
+    pub message: String,
+}
+
+#[cfg(windows)]
+impl WinDivertOpenError {
+    pub fn new(label: &'static str, err: &std::io::Error) -> Self {
+        Self {
+            label,
+            raw_code: err.raw_os_error(),
+            message: err.to_string(),
+        }
+    }
+
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.raw_code
+    }
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for WinDivertOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed: {}", self.label, self.message)
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for WinDivertOpenError {}
 
 #[cfg(windows)]
 pub struct WinDivertApi {
@@ -662,7 +806,7 @@ impl WinDivertApi {
             unsafe { (self.open)(c_filter.as_ptr(), WINDIVERT_LAYER_NETWORK, priority, 0) };
         if handle == -1 {
             let err = std::io::Error::last_os_error();
-            bail!("WinDivertOpen failed: {err}");
+            return Err(WinDivertOpenError::new("WinDivertOpen", &err).into());
         }
         unsafe {
             let _ = (self.set_param)(handle, WINDIVERT_PARAM_QUEUE_LENGTH, 4096);
@@ -685,7 +829,7 @@ impl WinDivertApi {
         };
         if handle == -1 {
             let err = std::io::Error::last_os_error();
-            bail!("WinDivertOpen(SOCKET) failed: {err}");
+            return Err(WinDivertOpenError::new("WinDivertOpen(SOCKET)", &err).into());
         }
         unsafe {
             let _ = (self.set_param)(handle, WINDIVERT_PARAM_QUEUE_LENGTH, 4096);
@@ -742,6 +886,30 @@ impl WinDivertApi {
         reflex: Option<&Arc<RwLock<LiveReflexTable>>>,
         live_stats: Option<&Arc<LiveDesyncCounters>>,
     ) -> Result<DesyncStats> {
+        self.run_loop_with_trace(
+            handle,
+            stop,
+            hot_swap,
+            process_map,
+            reflex,
+            live_stats,
+            None,
+        )
+    }
+
+    /// Runs the batched WinDivert packet loop with optional per-process classification,
+    /// shared `LiveReflexTable` context, lock-free `LiveDesyncCounters`, and optional live packet tracing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_loop_with_trace(
+        &self,
+        handle: isize,
+        stop: &AtomicBool,
+        hot_swap: &PolicyHotSwap,
+        process_map: Option<&Arc<ProcessSocketMap>>,
+        reflex: Option<&Arc<RwLock<LiveReflexTable>>>,
+        live_stats: Option<&Arc<LiveDesyncCounters>>,
+        trace: Option<&Arc<PacketTraceRing>>,
+    ) -> Result<DesyncStats> {
         const ERROR_NO_DATA: i32 = 232;
         const ERROR_OPERATION_ABORTED: i32 = 995;
         const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
@@ -754,6 +922,7 @@ impl WinDivertApi {
         let mut cache = LocalPolicyCache::new(hot_swap);
         let started = Instant::now();
         let mut last_prune_ms: u64 = 0;
+        let mut last_udp_reseed_ms: u64 = 0;
         let mut consecutive_transient = 0u32;
 
         let mut pass_buf = Vec::with_capacity(RECV_BUF_BYTES);
@@ -823,6 +992,7 @@ impl WinDivertApi {
             let total_bytes = read_len as usize;
             pass_buf.clear();
             pass_addrs.clear();
+            let tracing = trace.is_some_and(|t| t.is_enabled());
 
             for (addr_idx, &raw_addr) in addrs.iter().take(pkt_count).enumerate() {
                 if offset >= total_bytes {
@@ -849,16 +1019,74 @@ impl WinDivertApi {
 
                 let mut addr = raw_addr;
                 let is_outbound = addr.is_outbound();
+                let mut exe_name: Option<String> = None;
+                let mut reseed_attempted = false;
+                let mut reseed_hit = false;
                 let process_role: Option<ProcessRole> = if is_outbound
                     && let Some(pmap) = process_map
                     && let Some((proto, is_ipv6, src_addr, src_port)) =
                         extract_outbound_endpoint(pkt)
                 {
-                    pmap.classify_outbound(proto, is_ipv6, src_addr, src_port)
+                    let mut role = if tracing {
+                        match pmap.classify_outbound_with_exe(proto, is_ipv6, src_addr, src_port) {
+                            Some((r, exe)) => {
+                                exe_name = Some(exe);
+                                Some(r)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        pmap.classify_outbound(proto, is_ipv6, src_addr, src_port)
+                    };
+                    let needs_udp_reseed = role.is_none()
+                        || (role == Some(ProcessRole::Neutral)
+                            && pmap.is_outbound_kernel_owned(proto, is_ipv6, src_addr, src_port));
+                    if needs_udp_reseed
+                        && proto == IPPROTO_UDP
+                        && policy.process_policy.discord_wide_udp
+                        && policy.branches.contains_key(&BranchKind::UdpDiscordVoice)
+                        && now_ms.saturating_sub(last_udp_reseed_ms) >= 500
+                        && let Some(parsed) = ParsedPacket::parse(pkt)
+                        && parsed.dst_port >= 1024
+                        && !(19294..=19344).contains(&parsed.dst_port)
+                        && !(50000..=50100).contains(&parsed.dst_port)
+                        && !RIOT_GAME_UDP_PORTS
+                            .iter()
+                            .any(|&(lo, hi)| (lo..=hi).contains(&parsed.dst_port))
+                        && !matches!(parsed.dst_port, 1900 | 5353)
+                    {
+                        let pl = parsed.payload(pkt);
+                        if is_discord_ip_discovery(pl)
+                            || is_stun_packet(pl)
+                            || is_dtls_client_hello(pl)
+                        {
+                            last_udp_reseed_ms = now_ms;
+                            reseed_attempted = true;
+                            let _ = pmap.seed_from_os_tables();
+                            role = if tracing {
+                                match pmap
+                                    .classify_outbound_with_exe(proto, is_ipv6, src_addr, src_port)
+                                {
+                                    Some((r, exe)) => {
+                                        exe_name = Some(exe);
+                                        Some(r)
+                                    }
+                                    None => None,
+                                }
+                            } else {
+                                pmap.classify_outbound(proto, is_ipv6, src_addr, src_port)
+                            };
+                            reseed_hit = role.is_some()
+                                && !pmap
+                                    .is_outbound_kernel_owned(proto, is_ipv6, src_addr, src_port);
+                        }
+                    }
+                    role
                 } else {
                     None
                 };
 
+                let pre_stats = if tracing { Some(stats.clone()) } else { None };
                 let action = if let Some(shared_reflex) = reflex {
                     let mut guard = shared_reflex.write().unwrap_or_else(|p| p.into_inner());
                     process_packet_with_reflex(
@@ -883,7 +1111,8 @@ impl WinDivertApi {
                     )
                 };
 
-                match action {
+                let mut send_err_code: Option<i32> = None;
+                match &action {
                     PacketAction::Pass => {
                         pass_buf.extend_from_slice(pkt);
                         pass_addrs.push(addr);
@@ -894,15 +1123,21 @@ impl WinDivertApi {
                         if !pass_addrs.is_empty() {
                             if !self.send_batch(handle, &pass_buf, &pass_addrs) {
                                 stats.send_errors += 1;
+                                if send_err_code.is_none() {
+                                    send_err_code = std::io::Error::last_os_error().raw_os_error();
+                                }
                             }
                             pass_buf.clear();
                             pass_addrs.clear();
                         }
                         addr.clear_checksum_flags();
                         let mut any_send_failed = false;
-                        for cp in &crafted {
+                        for cp in crafted {
                             if !self.send_batch(handle, cp, std::slice::from_ref(&addr)) {
                                 any_send_failed = true;
+                                if send_err_code.is_none() {
+                                    send_err_code = std::io::Error::last_os_error().raw_os_error();
+                                }
                                 break;
                             }
                         }
@@ -912,6 +1147,24 @@ impl WinDivertApi {
                             let _ = self.send_batch(handle, pkt, std::slice::from_ref(&raw_addr));
                         }
                     }
+                }
+                if let Some(t) = trace
+                    && let Some(ref pre) = pre_stats
+                {
+                    t.record_packet(&PacketTraceInput {
+                        raw: pkt,
+                        is_outbound,
+                        if_idx: addr.if_idx(),
+                        process_role,
+                        exe_name: exe_name.as_deref(),
+                        action: &action,
+                        pre_stats: pre,
+                        post_stats: &stats,
+                        send_err: send_err_code,
+                        reseed_attempted,
+                        reseed_hit,
+                        policy,
+                    });
                 }
             }
 
@@ -1305,9 +1558,38 @@ mod tests {
 
         let sock_f = build_socket_tracker_filter(Some(12));
         assert!(sock_f.contains("!loopback"));
-        assert!(sock_f.contains("socket.Protocol == 6"));
-        assert!(sock_f.contains("socket.Protocol == 17"));
+        assert!(sock_f.contains("protocol == 6"));
+        assert!(sock_f.contains("protocol == 17"));
+        assert!(!sock_f.contains("socket."));
         assert!(!sock_f.contains("ifIdx"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_socket_tracker_filter_compiles_with_real_windivert_if_present() {
+        let mut candidates = vec![
+            PathBuf::from(r"C:\Fix1\zapret-discord-youtube-1.10.2\bin\WinDivert.dll"),
+            PathBuf::from(r"bin\WinDivert.dll"),
+        ];
+        if let Ok(pf) = std::env::var("ProgramFiles")
+            && !pf.trim().is_empty()
+        {
+            candidates.push(
+                PathBuf::from(pf.trim())
+                    .join("ZeroDPI")
+                    .join("bin")
+                    .join("WinDivert.dll"),
+            );
+        }
+        let Some(dll) = candidates.into_iter().find(|p| p.is_file()) else {
+            return;
+        };
+        let Ok(api) = WinDivertApi::load(&dll) else {
+            return;
+        };
+        let sock_f = build_socket_tracker_filter(None);
+        api.compile_filter_dry_run_layer(&sock_f, WINDIVERT_LAYER_SOCKET)
+            .expect("WINDIVERT_LAYER_SOCKET filter must compile cleanly against WinDivert.dll");
     }
 
     #[test]
@@ -1420,5 +1702,41 @@ mod tests {
         icmp_v6[4..6].copy_from_slice(&16u16.to_be_bytes());
         icmp_v6[6] = 58;
         assert_eq!(extract_outbound_endpoint(&icmp_v6), None);
+    }
+
+    #[test]
+    fn test_ndis_filter_subinterface_detection() {
+        assert!(is_ndis_filter_subinterface(
+            "Intel(R) Wi-Fi 7 BE200 320MHz-WFP Native MAC Layer LightWeight Filter-0000"
+        ));
+        assert!(is_ndis_filter_subinterface(
+            "Famatech Radmin VPN Ethernet Adapter-QoS Packet Scheduler-0000"
+        ));
+        assert!(is_ndis_filter_subinterface(
+            "Hyper-V Virtual Ethernet Adapter-WFP 802.3 MAC Layer LightWeight Filter-0000"
+        ));
+        assert!(is_ndis_filter_subinterface("WAN Miniport (IP)"));
+        assert!(is_ndis_filter_subinterface(
+            "WAN Miniport (IP)-WFP Native MAC Layer LightWeight Filter-0000"
+        ));
+        assert!(is_ndis_filter_subinterface(
+            "Microsoft Wi-Fi Direct Virtual Adapter-Native WiFi Filter Driver-0000"
+        ));
+        assert!(is_ndis_filter_subinterface(
+            "Realtek 8821CE Wireless LAN 802.11ac PCI-E NIC-Npcap Packet Driver (NPCAP)-0000"
+        ));
+        assert!(is_ndis_filter_subinterface(
+            "Realtek 8821CE Wireless LAN 802.11ac PCI-E NIC-Virtual WiFi Filter Driver-0000"
+        ));
+
+        assert!(!is_ndis_filter_subinterface(
+            "Intel(R) Wi-Fi 7 BE200 320MHz"
+        ));
+        assert!(!is_ndis_filter_subinterface(
+            "Famatech Radmin VPN Ethernet Adapter"
+        ));
+        assert!(!is_ndis_filter_subinterface(
+            "Hyper-V Virtual Ethernet Adapter"
+        ));
     }
 }

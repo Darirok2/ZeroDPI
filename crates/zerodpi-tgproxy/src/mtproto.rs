@@ -15,7 +15,7 @@ use crate::ws_client::{
 /// Default loopback MTProto `dd`-prefixed padded-intermediate secret (`0xdd` + `"zerodpitgwsproxy"`).
 pub const DEFAULT_LOCAL_MTPROTO_SECRET_HEX: &str = "dd7a65726f6470697467777370726f7879";
 
-const CLIENT_BUF_BYTES: usize = 16 * 1024;
+const CLIENT_BUF_BYTES: usize = 64 * 1024;
 const MAX_FRAG_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 #[rustfmt::skip]
@@ -180,6 +180,7 @@ pub struct ClientMtprotoState {
     pub raw_dc: i16,
     pub dc: u8,
     pub is_media: bool,
+    pub is_test: bool,
 }
 
 /// Parses an MTProto hex secret (`32` hex plain, or `dd`/`ee` prefixed).
@@ -281,6 +282,7 @@ pub fn handshake_client_mtproto(
     }
 
     let raw_dc = i16::from_le_bytes([decrypted[60], decrypted[61]]);
+    let is_test = raw_dc.unsigned_abs() >= 10000;
     let abs_dc = raw_dc.unsigned_abs() % 10000;
     let dc = if (1..=5).contains(&abs_dc) {
         abs_dc as u8
@@ -288,15 +290,62 @@ pub fn handshake_client_mtproto(
         2
     };
     let is_media = raw_dc < 0;
+    let effective_raw_dc = if raw_dc == 0 {
+        2
+    } else if abs_dc == 203 {
+        if raw_dc < 0 { -2 } else { 2 }
+    } else {
+        raw_dc
+    };
 
     Ok(ClientMtprotoState {
         dec,
         enc,
         protocol_tag: tag,
-        raw_dc,
+        raw_dc: effective_raw_dc,
         dc,
         is_media,
+        is_test,
     })
+}
+
+/// Inspects a plain (no-secret) 64-byte Telegram Obfuscated2 handshake header,
+/// extracting `(dc, is_media, is_test, raw_dc)` for SOCKS5 media/DC routing.
+pub fn inspect_plain_obfuscated2(init: &[u8; 64]) -> Option<(u8, bool, bool, i16)> {
+    if is_forbidden_obf2_prefix(init) {
+        return None;
+    }
+
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&init[8..40]);
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&init[40..56]);
+
+    let mut dec = Aes256Ctr::new(key, iv);
+    let mut decrypted = *init;
+    dec.apply_keystream(&mut decrypted);
+
+    let tag: [u8; 4] = decrypted[56..60].try_into().ok()?;
+    if !matches!(
+        tag,
+        [0xef, 0xef, 0xef, 0xef] | [0xee, 0xee, 0xee, 0xee] | [0xdd, 0xdd, 0xdd, 0xdd]
+    ) {
+        return None;
+    }
+
+    let raw_dc = i16::from_le_bytes([decrypted[60], decrypted[61]]);
+    let is_media = raw_dc < 0;
+    let is_test = raw_dc.unsigned_abs() >= 10000;
+    let abs_dc = raw_dc.unsigned_abs() % 10000;
+    let dc = if (1..=5).contains(&abs_dc) {
+        abs_dc as u8
+    } else if abs_dc == 203 {
+        2
+    } else {
+        0
+    };
+
+    Some((dc, is_media, is_test, raw_dc))
 }
 
 fn is_forbidden_obf2_prefix(init: &[u8; 64]) -> bool {
@@ -603,7 +652,33 @@ mod tests {
         let parsed = handshake_client_mtproto(&client_init, &secret).expect("valid handshake");
         assert_eq!(parsed.dc, 4);
         assert!(parsed.is_media);
+        assert!(!parsed.is_test);
         assert_eq!(parsed.protocol_tag, [0xdd; 4]);
+    }
+
+    #[test]
+    fn inspect_plain_obfuscated2_extracts_media_test_and_rejects_http_tls() {
+        let mut init = [0x21u8; 64];
+        init[0] = 0x15;
+        init[4] = 0x44;
+        init[56..60].copy_from_slice(&[0xee; 4]);
+        init[60..62].copy_from_slice(&(-4i16).to_le_bytes());
+        init[62..64].copy_from_slice(&[0, 0]);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&init[8..40]);
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&init[40..56]);
+        let mut enc = Aes256Ctr::new(key, iv);
+        let mut copy = init;
+        enc.apply_keystream(&mut copy);
+        init[56..64].copy_from_slice(&copy[56..64]);
+
+        assert_eq!(inspect_plain_obfuscated2(&init), Some((4, true, false, -4)));
+
+        // Reject HTTP/TLS prefixes
+        let mut http_init = [0u8; 64];
+        http_init[..4].copy_from_slice(b"POST");
+        assert_eq!(inspect_plain_obfuscated2(&http_init), None);
     }
 
     #[tokio::test]

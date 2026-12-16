@@ -21,6 +21,7 @@ pub mod policy;
 pub mod process_map;
 pub mod reflex;
 pub mod seed;
+pub mod trace;
 pub mod windivert;
 
 pub use conntrack::ConntrackTable;
@@ -45,3 +46,4 @@ pub use reflex::{
     LiveReflexTable, ReflexEntry, ReflexPromotionOutcome, ReflexReason, is_hard_protected_domain,
 };
 pub use seed::{SeedLibrary, builtin_fallback_seeds, import_zapret_seeds};
+pub use trace::{PacketTraceInput, PacketTraceRing, TraceStatusSnapshot};

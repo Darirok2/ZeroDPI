@@ -1093,6 +1093,179 @@ fn test_cooperative_coevolution_assembles_superior_super_genome() {
 }
 
 #[test]
+fn test_cooperative_coevolution_retains_discord_voice_when_stun_probe_fails() {
+    use zerodpi_core::store::RankedStrategy;
+    use zerodpi_core::{
+        ProbeVerdict, TargetSpec, assemble_cooperative_super_genome, score_branch_on_report,
+    };
+    use zerodpi_engine::{FoolingMode, SplitPos};
+
+    let mut targets_vec = vec![
+        TargetSpec {
+            name: "Google".into(),
+            host: "www.youtube.com".into(),
+            port: 443,
+            path: "/".into(),
+            weight: 1.0,
+            tls12: false,
+            tls13: true,
+            http2: true,
+            bulk_64kb: true,
+            quic: false,
+            discord_udp: false,
+        },
+        TargetSpec {
+            name: "Cloudflare".into(),
+            host: "cloudflare.com".into(),
+            port: 443,
+            path: "/".into(),
+            weight: 1.0,
+            tls12: false,
+            tls13: true,
+            http2: true,
+            bulk_64kb: true,
+            quic: false,
+            discord_udp: false,
+        },
+    ];
+    targets_vec.push(TargetSpec {
+        name: "Voice STUN".into(),
+        host: "stun.l.google.com".into(),
+        port: 19302,
+        path: "/".into(),
+        weight: 1.0,
+        tls12: false,
+        tls13: false,
+        http2: false,
+        bulk_64kb: false,
+        quic: false,
+        discord_udp: true,
+    });
+
+    let strong_google = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Fake, DesyncAction::Multisplit],
+        fooling: vec![FoolingMode::BadSeq],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 1,
+        badseq_increment: Some(1000),
+        ..Default::default()
+    };
+    let weak_google = BranchPolicy {
+        branch: BranchKind::TcpGoogle,
+        enabled: true,
+        actions: vec![DesyncAction::Multisplit],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 1,
+        ..Default::default()
+    };
+    let strong_cf = BranchPolicy {
+        branch: BranchKind::TcpCloudflare,
+        enabled: true,
+        actions: vec![
+            DesyncAction::Fake,
+            DesyncAction::Multisplit,
+            DesyncAction::InboundRstShield,
+        ],
+        fooling: vec![FoolingMode::BadSeq],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 1,
+        badseq_increment: Some(1000),
+        ..Default::default()
+    };
+    let weak_cf = BranchPolicy {
+        branch: BranchKind::TcpCloudflare,
+        enabled: true,
+        actions: vec![DesyncAction::Multisplit],
+        split_pos: vec![SplitPos::Abs(1)],
+        repeats: 1,
+        ..Default::default()
+    };
+    let voice_branch = BranchPolicy {
+        branch: BranchKind::UdpDiscordVoice,
+        enabled: true,
+        actions: vec![DesyncAction::Fake],
+        repeats: 5,
+        ..Default::default()
+    };
+
+    let parent_a = StrategyGenome {
+        id: "parent-a-voice".into(),
+        name: "Parent A Voice".into(),
+        branches: vec![strong_google, weak_cf, voice_branch.clone()],
+    };
+    let parent_b = StrategyGenome {
+        id: "parent-b-voice".into(),
+        name: "Parent B Voice".into(),
+        branches: vec![weak_google, strong_cf, voice_branch],
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_cfg = AppConfig {
+        zapret_dir: dir.path().join("no_zapret_dir"),
+        ..Default::default()
+    };
+    let mut eval = DryRunEvaluator::new(app_cfg);
+    let mut rep_a = eval.evaluate(&parent_a, &targets_vec);
+    let mut rep_b = eval.evaluate(&parent_b, &targets_vec);
+
+    // Force Voice STUN probe failure so score_branch_on_report(UdpDiscordVoice) == 0.0
+    for rep in [&mut rep_a, &mut rep_b] {
+        for dom in &mut rep.domains {
+            if dom.host.contains("stun.l.google.com") {
+                dom.status = DomainStatus::NeedsTunnel;
+                dom.domain_score = 0.0;
+                for p in &mut dom.probes {
+                    p.verdict = ProbeVerdict::NeedsTunnel;
+                    p.successes = 0;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        score_branch_on_report(
+            BranchKind::UdpDiscordVoice,
+            parent_a.branches.get(2),
+            &rep_a
+        ),
+        0.0
+    );
+
+    let ranked_a = RankedStrategy {
+        genome_hash: parent_a.canonical_hash(),
+        genome: parent_a.clone(),
+        isp_key: "voice-fallback-test".into(),
+        fitness: rep_a.fitness,
+        success_ratio: rep_a.raw_success_ratio,
+        complexity: parent_a.complexity_score(),
+        evaluated_at_unix: 1000,
+        report: rep_a,
+    };
+    let ranked_b = RankedStrategy {
+        genome_hash: parent_b.canonical_hash(),
+        genome: parent_b.clone(),
+        isp_key: "voice-fallback-test".into(),
+        fitness: rep_b.fitness,
+        success_ratio: rep_b.raw_success_ratio,
+        complexity: parent_b.complexity_score(),
+        evaluated_at_unix: 1000,
+        report: rep_b,
+    };
+
+    let super_genome = assemble_cooperative_super_genome(&[ranked_a, ranked_b], None)
+        .expect("super-genome assembled");
+    let retained = super_genome
+        .branches
+        .iter()
+        .find(|b| b.branch == BranchKind::UdpDiscordVoice && b.enabled);
+    assert!(
+        retained.is_some(),
+        "expected UdpDiscordVoice branch to be retained even when STUN probe fails"
+    );
+}
+
+#[test]
 fn test_nsga2_pareto_front_and_profile_selection() {
     use zerodpi_core::store::{EvalSource, RankedStrategy};
     use zerodpi_core::{

@@ -1241,7 +1241,7 @@ async fn handle_tgproxy_submenu(audit: &AuditLogger) -> Result<()> {
     loop {
         println!("\n[T] Telegram WS-Proxy (встроенный чистый Rust SOCKS5 -> WebSocket)");
         println!("  [1] Проверить доступность Telegram WS DC1–DC5");
-        println!("  [2] Запустить локальный прокси на 127.0.0.1:1080");
+        println!("  [2] Запустить локальный прокси на 127.0.0.1:14443");
         println!("  [3] Запустить с кастомным портом / --relay (wss://...)");
         println!("  [0] Назад");
         let sub = prompt_line("Выбор [0-3]: ")?;
@@ -1253,12 +1253,12 @@ async fn handle_tgproxy_submenu(audit: &AuditLogger) -> Result<()> {
                 print_dc_probe_table(&res);
             }
             "2" => {
-                start_interactive_tg_proxy("127.0.0.1:1080", None, audit).await?;
+                start_interactive_tg_proxy("127.0.0.1:14443", None, audit).await?;
             }
             "3" => {
-                let addr_in = prompt_line("Адрес SOCKS5 [Enter=127.0.0.1:1080]: ")?;
+                let addr_in = prompt_line("Адрес SOCKS5 [Enter=127.0.0.1:14443]: ")?;
                 let bind_str = if addr_in.trim().is_empty() {
-                    "127.0.0.1:1080"
+                    "127.0.0.1:14443"
                 } else {
                     addr_in.trim()
                 };
@@ -1570,7 +1570,7 @@ async fn handle_tools_submenu(app_cfg: &AppConfig, audit: &AuditLogger) -> Resul
                     "Локальный upstream SOCKS5/HTTP для VPN-полосы (напр. 127.0.0.1:10808, Enter=нет): ",
                 )?;
                 let tg_in =
-                    prompt_line("Локальный TG WS-Proxy (напр. 127.0.0.1:1080, Enter=нет): ")?;
+                    prompt_line("Локальный TG WS-Proxy (напр. 127.0.0.1:14443, Enter=нет): ")?;
                 let sb_in = prompt_line(
                     "Экспортировать sing-box JSON в файл вместо запуска (путь, Enter=запустить прокси): ",
                 )?;
@@ -1748,7 +1748,7 @@ pub fn format_pro_cheatsheet() -> &'static str {
     "=== ZeroDPI PRO CLI Режим ===\n\
      zerodpi scan [--iface system|direct] [--repeats 3] [--json] [--no-hub-report]\n\
      zerodpi fingerprint [--timeout-ms 5000] [--json]\n\
-     zerodpi tg-proxy [--listen 127.0.0.1:1080] [--relay wss://...] [--check-dcs] [--no-split] [--json]\n\
+     zerodpi tg-proxy [--listen 127.0.0.1:14443] [--relay wss://...] [--check-dcs] [--no-split] [--json]\n\
      zerodpi dns-proxy [--listen 127.0.0.1:5353] [--upstream cloudflare-doh,google-doh] [--allow-type65] [--flush-cache]\n\
      zerodpi relay [--listen 127.0.0.1:1088] [--relay-url wss://...] [--fallback-url wss://...] [--lan]\n\
      zerodpi router [--listen 127.0.0.1:1090] [--vpn-uri ...] [--upstream-socks ...] [--tg-proxy ...]\n\

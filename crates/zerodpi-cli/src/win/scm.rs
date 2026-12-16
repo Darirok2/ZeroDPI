@@ -30,8 +30,11 @@ use windows_sys::Win32::System::Services::{
 pub const ZERODPI_SERVICE_NAME: &str = "ZeroDPI";
 pub const ZERODPI_DISPLAY_NAME: &str = "ZeroDPI Packet Engine";
 pub const ZAPRET_SERVICE_NAME: &str = "zapret";
+pub const WINDIVERT_SERVICE_NAME: &str = "WinDivert";
+pub const BFE_SERVICE_NAME: &str = "BFE";
 pub const START_TYPE_AUTO: u32 = 2;
 pub const START_TYPE_MANUAL: u32 = 3;
+pub const START_TYPE_DISABLED: u32 = 4;
 const ACCESS_DELETE: u32 = 0x0001_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -787,6 +790,207 @@ impl Drop for ServiceRestoreGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverServiceState {
+    pub start_type: u32,
+    pub delete_pending: bool,
+    pub running: bool,
+    pub image_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WinDivertRecoveryOutcome {
+    NotNeeded,
+    Reenabled,
+    StoppedAndCleared,
+    MarkedForDeletePending,
+    BfeDisabled,
+    Failed(String),
+}
+
+pub fn normalize_driver_image_path(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let without_nt = trimmed.strip_prefix(r"\??\").unwrap_or(trimmed);
+    let lower = without_nt.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix(r"\systemroot\") {
+        let orig_rest = &without_nt[r"\systemroot\".len()..];
+        let _ = rest;
+        let sys_root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        return std::path::PathBuf::from(sys_root).join(orig_rest);
+    }
+    std::path::PathBuf::from(without_nt)
+}
+
+pub fn read_service_delete_flag(service_name: &str) -> bool {
+    let subkey = format!("SYSTEM\\CurrentControlSet\\Services\\{service_name}");
+    let wide_subkey = to_wide(&subkey);
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return false;
+    }
+    let _guard = RegKeyGuard(hkey);
+    reg_query_dword(hkey, "DeleteFlag").is_ok_and(|v| v != 0)
+}
+
+pub fn read_driver_service_state(service_name: &str) -> Option<DriverServiceState> {
+    let snap = read_service_registry_snapshot(service_name).ok()?;
+    Some(DriverServiceState {
+        start_type: snap.start_type,
+        delete_pending: read_service_delete_flag(service_name),
+        running: snap.was_running,
+        image_path: snap.image_path,
+    })
+}
+
+fn wait_for_service_absent(service_name: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !service_exists(service_name) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+pub fn try_recover_windivert_service(
+    raw_os_error: Option<i32>,
+    wait_timeout: Duration,
+) -> WinDivertRecoveryOutcome {
+    if read_driver_service_state(BFE_SERVICE_NAME)
+        .is_some_and(|s| s.start_type == START_TYPE_DISABLED)
+    {
+        return WinDivertRecoveryOutcome::BfeDisabled;
+    }
+
+    let exists = service_exists(WINDIVERT_SERVICE_NAME);
+    let state = read_driver_service_state(WINDIVERT_SERVICE_NAME);
+    if !exists && state.is_none() {
+        return WinDivertRecoveryOutcome::NotNeeded;
+    }
+
+    let delete_pending = state.as_ref().is_some_and(|s| s.delete_pending)
+        || read_service_delete_flag(WINDIVERT_SERVICE_NAME);
+    if delete_pending || raw_os_error == Some(1072) {
+        let _ = stop_service(WINDIVERT_SERVICE_NAME, Duration::from_secs(4));
+        return if wait_for_service_absent(WINDIVERT_SERVICE_NAME, wait_timeout) {
+            WinDivertRecoveryOutcome::StoppedAndCleared
+        } else {
+            WinDivertRecoveryOutcome::MarkedForDeletePending
+        };
+    }
+
+    if let Some(ref st) = state
+        && !st.running
+        && !st.image_path.trim().is_empty()
+        && !normalize_driver_image_path(&st.image_path).is_file()
+        && matches!(raw_os_error, Some(2 | 3 | 1058))
+    {
+        let _ = delete_service(WINDIVERT_SERVICE_NAME);
+        return if wait_for_service_absent(WINDIVERT_SERVICE_NAME, wait_timeout) {
+            WinDivertRecoveryOutcome::StoppedAndCleared
+        } else {
+            WinDivertRecoveryOutcome::MarkedForDeletePending
+        };
+    }
+
+    if state
+        .as_ref()
+        .is_some_and(|s| s.start_type == START_TYPE_DISABLED)
+        || raw_os_error == Some(1058)
+    {
+        return match set_service_start_type(WINDIVERT_SERVICE_NAME, START_TYPE_MANUAL) {
+            Ok(()) => WinDivertRecoveryOutcome::Reenabled,
+            Err(err) => {
+                if err.to_string().contains("1072")
+                    || read_service_delete_flag(WINDIVERT_SERVICE_NAME)
+                {
+                    let _ = stop_service(WINDIVERT_SERVICE_NAME, Duration::from_secs(4));
+                    if wait_for_service_absent(WINDIVERT_SERVICE_NAME, wait_timeout) {
+                        WinDivertRecoveryOutcome::StoppedAndCleared
+                    } else {
+                        WinDivertRecoveryOutcome::MarkedForDeletePending
+                    }
+                } else {
+                    WinDivertRecoveryOutcome::Failed(format!("{err:#}"))
+                }
+            }
+        };
+    }
+
+    if matches!(raw_os_error, Some(2 | 3)) {
+        let _ = delete_service(WINDIVERT_SERVICE_NAME);
+        return if wait_for_service_absent(WINDIVERT_SERVICE_NAME, wait_timeout) {
+            WinDivertRecoveryOutcome::StoppedAndCleared
+        } else {
+            WinDivertRecoveryOutcome::MarkedForDeletePending
+        };
+    }
+
+    WinDivertRecoveryOutcome::NotNeeded
+}
+
+pub fn format_windivert_open_error(
+    raw_code: Option<i32>,
+    base_err: &str,
+    outcome: &WinDivertRecoveryOutcome,
+    conflicts: &[String],
+) -> String {
+    if !conflicts.is_empty() && matches!(raw_code, Some(5 | 1058 | 1072)) {
+        return format!(
+            "Драйвер WinDivert занят конфликтующим процессом ({}). Остановите его и повторите. ({base_err})",
+            conflicts.join(", ")
+        );
+    }
+    match outcome {
+        WinDivertRecoveryOutcome::BfeDisabled => {
+            format!(
+                "Отключена системная служба Windows BFE (Базовая служба фильтрации), от которой зависит WinDivert. Включите её в services.msc или от администратора: sc config BFE start= auto & net start BFE. ({base_err})"
+            )
+        }
+        WinDivertRecoveryOutcome::MarkedForDeletePending => {
+            format!(
+                "Драйвер WinDivert помечен Windows на удаление (DeleteFlag=1) и ещё удерживается системой. Закройте services.msc, другие копии ZeroDPI или Zapret (winws.exe), либо перезагрузите ПК и повторите. ({base_err})"
+            )
+        }
+        WinDivertRecoveryOutcome::Failed(reason) if raw_code == Some(1058) => {
+            format!(
+                "Служба драйвера WinDivert отключена (os error 1058), автоисправление не удалось ({reason}). Выполните в cmd от администратора: sc config WinDivert start= demand & sc stop WinDivert & sc delete WinDivert (или перезагрузите ПК). ({base_err})"
+            )
+        }
+        _ if raw_code == Some(1058) => {
+            format!(
+                "Служба драйвера WinDivert отключена (os error 1058). Выполните в cmd от администратора: sc config WinDivert start= demand & sc stop WinDivert & sc delete WinDivert (или перезагрузите ПК). ({base_err})"
+            )
+        }
+        _ if raw_code == Some(5) => {
+            format!(
+                "Недостаточно прав для запуска драйвера WinDivert (os error 5) — запустите ZeroDPI от имени администратора. ({base_err})"
+            )
+        }
+        _ if raw_code == Some(577) => {
+            format!(
+                "Windows заблокировала загрузку драйвера WinDivert (os error 577) — проверьте настройки изоляции ядра и антивируса. ({base_err})"
+            )
+        }
+        _ => base_err.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1078,94 @@ mod tests {
                 "expected non-empty zapret ImagePath bypassing sc qc 1734"
             );
         }
+    }
+
+    #[test]
+    fn test_normalize_driver_image_path() {
+        assert_eq!(
+            normalize_driver_image_path(r"\??\C:\Fix1\WinDivert64.sys"),
+            std::path::PathBuf::from(r"C:\Fix1\WinDivert64.sys")
+        );
+        assert_eq!(
+            normalize_driver_image_path(r#" "\??\D:\Apps\ZeroDPI\bin\WinDivert64.sys" "#),
+            std::path::PathBuf::from(r"D:\Apps\ZeroDPI\bin\WinDivert64.sys")
+        );
+        let sys_root = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        assert_eq!(
+            normalize_driver_image_path(r"\SystemRoot\System32\drivers\WinDivert64.sys"),
+            std::path::PathBuf::from(sys_root).join(r"System32\drivers\WinDivert64.sys")
+        );
+    }
+
+    #[test]
+    fn test_format_windivert_open_error_messages() {
+        let base = "WinDivertOpen failed: error 1058";
+        let conflict_msg = format_windivert_open_error(
+            Some(1058),
+            base,
+            &WinDivertRecoveryOutcome::NotNeeded,
+            &["winws.exe".to_string()],
+        );
+        assert!(conflict_msg.contains("winws.exe"));
+
+        let bfe_msg = format_windivert_open_error(
+            Some(1058),
+            base,
+            &WinDivertRecoveryOutcome::BfeDisabled,
+            &[],
+        );
+        assert!(bfe_msg.contains("sc config BFE start= auto"));
+
+        let del_msg = format_windivert_open_error(
+            Some(1072),
+            "WinDivertOpen failed: error 1072",
+            &WinDivertRecoveryOutcome::MarkedForDeletePending,
+            &[],
+        );
+        assert!(del_msg.contains("DeleteFlag=1"));
+
+        let err1058_failed = format_windivert_open_error(
+            Some(1058),
+            base,
+            &WinDivertRecoveryOutcome::Failed("access denied".to_string()),
+            &[],
+        );
+        assert!(err1058_failed.contains("sc config WinDivert start= demand"));
+        assert!(err1058_failed.contains("access denied"));
+
+        let err1058_plain = format_windivert_open_error(
+            Some(1058),
+            base,
+            &WinDivertRecoveryOutcome::NotNeeded,
+            &[],
+        );
+        assert!(err1058_plain.contains("sc config WinDivert start= demand"));
+
+        let err5 = format_windivert_open_error(
+            Some(5),
+            "WinDivertOpen failed: access denied",
+            &WinDivertRecoveryOutcome::NotNeeded,
+            &[],
+        );
+        assert!(err5.contains("администратора"));
+
+        let err577 = format_windivert_open_error(
+            Some(577),
+            "WinDivertOpen failed: signature",
+            &WinDivertRecoveryOutcome::NotNeeded,
+            &[],
+        );
+        assert!(err577.contains("изоляции ядра"));
+
+        let fallback = format_windivert_open_error(
+            Some(9999),
+            "WinDivertOpen failed: other",
+            &WinDivertRecoveryOutcome::NotNeeded,
+            &[],
+        );
+        assert_eq!(fallback, "WinDivertOpen failed: other");
     }
 }

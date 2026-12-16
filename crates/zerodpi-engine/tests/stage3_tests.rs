@@ -838,7 +838,7 @@ fn test_http_port_80_desync_and_dtls_voice_desync() {
     let policy = make_in_memory_policy(
         vec![
             BranchPolicy {
-                branch: BranchKind::TcpGeneral443,
+                branch: BranchKind::TcpGeneral80,
                 enabled: true,
                 actions: vec![DesyncAction::Hostfakesplit],
                 fooling: vec![FoolingMode::BadSeq],
@@ -876,6 +876,32 @@ fn test_http_port_80_desync_and_dtls_voice_desync() {
         PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 5),
         other => panic!("expected Replace for HTTP port 80, got {other:?}"),
     }
+
+    // TcpGeneral443 must NOT intercept HTTP port 80 when TcpGeneral80 is absent
+    let policy_443_only = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Multisplit],
+            split_pos: vec![SplitPos::Abs(1)],
+            repeats: 1,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct_443 = ConntrackTable::new();
+    let mut stats_443 = DesyncStats::default();
+    assert_eq!(
+        process_packet(
+            &http_pkt,
+            true,
+            150,
+            &mut ct_443,
+            &policy_443_only,
+            &mut stats_443
+        ),
+        PacketAction::Pass
+    );
 
     // DTLS 1.2 ClientHello on voice port 50020
     let mut dtls = vec![0u8; 32];
@@ -1660,17 +1686,28 @@ fn test_real_windivert_dll_process_filters_and_socket_eval_filter() {
     let f_wide = build_safe_filter_with_process_mode(Some(22), true);
     let f_sock = build_socket_tracker_filter(Some(22));
     assert!(f_wide.contains("!loopback"));
-    assert!(f_sock.contains("socket.Protocol == 6"));
+    assert!(f_sock.contains("protocol == 6"));
+    assert!(f_sock.contains("protocol == 17"));
+    assert!(!f_sock.contains("socket."));
 
     #[cfg(windows)]
     {
-        let Ok(zdir) = std::env::var("ZERODPI_TEST_ZAPRET_DIR") else {
+        let dll_path = std::env::var("ZERODPI_TEST_ZAPRET_DIR")
+            .ok()
+            .map(|d| Path::new(&d).join("bin").join("WinDivert.dll"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                [
+                    r"C:\Fix1\zapret-discord-youtube-1.10.2\bin\WinDivert.dll",
+                    r"bin\WinDivert.dll",
+                ]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.is_file())
+            });
+        let Some(dll_path) = dll_path else {
             return;
         };
-        let dll_path = Path::new(&zdir).join("bin").join("WinDivert.dll");
-        if !dll_path.exists() {
-            return;
-        }
         let api = WinDivertApi::load(&dll_path).expect("load real WinDivert.dll");
         api.compile_filter_dry_run(&f_wide)
             .expect("compile wide-UDP process filter");
@@ -1700,7 +1737,7 @@ fn test_real_windivert_dll_process_filters_and_socket_eval_filter() {
         );
         assert!(
             api.eval_filter(
-                "socket.ProcessId == 4242 and socket.LocalPort == 54321 and socket.LocalAddr == 192.168.1.25 and socket.Protocol == 17",
+                "processId == 4242 and localPort == 54321 and localAddr == 192.168.1.25 and protocol == 17",
                 &[],
                 &addr,
             )
@@ -2576,4 +2613,274 @@ fn test_subnet_autottl_fallback_hits_for_sibling_ip() {
     }
     assert_eq!(stats.subnet_autottl_hits, 2);
     assert_eq!(stats.ipv6_packets_desynced, 1);
+}
+
+#[test]
+fn test_windows_ts_fallback_badseq_caps_fake_repeats_below_fast_retransmit() {
+    let tls = build_synthetic_tls_payload("discord.com");
+    let no_ts_pkt = build_synthetic_ipv4_tcp_packet_no_opts(
+        [192, 168, 0, 10],
+        [162, 159, 138, 232],
+        51263,
+        443,
+        1_000_000,
+        2_000_000,
+        TCP_ACK | TCP_PSH,
+        128,
+        64240,
+        &tls,
+    );
+
+    // 1. Fake-only + Ts on Windows (no TS opt) with repeats=6 -> 2 fakes + 1 real = 3 (not 7)
+    let pol_fake_ts = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            fooling: vec![FoolingMode::Ts],
+            repeats: 6,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct1 = ConntrackTable::new();
+    let mut s1 = DesyncStats::default();
+    match process_packet(&no_ts_pkt, true, 100, &mut ct1, &pol_fake_ts, &mut s1) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(
+                pkts.len(),
+                3,
+                "2 badseq fakes + 1 real avoids 3-dupACK fast retransmit"
+            );
+            assert_eq!(
+                ParsedPacket::parse(&pkts[2]).unwrap().seq,
+                1_000_000,
+                "final packet must be real ClientHello"
+            );
+        }
+        other => panic!("expected Replace, got {other:?}"),
+    }
+
+    // 2. Fake+Fakedsplit + Ts on Windows (no TS opt) with repeats=5 -> 1 pre-fake + 4 fakedsplit segs = 5
+    let pol_fs_ts = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
+            fooling: vec![FoolingMode::Ts],
+            split_pos: vec![SplitPos::Abs(1)],
+            repeats: 5,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct2 = ConntrackTable::new();
+    let mut s2 = DesyncStats::default();
+    match process_packet(&no_ts_pkt, true, 200, &mut ct2, &pol_fs_ts, &mut s2) {
+        PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 5),
+        other => panic!("expected Replace for Fake+Fakedsplit, got {other:?}"),
+    }
+
+    // 3. Explicit ttl=5 + repeats=6 does NOT rely on badseq alone, so all 6 fakes + 1 real (7) remain
+    let pol_ttl = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            ttl: Some(5),
+            repeats: 6,
+            ..Default::default()
+        }],
+        "discord.com",
+    );
+    let mut ct3 = ConntrackTable::new();
+    let mut s3 = DesyncStats::default();
+    match process_packet(&no_ts_pkt, true, 300, &mut ct3, &pol_ttl, &mut s3) {
+        PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 7),
+        other => panic!("expected Replace with ttl=5, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_kyber_two_packet_clienthello_fake_only_splits_chunk2_and_skips_seqovl() {
+    let sni = "discord.com";
+    let full_ch = build_padded_tls_client_hello(sni, 1400);
+    let split_at = 1388usize;
+    assert!(full_ch.len() > split_at + 40);
+    let chunk1 = &full_ch[..split_at];
+    let chunk2 = &full_ch[split_at..];
+    let base_seq = 700_000u32;
+
+    let pkt1 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [162, 159, 135, 234],
+        51265,
+        443,
+        base_seq,
+        9001,
+        TCP_ACK | TCP_PSH,
+        128,
+        64240,
+        chunk1,
+    );
+    let pkt2 = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [162, 159, 135, 234],
+        51265,
+        443,
+        base_seq + split_at as u32,
+        9001,
+        TCP_ACK | TCP_PSH,
+        128,
+        64240,
+        chunk2,
+    );
+
+    // 1. Fake-only branch splits chunk 2 across SNI instead of emitting unmodified REPLACE(1)
+    let pol_fake_only = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Fake],
+            fooling: vec![FoolingMode::Ts],
+            repeats: 6,
+            ..Default::default()
+        }],
+        sni,
+    );
+    let mut ct1 = ConntrackTable::new();
+    let mut s1 = DesyncStats::default();
+    assert_eq!(
+        process_packet(&pkt1, true, 100, &mut ct1, &pol_fake_only, &mut s1),
+        PacketAction::Pass
+    );
+    match process_packet(&pkt2, true, 105, &mut ct1, &pol_fake_only, &mut s1) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(
+                pkts.len(),
+                2,
+                "Fake-only chunk2 fallback must split, not REPLACE(1)"
+            );
+            let p0 = ParsedPacket::parse(&pkts[0]).unwrap();
+            let p1 = ParsedPacket::parse(&pkts[1]).unwrap();
+            assert_eq!(p0.seq, base_seq + split_at as u32);
+            let mut reassembled = Vec::new();
+            reassembled.extend_from_slice(p0.payload(&pkts[0]));
+            reassembled.extend_from_slice(p1.payload(&pkts[1]));
+            assert_eq!(reassembled, chunk2);
+        }
+        other => panic!("expected Replace on chunk #2, got {other:?}"),
+    }
+
+    // 2. Multisplit + seqovl must skip seqovl on chunk 2 (never overlap chunk 1 bytes)
+    let pol_seqovl = make_in_memory_policy(
+        vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Multisplit],
+            split_pos: vec![SplitPos::Abs(1)],
+            seqovl: Some(681),
+            seqovl_pattern: Some(format!("0x{}", "cd".repeat(681))),
+            repeats: 1,
+            ..Default::default()
+        }],
+        sni,
+    );
+    let mut ct2 = ConntrackTable::new();
+    let mut s2 = DesyncStats::default();
+    assert_eq!(
+        process_packet(&pkt1, true, 200, &mut ct2, &pol_seqovl, &mut s2),
+        PacketAction::Pass
+    );
+    match process_packet(&pkt2, true, 205, &mut ct2, &pol_seqovl, &mut s2) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(pkts.len(), 2);
+            let p0 = ParsedPacket::parse(&pkts[0]).unwrap();
+            assert_eq!(
+                p0.seq,
+                base_seq + split_at as u32,
+                "chunk 2 must not shift seq backward with seqovl"
+            );
+            assert_eq!(p0.payload(&pkts[0]).len(), 1);
+        }
+        other => panic!("expected Replace for Multisplit chunk #2, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_discord_media_port_443_routes_to_tcp_discord_media_branch() {
+    let mut dm_hosts = HostMatcher::new();
+    dm_hosts.insert("discord.media");
+    let dm_rm = RuleMatcher {
+        include_hosts: dm_hosts,
+        exclude_hosts: HostMatcher::new(),
+        include_ips: IpMatcher::new(),
+        exclude_ips: IpMatcher::new(),
+    };
+    let mut gen_hosts = HostMatcher::new();
+    gen_hosts.insert("discord.com");
+    gen_hosts.insert("discord.media");
+    let gen_rm = RuleMatcher {
+        include_hosts: gen_hosts,
+        exclude_hosts: HostMatcher::new(),
+        include_ips: IpMatcher::new(),
+        exclude_ips: IpMatcher::new(),
+    };
+
+    let genome = StrategyGenome {
+        id: "dm-443".into(),
+        name: "dm-443".into(),
+        branches: vec![
+            BranchPolicy {
+                branch: BranchKind::TcpDiscordMedia,
+                enabled: true,
+                actions: vec![DesyncAction::Multisplit],
+                split_pos: vec![SplitPos::Abs(2)],
+                repeats: 1,
+                ..Default::default()
+            },
+            BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![DesyncAction::Fake],
+                ttl: Some(5),
+                repeats: 4,
+                ..Default::default()
+            },
+        ],
+    };
+    let policy = CompiledPolicy::from_genome_in_memory(&genome, gen_rm.clone(), gen_rm, dm_rm);
+    let mut ct = ConntrackTable::new();
+    let mut stats = DesyncStats::default();
+
+    let tls = build_synthetic_tls_payload("eeu.discord.media");
+    let pkt = build_synthetic_ipv4_tcp_packet(
+        [192, 168, 0, 10],
+        [34, 50, 152, 96],
+        51282,
+        443,
+        10_000,
+        20_000,
+        TCP_ACK | TCP_PSH,
+        128,
+        64240,
+        &tls,
+    );
+    match process_packet(&pkt, true, 100, &mut ct, &policy, &mut stats) {
+        PacketAction::Replace(pkts) => {
+            assert_eq!(
+                pkts.len(),
+                2,
+                "eeu.discord.media:443 must use TcpDiscordMedia Multisplit (2), not TcpGeneral443 Fake (5)"
+            );
+            assert_eq!(
+                ParsedPacket::parse(&pkts[0])
+                    .unwrap()
+                    .payload(&pkts[0])
+                    .len(),
+                2
+            );
+        }
+        other => panic!("expected Replace for eeu.discord.media:443, got {other:?}"),
+    }
 }

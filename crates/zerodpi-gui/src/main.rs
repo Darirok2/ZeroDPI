@@ -4,10 +4,17 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::sync::oneshot;
+#[cfg(not(windows))]
+use zerodpi_core::AuditLogger;
 use zerodpi_gui::server::{GuiConfig, GuiServer, is_elevated_admin};
 use zerodpi_tray::ipc_client::CONTROL_PIPE_NAME;
 
@@ -30,7 +37,7 @@ struct CliArgs {
     #[arg(long, default_value = CONTROL_PIPE_NAME)]
     pipe: String,
 
-    /// Print the authenticated URL without opening a browser app window.
+    /// Print the authenticated URL without opening a GUI window.
     #[arg(long)]
     no_open: bool,
 
@@ -63,6 +70,154 @@ fn resolve_effective_zapret_dir(raw: &Path) -> PathBuf {
         }
     }
     clean_windows_path(raw)
+}
+
+fn gui_mutex_name(pipe: &str) -> String {
+    if pipe == CONTROL_PIPE_NAME {
+        return r"Local\ZeroDPI_GUI_SingleInstance_v1".to_string();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in pipe.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!(r"Local\ZeroDPI_GUI_SingleInstance_v1_{hash:016x}")
+}
+
+#[cfg(windows)]
+struct GuiInstanceGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for GuiInstanceGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_gui_single_instance(name: &str) -> Option<GuiInstanceGuard> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            attrs: *mut std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+    }
+
+    let wide_name: Vec<u16> = OsStr::new(name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide_name.as_ptr()) };
+    let err = unsafe { GetLastError() };
+    if handle.is_null() {
+        if err == ERROR_ACCESS_DENIED {
+            return None;
+        }
+        return Some(GuiInstanceGuard(std::ptr::null_mut()));
+    }
+    if err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(GuiInstanceGuard(handle))
+}
+
+#[cfg(windows)]
+fn is_gui_instance_running(name: &str) -> bool {
+    acquire_gui_single_instance(name).is_none()
+}
+
+#[cfg(windows)]
+fn focus_existing_gui_window() {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+
+    const GW_OWNER: u32 = 4;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowExW(
+            hwnd_parent: *mut c_void,
+            hwnd_child_after: *mut c_void,
+            lpsz_class: *const u16,
+            lpsz_window: *const u16,
+        ) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, process_id: *mut u32) -> u32;
+        fn GetWindow(hwnd: *mut c_void, u_cmd: u32) -> *mut c_void;
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    let title_w: Vec<u16> = OsStr::new("ZeroDPI")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let self_pid = std::process::id();
+    let mut prev: *mut c_void = null_mut();
+
+    loop {
+        let hwnd = unsafe { FindWindowExW(null_mut(), prev, null_mut(), title_w.as_ptr()) };
+        if hwnd.is_null() {
+            break;
+        }
+        prev = hwnd;
+
+        let mut owner_pid: u32 = 0;
+        unsafe {
+            let _ = GetWindowThreadProcessId(hwnd, &mut owner_pid);
+        }
+        if owner_pid == self_pid {
+            continue;
+        }
+        if unsafe { !GetWindow(hwnd, GW_OWNER).is_null() } {
+            continue;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+        if cls_len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if cls == "CabinetWClass" || cls == "ExploreWClass" {
+                continue;
+            }
+        }
+        let cmd = if unsafe { IsIconic(hwnd) } != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, cmd);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        break;
+    }
 }
 
 #[cfg(windows)]
@@ -136,7 +291,6 @@ fn spawn_sibling_tray(zapret_dir: &Path) {
                 &["--zapret-dir".to_string(), dir_arg],
                 CREATE_NO_WINDOW,
             )
-            .is_some()
         {
             return;
         }
@@ -150,59 +304,7 @@ fn spawn_sibling_tray(zapret_dir: &Path) {
 }
 
 #[cfg(windows)]
-struct RawHandleWait(*mut std::ffi::c_void);
-
-#[cfg(windows)]
-unsafe impl Send for RawHandleWait {}
-
-#[cfg(windows)]
-impl Drop for RawHandleWait {
-    fn drop(&mut self) {
-        unsafe extern "system" {
-            fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
-        }
-        if !self.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-enum BrowserAppWaiter {
-    Child(std::process::Child),
-    Handle(RawHandleWait),
-}
-
-#[cfg(windows)]
-impl BrowserAppWaiter {
-    fn wait_for_exit(self) {
-        match self {
-            Self::Child(mut child) => {
-                let _ = child.wait();
-            }
-            Self::Handle(handle) => {
-                const INFINITE: u32 = 0xFFFF_FFFF;
-                unsafe extern "system" {
-                    fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
-                }
-                if !handle.0.is_null() {
-                    unsafe {
-                        let _ = WaitForSingleObject(handle.0, INFINITE);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn try_spawn_unelevated_process(
-    exe: &Path,
-    args: &[String],
-    creation_flags: u32,
-) -> Option<BrowserAppWaiter> {
+fn try_spawn_unelevated_process(exe: &Path, args: &[String], creation_flags: u32) -> bool {
     use std::ffi::{OsStr, c_void};
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -289,19 +391,19 @@ fn try_spawn_unelevated_process(
 
     let shell_hwnd = unsafe { GetShellWindow() };
     if shell_hwnd.is_null() {
-        return None;
+        return false;
     }
     let mut shell_pid: u32 = 0;
     unsafe {
         let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
     }
     if shell_pid == 0 {
-        return None;
+        return false;
     }
 
     let shell_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
     if shell_proc.is_null() {
-        return None;
+        return false;
     }
     let mut shell_tok: *mut c_void = null_mut();
     let tok_ok = unsafe {
@@ -315,7 +417,7 @@ fn try_spawn_unelevated_process(
         let _ = CloseHandle(shell_proc);
     }
     if tok_ok == 0 || shell_tok.is_null() {
-        return None;
+        return false;
     }
 
     let mut primary_tok: *mut c_void = null_mut();
@@ -333,7 +435,7 @@ fn try_spawn_unelevated_process(
         let _ = CloseHandle(shell_tok);
     }
     if dup_ok == 0 || primary_tok.is_null() {
-        return None;
+        return false;
     }
 
     let mut cmdline = format!("\"{}\"", exe.to_string_lossy().replace('"', ""));
@@ -376,131 +478,101 @@ fn try_spawn_unelevated_process(
         let _ = CloseHandle(primary_tok);
     }
     if created == 0 {
-        return None;
+        return false;
     }
     if !pi.h_thread.is_null() {
         unsafe {
             let _ = CloseHandle(pi.h_thread);
         }
     }
-    if pi.h_process.is_null() {
-        None
-    } else {
-        Some(BrowserAppWaiter::Handle(RawHandleWait(pi.h_process)))
-    }
-}
-
-#[cfg(windows)]
-fn open_url_via_shell_execute(url: &str) {
-    use std::ffi::{OsStr, c_void};
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-
-    const SW_SHOWNORMAL: i32 = 1;
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
-    let op_w = wide(OsStr::new("open"));
-    let url_w = wide(OsStr::new(url));
-    unsafe {
-        let _ = ShellExecuteW(
-            null_mut(),
-            op_w.as_ptr(),
-            url_w.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    }
-}
-
-#[cfg(windows)]
-fn discover_browser_candidates() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        if let Ok(val) = std::env::var(env_key)
-            && !val.trim().is_empty()
-        {
-            let p = PathBuf::from(val.trim());
-            if !roots.contains(&p) {
-                roots.push(p);
-            }
+    if !pi.h_process.is_null() {
+        unsafe {
+            let _ = CloseHandle(pi.h_process);
         }
     }
-    let mut out = Vec::new();
-    for root in &roots {
-        out.push(
-            root.join("Microsoft")
-                .join("Edge")
-                .join("Application")
-                .join("msedge.exe"),
-        );
-    }
-    for root in &roots {
-        out.push(
-            root.join("Google")
-                .join("Chrome")
-                .join("Application")
-                .join("chrome.exe"),
-        );
-    }
-    out
+    true
 }
 
-#[cfg(windows)]
-fn open_app_window(url: &str) -> Option<BrowserAppWaiter> {
-    use std::process::Command;
-    let elevated = is_elevated_admin();
-    let profile_dir = std::env::var("LOCALAPPDATA")
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_app_root() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|l| PathBuf::from(l).join("ZeroDPI").join("gui-profile"));
-    if !elevated && let Some(ref p) = profile_dir {
-        let _ = std::fs::create_dir_all(p);
-    }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|l| PathBuf::from(l).join("ZeroDPI"))
+}
 
-    for bin_path in discover_browser_candidates() {
-        if bin_path.is_file() {
-            let mut args = vec![format!("--app={url}"), "--window-size=1280,840".to_string()];
-            if let Some(ref p) = profile_dir {
-                args.push(format!("--user-data-dir={}", p.display()));
-            }
-            if elevated && let Some(waiter) = try_spawn_unelevated_process(&bin_path, &args, 0) {
-                return Some(waiter);
-            }
-            if elevated && let Some(ref p) = profile_dir {
-                let _ = std::fs::create_dir_all(p);
-            }
-            let mut cmd = Command::new(&bin_path);
-            cmd.args(&args);
-            if let Ok(child) = cmd.spawn() {
-                return Some(BrowserAppWaiter::Child(child));
-            }
-        }
-    }
-    open_url_via_shell_execute(url);
-    None
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cleanup_legacy_browser_profiles(app_root: &Path) {
+    let _ = std::fs::remove_dir_all(app_root.join("gui-profile"));
+    let _ = std::fs::remove_dir_all(app_root.join("gui-profile-v2"));
 }
 
 #[cfg(not(windows))]
-fn open_app_window(_url: &str) -> Option<()> {
-    None
+const IDLE_TICK_SECS: u64 = 15;
+#[cfg(not(windows))]
+const IDLE_MAX_STALE_TICKS: u32 = 20;
+
+#[cfg_attr(windows, allow(dead_code))]
+fn advance_idle_ticks(
+    prev_reqs: &mut u64,
+    stale_ticks: &mut u32,
+    cur_reqs: u64,
+    max_stale_ticks: u32,
+) -> bool {
+    if cur_reqs != *prev_reqs {
+        *prev_reqs = cur_reqs;
+        *stale_ticks = 0;
+        false
+    } else {
+        *stale_ticks = stale_ticks.saturating_add(1);
+        *stale_ticks >= max_stale_ticks
+    }
+}
+
+#[cfg(not(windows))]
+fn run_sleep_safe_idle_monitor<F: FnOnce()>(
+    req_count: Arc<AtomicU64>,
+    audit: Option<Arc<AuditLogger>>,
+    fire: F,
+) {
+    let mut prev_reqs = req_count.load(Ordering::Acquire);
+    let mut stale_ticks = 0u32;
+    loop {
+        std::thread::sleep(Duration::from_secs(IDLE_TICK_SECS));
+        let cur_reqs = req_count.load(Ordering::Acquire);
+        if advance_idle_ticks(
+            &mut prev_reqs,
+            &mut stale_ticks,
+            cur_reqs,
+            IDLE_MAX_STALE_TICKS,
+        ) {
+            if let Some(ref log) = audit {
+                log.info(
+                    "gui",
+                    &format!("shutdown_idle_timeout req_count={cur_reqs}"),
+                );
+            }
+            fire();
+            break;
+        }
+    }
 }
 
 fn main() -> Result<()> {
     let args = CliArgs::parse();
     let effective_dir = resolve_effective_zapret_dir(&args.zapret_dir);
+    let gui_mutex = (!args.no_open).then(|| gui_mutex_name(&args.pipe));
+
+    #[cfg(windows)]
+    if let Some(ref mutex_name) = gui_mutex
+        && !args.no_elevate
+        && !is_elevated_admin()
+        && is_gui_instance_running(mutex_name)
+    {
+        focus_existing_gui_window();
+        return Ok(());
+    }
 
     #[cfg(windows)]
     if !args.no_elevate
@@ -510,6 +582,19 @@ fn main() -> Result<()> {
     {
         return Ok(());
     }
+
+    #[cfg(windows)]
+    let _single_instance = if let Some(ref mutex_name) = gui_mutex {
+        match acquire_gui_single_instance(mutex_name) {
+            Some(guard) => Some(guard),
+            None => {
+                focus_existing_gui_window();
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port);
     let config = GuiConfig::with_random_token(bind_addr, effective_dir.clone(), Some(args.pipe))?;
@@ -521,13 +606,19 @@ fn main() -> Result<()> {
 
     let server = rt.block_on(GuiServer::bind(config))?;
     let url = server.auth_url();
-    let activity_handle = server.last_activity_handle();
+    let auth_token = server.auth_token().to_string();
+    let port = server.local_addr().port();
+    #[cfg(not(windows))]
+    let req_count = server.request_count_handle();
+    #[cfg(windows)]
+    let _req_count = server.request_count_handle();
+    let audit = server.audit_handle();
     println!("[zerodpi-gui] Tactical Deck UI: {url}");
 
     let (tx, rx) = oneshot::channel::<()>();
-    let shutdown_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+    let shutdown_slot = Arc::new(Mutex::new(Some(tx)));
     let trigger_shutdown = {
-        let slot = std::sync::Arc::clone(&shutdown_slot);
+        let slot = Arc::clone(&shutdown_slot);
         move || {
             if let Ok(mut guard) = slot.lock()
                 && let Some(sender) = guard.take()
@@ -537,68 +628,146 @@ fn main() -> Result<()> {
         }
     };
 
-    let mut need_idle_fallback = false;
-    if !args.no_open {
-        #[cfg(windows)]
-        spawn_sibling_tray(&effective_dir);
-        #[cfg(windows)]
-        if let Some(waiter) = open_app_window(&url) {
-            let fire = trigger_shutdown.clone();
-            let act_watch = std::sync::Arc::clone(&activity_handle);
-            std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                waiter.wait_for_exit();
-                if started.elapsed() >= std::time::Duration::from_secs(2) {
-                    fire();
-                } else {
-                    // Browser attached to an already-running process; monitor HTTP idle timeout.
-                    let boot_ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    loop {
-                        std::thread::sleep(std::time::Duration::from_secs(15));
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs());
-                        let last = act_watch.load(std::sync::atomic::Ordering::Acquire);
-                        if now.saturating_sub(boot_ts) >= 20 && now.saturating_sub(last) >= 300 {
-                            fire();
-                            break;
-                        }
-                    }
-                }
-            });
-        } else {
-            need_idle_fallback = true;
-        }
-    }
-    if need_idle_fallback {
-        let fire_idle = trigger_shutdown.clone();
-        let act_idle = std::sync::Arc::clone(&activity_handle);
-        std::thread::spawn(move || {
-            let boot_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(15));
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let last = act_idle.load(std::sync::atomic::Ordering::Acquire);
-                if now.saturating_sub(boot_ts) >= 20 && now.saturating_sub(last) >= 300 {
-                    fire_idle();
-                    break;
-                }
-            }
-        });
-    }
+    let server_task = rt.spawn(server.run_until_shutdown(rx));
 
-    let fire_ctrlc = trigger_shutdown;
+    #[cfg(windows)]
+    let native_hwnd_slot = Arc::new(AtomicIsize::new(0));
+
+    let fire_ctrlc = trigger_shutdown.clone();
+    #[cfg(windows)]
+    let ctrlc_hwnd_slot = Arc::clone(&native_hwnd_slot);
     rt.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             fire_ctrlc();
+            #[cfg(windows)]
+            {
+                let raw_hwnd = ctrlc_hwnd_slot.load(Ordering::SeqCst);
+                if raw_hwnd != 0 {
+                    use std::ffi::c_void;
+                    #[link(name = "user32")]
+                    unsafe extern "system" {
+                        fn PostMessageW(
+                            hwnd: *mut c_void,
+                            msg: u32,
+                            wparam: usize,
+                            lparam: isize,
+                        ) -> i32;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            raw_hwnd as *mut c_void,
+                            zerodpi_gui::native_ui::api_client::WM_APP_SHUTDOWN,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
         }
     });
 
-    rt.block_on(server.run_until_shutdown(rx))
+    if args.no_open {
+        let _ = &auth_token;
+        return match rt.block_on(server_task) {
+            Ok(res) => res,
+            Err(e) => Err(e.into()),
+        };
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(ref root) = resolve_app_root() {
+            cleanup_legacy_browser_profiles(root);
+        }
+        spawn_sibling_tray(&effective_dir);
+        let code = zerodpi_gui::native_ui::run_native_win32_gui(
+            port,
+            &auth_token,
+            &effective_dir,
+            rt.handle().clone(),
+            audit.clone(),
+            Arc::clone(&native_hwnd_slot),
+        )?;
+        if let Some(ref log) = audit {
+            log.info("gui", &format!("native_window_closed exit_code={code}"));
+        }
+        trigger_shutdown();
+        let _ =
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), server_task).await });
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(ref log) = audit {
+            log.info(
+                "gui",
+                &format!("webview_fallback mode=non_windows port={port}"),
+            );
+        }
+        let fire_idle = trigger_shutdown.clone();
+        let req_idle = Arc::clone(&req_count);
+        let audit_idle = audit.clone();
+        std::thread::spawn(move || {
+            run_sleep_safe_idle_monitor(req_idle, audit_idle, fire_idle);
+        });
+        match rt.block_on(server_task) {
+            Ok(res) => res,
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_tick_counter_resets_on_activity_and_triggers_at_threshold() {
+        let mut prev_reqs = 5u64;
+        let mut stale_ticks = 0u32;
+        assert!(!advance_idle_ticks(&mut prev_reqs, &mut stale_ticks, 5, 3));
+        assert_eq!(stale_ticks, 1);
+        assert!(!advance_idle_ticks(&mut prev_reqs, &mut stale_ticks, 5, 3));
+        assert_eq!(stale_ticks, 2);
+
+        // Activity arrives -> resets stale tick streak
+        assert!(!advance_idle_ticks(&mut prev_reqs, &mut stale_ticks, 6, 3));
+        assert_eq!(prev_reqs, 6);
+        assert_eq!(stale_ticks, 0);
+
+        // Three stale ticks reach threshold
+        assert!(!advance_idle_ticks(&mut prev_reqs, &mut stale_ticks, 6, 3));
+        assert!(!advance_idle_ticks(&mut prev_reqs, &mut stale_ticks, 6, 3));
+        assert!(advance_idle_ticks(&mut prev_reqs, &mut stale_ticks, 6, 3));
+    }
+
+    #[test]
+    fn gui_mutex_name_uses_canonical_default_and_hashes_custom_pipes() {
+        assert_eq!(
+            gui_mutex_name(CONTROL_PIPE_NAME),
+            r"Local\ZeroDPI_GUI_SingleInstance_v1"
+        );
+        let custom_a = gui_mutex_name(r"\\.\pipe\zerodpi_test_a");
+        let custom_b = gui_mutex_name(r"\\.\pipe\zerodpi_test_b");
+        assert!(custom_a.starts_with(r"Local\ZeroDPI_GUI_SingleInstance_v1_"));
+        assert_ne!(custom_a, custom_b);
+        assert_eq!(custom_a.matches('\\').count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gui_single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!(r"Local\ZeroDPI_GUI_Test_{}_{}", std::process::id(), nonce);
+        assert!(!is_gui_instance_running(&name));
+        let guard = acquire_gui_single_instance(&name).expect("first mutex acquire must succeed");
+        assert!(is_gui_instance_running(&name));
+        assert!(acquire_gui_single_instance(&name).is_none());
+        drop(guard);
+        assert!(!is_gui_instance_running(&name));
+    }
 }

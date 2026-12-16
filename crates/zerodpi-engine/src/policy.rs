@@ -39,17 +39,31 @@ impl CompiledBranch {
             fallback_dirs.push(exe_dir.join("bin"));
         }
 
-        let fake_payload_bytes = policy
+        let mut fake_payload_bytes = policy
             .fake_payload
             .as_deref()
-            .and_then(|spec| load_payload_bytes_multi(spec, &fallback_dirs))
-            .unwrap_or_else(|| default_fake_payload_for(policy.branch));
+            .and_then(|spec| load_payload_bytes_multi(spec, &fallback_dirs));
+        if fake_payload_bytes.is_none() && bin_dir.is_some() {
+            fake_payload_bytes = preferred_default_payload_files(policy.branch)
+                .iter()
+                .find_map(|name| load_payload_bytes_multi(name, &fallback_dirs));
+        }
+        let fake_payload_bytes =
+            fake_payload_bytes.unwrap_or_else(|| default_fake_payload_for(policy.branch));
 
-        let seqovl_pattern_bytes = policy
+        let mut seqovl_pattern_bytes = policy
             .seqovl_pattern
             .as_deref()
-            .and_then(|spec| load_payload_bytes_multi(spec, &fallback_dirs))
-            .unwrap_or_else(|| vec![0x00; 128]);
+            .and_then(|spec| load_payload_bytes_multi(spec, &fallback_dirs));
+        if seqovl_pattern_bytes.is_none()
+            && bin_dir.is_some()
+            && policy.seqovl.is_some_and(|v| v > 0)
+        {
+            seqovl_pattern_bytes = preferred_default_payload_files(BranchKind::TcpGeneral443)
+                .iter()
+                .find_map(|name| load_payload_bytes_multi(name, &fallback_dirs));
+        }
+        let seqovl_pattern_bytes = seqovl_pattern_bytes.unwrap_or_else(|| vec![0x00; 128]);
 
         let cutoff_pkts = parse_cutoff_packets(policy.cutoff.as_deref()).unwrap_or(4);
         let (fake_host_name, fake_host_altorder) =
@@ -239,10 +253,12 @@ impl CompiledPolicy {
                 "googlevideo.com",
                 "cloudflare.com",
                 "cdnjs.cloudflare.com",
+                "web.telegram.org",
             ] {
                 general_hosts.insert(d);
             }
         }
+        general_hosts.insert("web.telegram.org");
         merge_host_matcher_file(&mut general_hosts, &lists_dir.join("list-general-user.txt"));
         let mut general_ips = load_ip_matcher(&[&lists_dir.join("ipset-all.txt")]);
         general_ips.finalize();
@@ -666,17 +682,31 @@ fn default_tls_client_hello() -> Vec<u8> {
     rec
 }
 
+fn preferred_default_payload_files(branch: BranchKind) -> &'static [&'static str] {
+    match branch {
+        BranchKind::UdpDiscordVoice => &["ACTIVE_DISCORD_UDP.bin", "stun2.bin", "stun.bin"],
+        BranchKind::UdpQuic => &[
+            "quic_initial_www_google_com.bin",
+            "quic_initial_www_google_com_2.bin",
+            "quic_initial_www_google_com_3.bin",
+        ],
+        BranchKind::TcpCloudflare
+        | BranchKind::TcpGoogle
+        | BranchKind::TcpDiscordMedia
+        | BranchKind::TcpGeneral443 => &[
+            "tls_clienthello_www_google_com.bin",
+            "tls_clienthello_www_google_com_2.bin",
+            "tls_clienthello_www_google_com_3.bin",
+            "tls_clienthello_4pda_to.bin",
+        ],
+        BranchKind::TcpGeneral80 => &[],
+    }
+}
+
 fn default_fake_payload_for(branch: BranchKind) -> Vec<u8> {
     match branch {
         BranchKind::UdpQuic => vec![0xc0; 1200],
-        BranchKind::UdpDiscordVoice => {
-            let mut p = vec![0u8; 74];
-            p[0] = 0x00;
-            p[1] = 0x01;
-            p[2] = 0x00;
-            p[3] = 0x46;
-            p
-        }
+        BranchKind::UdpDiscordVoice => vec![0u8; 64],
         BranchKind::TcpGeneral80 => b"GET / HTTP/1.1\r\nHost: www.google.com\r\n\r\n".to_vec(),
         BranchKind::TcpCloudflare
         | BranchKind::TcpGoogle
@@ -813,6 +843,65 @@ mod tests {
                 .exclude_hosts
                 .matches("custom-direct.example")
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_default_discord_voice_fake_payload_is_non_matching_decoy() {
+        let decoy = default_fake_payload_for(BranchKind::UdpDiscordVoice);
+        assert!(!decoy.is_empty());
+        assert!(!crate::desync::is_discord_ip_discovery(&decoy));
+        assert!(!crate::desync::is_stun_packet(&decoy));
+        assert!(!crate::desync::is_dtls_client_hello(&decoy));
+    }
+
+    #[test]
+    fn test_compiled_branch_auto_picks_bin_payloads_only_with_bin_dir() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zerodpi_autobin_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("ACTIVE_DISCORD_UDP.bin"), vec![0x5Au8; 1200]).unwrap();
+        fs::write(
+            base.join("tls_clienthello_www_google_com.bin"),
+            vec![0x16u8; 681],
+        )
+        .unwrap();
+
+        let voice_bp = BranchPolicy {
+            branch: BranchKind::UdpDiscordVoice,
+            enabled: true,
+            actions: vec![crate::genome::DesyncAction::Fake],
+            fake_payload: None,
+            ..Default::default()
+        };
+        let voice_with_dir = CompiledBranch::from_policy(voice_bp.clone(), Some(&base));
+        assert_eq!(voice_with_dir.fake_payload_bytes.len(), 1200);
+        assert!(voice_with_dir.fake_payload_bytes.iter().all(|&b| b == 0x5A));
+
+        let voice_no_dir = CompiledBranch::from_policy(voice_bp, None);
+        assert_eq!(voice_no_dir.fake_payload_bytes, vec![0u8; 64]);
+
+        let media_bp = BranchPolicy {
+            branch: BranchKind::TcpDiscordMedia,
+            enabled: true,
+            actions: vec![crate::genome::DesyncAction::Multisplit],
+            seqovl: Some(652),
+            seqovl_pattern: None,
+            ..Default::default()
+        };
+        let media_with_dir = CompiledBranch::from_policy(media_bp.clone(), Some(&base));
+        assert_eq!(media_with_dir.seqovl_pattern_bytes.len(), 681);
+
+        let media_no_dir = CompiledBranch::from_policy(media_bp, None);
+        assert_eq!(media_no_dir.seqovl_pattern_bytes, vec![0u8; 128]);
 
         let _ = fs::remove_dir_all(&base);
     }

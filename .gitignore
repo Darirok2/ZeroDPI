@@ -14,6 +14,11 @@ config.yaml
 !extensions/browser/popup.html
 installer/src-tauri/target/
 installer/payload/payload.zdpak
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
 .DS_Store
 Thumbs.db
 

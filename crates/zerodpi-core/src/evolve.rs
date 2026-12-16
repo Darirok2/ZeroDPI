@@ -1626,8 +1626,48 @@ pub fn assemble_cooperative_super_genome(
         }
     }
 
-    if chosen_branches.len() < 2 || contributing_parents.len() < 2 {
+    let winning_branches = chosen_branches.len();
+    if winning_branches < 2 || contributing_parents.len() < 2 {
         return None;
+    }
+
+    if !chosen_branches
+        .iter()
+        .any(|b| b.branch == BranchKind::UdpDiscordVoice)
+    {
+        let mut fallback_voice: Option<((f64, f64), usize, BranchPolicy)> = None;
+        for cand in &valid_candidates {
+            let Some(raw_bp) = cand
+                .genome
+                .branches
+                .iter()
+                .find(|b| b.branch == BranchKind::UdpDiscordVoice && b.enabled)
+            else {
+                continue;
+            };
+            let mut repaired = raw_bp.clone();
+            repair_branch(&mut repaired);
+            if !repaired.validate(bin_dir).is_empty() {
+                continue;
+            }
+            let complexity = repaired.complexity_units();
+            let replace = match &fallback_voice {
+                None => true,
+                Some(((best_fit, best_succ), best_comp, _)) => {
+                    cand.fitness > *best_fit + 1e-9
+                        || ((cand.fitness - *best_fit).abs() <= 1e-9
+                            && (cand.success_ratio > *best_succ + 1e-9
+                                || ((cand.success_ratio - *best_succ).abs() <= 1e-9
+                                    && complexity < *best_comp)))
+                }
+            };
+            if replace {
+                fallback_voice = Some(((cand.fitness, cand.success_ratio), complexity, repaired));
+            }
+        }
+        if let Some((_, _, bp)) = fallback_voice {
+            chosen_branches.push(bp);
+        }
     }
 
     chosen_branches.sort_by_key(|b| b.branch);

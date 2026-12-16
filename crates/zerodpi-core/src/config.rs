@@ -151,7 +151,7 @@ fn default_freeze_max_bytes() -> usize {
     32768
 }
 fn default_max_concurrency() -> usize {
-    6
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,7 +200,7 @@ pub struct SafetyConfig {
     pub blocked_game_processes: Vec<String>,
     #[serde(default = "default_true")]
     pub process_bypass: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub discord_any_udp_port: bool,
     #[serde(default = "default_true")]
     pub live_reflex: bool,
@@ -223,7 +223,7 @@ impl Default for SafetyConfig {
                 "FACEITClient.exe".to_string(),
             ],
             process_bypass: true,
-            discord_any_udp_port: false,
+            discord_any_udp_port: true,
             live_reflex: true,
         }
     }
@@ -374,6 +374,10 @@ pub struct RoutingConfig {
     pub personal_vpn_subscription_url: Option<String>,
     #[serde(default)]
     pub personal_vpn_node_name: Option<String>,
+    #[serde(default)]
+    pub tg_relay_url: Option<String>,
+    #[serde(default)]
+    pub tg_proxy_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1254,7 +1258,7 @@ mod tests {
         assert!(cfg.hub.check_updates);
         assert!(!cfg.storage.offline_asn);
         assert_eq!(cfg.storage.isp_lookup, IspLookupMode::Manual);
-        assert!(!cfg.safety.discord_any_udp_port);
+        assert!(cfg.safety.discord_any_udp_port);
 
         let tmp =
             std::env::temp_dir().join(format!("zerodpi_cfg_toggle_{}.yaml", std::process::id()));
@@ -1332,12 +1336,29 @@ mod tests {
             "\"vless://00000000-0000-0000-0000-000000000000@example.com:443\"",
         )
         .unwrap();
+        patch_yaml_section_key(
+            &cfg_path,
+            "routing",
+            "tg_relay_url",
+            "\"wss://relay.example.com/ws\"",
+        )
+        .unwrap();
         patch_yaml_section_key(&cfg_path, "hub", "auto_report", "false").unwrap();
         patch_yaml_section_key(&cfg_path, "hub", "check_updates", "false").unwrap();
+        patch_yaml_section_key(&cfg_path, "routing", "tg_proxy_enabled", "true").unwrap();
 
         let loaded = AppConfig::load(&cfg_path).expect("patched config must deserialize cleanly");
         assert!(loaded.routing.personal_vpn_uri.is_some());
+        assert_eq!(
+            loaded.routing.tg_relay_url.as_deref(),
+            Some("wss://relay.example.com/ws")
+        );
+        assert!(loaded.routing.tg_proxy_enabled);
         assert!(!loaded.hub.auto_report);
         assert!(!loaded.hub.check_updates);
+
+        patch_yaml_section_key(&cfg_path, "routing", "tg_proxy_enabled", "false").unwrap();
+        let reloaded = AppConfig::load(&cfg_path).expect("reloaded config must deserialize");
+        assert!(!reloaded.routing.tg_proxy_enabled);
     }
 }

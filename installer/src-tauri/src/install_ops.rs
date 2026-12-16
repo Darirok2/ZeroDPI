@@ -51,6 +51,8 @@ pub struct InstallResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InstalledManifest {
     files: Vec<String>,
+    #[serde(default)]
+    migrated_discord_udp_v1: bool,
 }
 
 pub fn default_install_dir() -> PathBuf {
@@ -203,6 +205,9 @@ where
     let _count = peek_file_count(&payload)?;
 
     #[cfg(windows)]
+    let service_guard = ServiceRestartGuard::stop_if_running()?;
+
+    #[cfg(windows)]
     stop_running_processes();
 
     let unpacked = unpack_and_verify(
@@ -219,8 +224,19 @@ where
         },
     )?;
 
+    for sub in ["lists", "logs", "data"] {
+        let _ = fs::create_dir_all(target_dir.join(sub));
+    }
+
+    let prev_migrated = fs::read(target_dir.join(MANIFEST_FILENAME))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<InstalledManifest>(&b).ok())
+        .is_some_and(|m| m.migrated_discord_udp_v1);
+    let migrated_discord_udp_v1 = migrate_discord_udp_default_once(&target_dir, prev_migrated);
+
     let manifest = InstalledManifest {
         files: unpacked.iter().map(|u| u.name.clone()).collect(),
+        migrated_discord_udp_v1,
     };
     if let Ok(json) = serde_json::to_vec_pretty(&manifest) {
         let _ = crate::payload::atomic_write_relative(&target_dir, MANIFEST_FILENAME, &json);
@@ -282,15 +298,6 @@ where
                 Some(&dir_arg),
                 Some(&ico_path),
             );
-            if tray_exe.is_file() {
-                let _ = create_windows_shortcut(
-                    &start_dir.join("ZeroDPI Tray.lnk"),
-                    &tray_exe,
-                    &clean_target_dir,
-                    Some(&dir_arg),
-                    Some(&ico_path),
-                );
-            }
             if cli_exe.is_file() {
                 let _ = create_windows_shortcut(
                     &start_dir.join("ZeroDPI CLI.lnk"),
@@ -302,6 +309,8 @@ where
             }
         }
     }
+
+    cleanup_legacy_tray_shortcuts();
 
     if opts.autostart_tray && tray_exe.is_file() {
         let _ = register_tray_autostart(&tray_exe, &clean_target_dir);
@@ -317,6 +326,9 @@ where
         });
         register_in_windows_uninstall(&target_dir, &gui_exe, &ico_path)?;
     }
+
+    #[cfg(windows)]
+    service_guard.restart_checked()?;
 
     emit(InstallProgress {
         step: 4,
@@ -530,6 +542,7 @@ fn perform_uninstall_inner(interactive: bool, explicit_dir: Option<&Path>) -> Re
             for lnk in ["ZeroDPI.lnk", "ZeroDPI Tray.lnk", "ZeroDPI CLI.lnk"] {
                 let _ = fs::remove_file(start_dir.join(lnk));
             }
+            cleanup_legacy_tray_shortcuts();
             let _ = fs::remove_dir(&start_dir);
             let _ = hkcu.delete_subkey_all(UNINSTALL_REG_SUBKEY);
             let _ = hkcu.delete_subkey_all(r"Software\Classes\zerodpi");
@@ -799,6 +812,114 @@ fn wait_for_service_stopped(sc: &str, name: &str, timeout: std::time::Duration) 
 }
 
 #[cfg(windows)]
+fn stop_windivert_drivers(sc: &str) {
+    for (driver, wait_secs) in [("WinDivert", 5), ("WinDivert1.4", 2), ("WinDivert14", 2)] {
+        let _ = Command::new(sc)
+            .args(["stop", driver])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = wait_for_service_stopped(sc, driver, std::time::Duration::from_secs(wait_secs));
+    }
+}
+
+#[cfg(windows)]
+struct ServiceRestartGuard {
+    sc: String,
+    should_restart: bool,
+}
+
+#[cfg(windows)]
+impl ServiceRestartGuard {
+    fn stop_if_running() -> Result<Self, String> {
+        if !is_elevated_admin() {
+            return Ok(Self {
+                sc: String::new(),
+                should_restart: false,
+            });
+        }
+        let sc = system32_tool("sc.exe");
+        let Ok(out) = Command::new(&sc)
+            .args(["query", "ZeroDPI"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return Ok(Self {
+                sc,
+                should_restart: false,
+            });
+        };
+        if !out.status.success() {
+            return Ok(Self {
+                sc,
+                should_restart: false,
+            });
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.contains("STOPPED") {
+            return Ok(Self {
+                sc,
+                should_restart: false,
+            });
+        }
+        let was_active = text.contains("RUNNING") || text.contains("START_PENDING");
+        if was_running_stop(&sc, was_active)
+            && !wait_for_service_stopped(&sc, "ZeroDPI", std::time::Duration::from_secs(10))
+        {
+            return Err(
+                "Не удалось остановить службу ZeroDPI за 10 секунд для обновления файлов."
+                    .to_string(),
+            );
+        }
+        Ok(Self {
+            sc,
+            should_restart: was_active,
+        })
+    }
+
+    fn restart_checked(mut self) -> Result<(), String> {
+        if !self.should_restart {
+            return Ok(());
+        }
+        self.should_restart = false;
+        let st = Command::new(&self.sc)
+            .args(["start", "ZeroDPI"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Не удалось запустить службу ZeroDPI после обновления: {e}"))?;
+        if !st.status.success() {
+            return Err(format!(
+                "Служба ZeroDPI не запустилась после обновления ({})",
+                String::from_utf8_lossy(&st.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn was_running_stop(sc: &str, was_active: bool) -> bool {
+    if was_active {
+        let _ = Command::new(sc)
+            .args(["stop", "ZeroDPI"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    true
+}
+
+#[cfg(windows)]
+impl Drop for ServiceRestartGuard {
+    fn drop(&mut self) {
+        if self.should_restart && !self.sc.is_empty() {
+            let _ = Command::new(&self.sc)
+                .args(["start", "ZeroDPI"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+}
+
+#[cfg(windows)]
 fn stop_and_delete_zerodpi_service() {
     let sc = system32_tool("sc.exe");
     let _ = Command::new(&sc)
@@ -810,14 +931,7 @@ fn stop_and_delete_zerodpi_service() {
         .args(["delete", "ZeroDPI"])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    let _ = Command::new(&sc)
-        .args(["stop", "WinDivert"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let _ = Command::new(&sc)
-        .args(["stop", "WinDivert1.4"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    stop_windivert_drivers(&sc);
 }
 
 #[cfg(windows)]
@@ -843,9 +957,55 @@ fn cleanup_host_zerodpi_artifacts() {
     {
         let la_dir = PathBuf::from(la.trim()).join("ZeroDPI");
         let _ = fs::remove_dir_all(la_dir.join("gui-profile"));
+        let _ = fs::remove_dir_all(la_dir.join("gui-profile-v2"));
+        let _ = fs::remove_dir_all(la_dir.join("webview2"));
+        let _ = fs::remove_dir_all(la_dir.join("webview2-admin"));
+        let _ = fs::remove_file(la_dir.join("zerodpi.ico"));
         let _ = fs::remove_file(la_dir.join("tray-bridge.token"));
         let _ = fs::remove_dir(&la_dir);
     }
+}
+
+fn sync_file_if_changed<F>(
+    src: &Path,
+    dst: &Path,
+    max_retries: usize,
+    retry_delay: std::time::Duration,
+    mut on_first_lock: F,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut(),
+{
+    if crate::payload::files_have_same_sha256(src, dst) {
+        return Ok(());
+    }
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p)?;
+    }
+    match fs::copy(src, dst) {
+        Ok(_) => return Ok(()),
+        Err(e) if !crate::payload::is_transient_lock_error(&e) || max_retries == 0 => {
+            return Err(e);
+        }
+        Err(_) => {}
+    }
+
+    on_first_lock();
+    for attempt in 0..max_retries {
+        if crate::payload::files_have_same_sha256(src, dst) {
+            return Ok(());
+        }
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) if crate::payload::is_transient_lock_error(&e) && attempt + 1 < max_retries => {
+                std::thread::sleep(retry_delay);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(
+        "Не удалось скопировать файл после повторных попыток",
+    ))
 }
 
 #[cfg(windows)]
@@ -865,65 +1025,39 @@ fn upgrade_installed_service_files(target_dir: &Path) -> Result<(), String> {
     if !src_exe.is_file() {
         return Ok(());
     }
-    let sc = system32_tool("sc.exe");
-    let was_running = Command::new(&sc)
-        .args(["query", "ZeroDPI"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"));
-    if was_running {
-        let _ = Command::new(&sc)
-            .args(["stop", "ZeroDPI"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if !wait_for_service_stopped(&sc, "ZeroDPI", std::time::Duration::from_secs(10)) {
-            return Err(
-                "Не удалось остановить службу ZeroDPI за 10 секунд для обновления файлов."
-                    .to_string(),
-            );
-        }
-    }
-    fs::copy(&src_exe, &svc_exe).map_err(|e| {
+
+    sync_file_if_changed(
+        &src_exe,
+        &svc_exe,
+        10,
+        std::time::Duration::from_millis(200),
+        || {},
+    )
+    .map_err(|e| {
         format!(
             "Не удалось обновить бинарник службы {}: {e}",
             svc_exe.display()
         )
     })?;
-    for rel in ["bin/WinDivert.dll", "bin/WinDivert64.sys"] {
-        let src = target_dir.join(rel);
-        let dst = svc_dir.join(rel);
+
+    let sc = system32_tool("sc.exe");
+    for name in ["WinDivert.dll", "WinDivert64.sys"] {
+        let src = target_dir.join("bin").join(name);
+        let dst = svc_dir.join("bin").join(name);
         if src.is_file() {
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)
-                    .map_err(|e| format!("Не удалось создать папку {}: {e}", p.display()))?;
-            }
-            if let Err(e) = fs::copy(&src, &dst) {
-                let _ = Command::new(&sc)
-                    .args(["stop", "WinDivert"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                let _ = Command::new(&sc)
-                    .args(["stop", "WinDivert1.4"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                fs::copy(&src, &dst).map_err(|e2| {
-                    format!("Не удалось обновить драйвер {}: {e2} ({e})", dst.display())
-                })?;
-            }
-        }
-    }
-    if was_running {
-        let st = Command::new(&sc)
-            .args(["start", "ZeroDPI"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Не удалось запустить службу ZeroDPI после обновления: {e}"))?;
-        if !st.status.success() {
-            return Err(format!(
-                "Служба ZeroDPI не запустилась после обновления ({})",
-                String::from_utf8_lossy(&st.stderr).trim()
-            ));
+            sync_file_if_changed(&src, &dst, 10, std::time::Duration::from_millis(250), || {
+                stop_windivert_drivers(&sc)
+            })
+            .map_err(|e| {
+                if crate::payload::is_transient_lock_error(&e) {
+                    format!(
+                        "Не удалось обновить драйвер {}: файл занят (закройте ZeroDPI, Zapret/winws.exe или антивирус и повторите). ({e})",
+                        dst.display()
+                    )
+                } else {
+                    format!("Не удалось обновить драйвер {}: {e}", dst.display())
+                }
+            })?;
         }
     }
     Ok(())
@@ -954,6 +1088,119 @@ fn same_windows_path(a: &Path, b: &Path) -> bool {
     canon_a
         .to_string_lossy()
         .eq_ignore_ascii_case(&canon_b.to_string_lossy())
+}
+
+fn is_yaml_section_header(line: &str, section: &str) -> bool {
+    if line.is_empty() || line.starts_with(char::is_whitespace) || line.starts_with('#') {
+        return false;
+    }
+    let code = line.split('#').next().unwrap_or("").trim();
+    let Some(rest) = code.strip_prefix(section) else {
+        return false;
+    };
+    rest.trim_start().starts_with(':')
+        && rest
+            .trim_start()
+            .strip_prefix(':')
+            .is_some_and(|after| after.trim().is_empty())
+}
+
+fn patch_safety_discord_udp_true(raw: &str) -> Option<String> {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_nl = raw.ends_with('\n');
+    let mut in_safety = false;
+    let mut changed = false;
+    let mut out_lines = Vec::new();
+
+    for line in raw.lines() {
+        let mut next_line = line.to_string();
+        if !line.is_empty() && !line.starts_with(char::is_whitespace) && !line.starts_with('#') {
+            in_safety = is_yaml_section_header(line, "safety");
+        } else if in_safety
+            && (line.starts_with(' ') || line.starts_with('\t'))
+            && !line.trim_start().starts_with('#')
+        {
+            let (code, comment) = match line.find('#') {
+                Some(idx) => (&line[..idx], &line[idx..]),
+                None => (line, ""),
+            };
+            if let Some((lhs, rhs)) = code.split_once(':')
+                && lhs.trim() == "discord_any_udp_port"
+                && rhs.trim() == "false"
+                && let Some(rel_pos) = rhs.find("false")
+            {
+                let indent_and_key = &code[..lhs.len() + 1];
+                let rhs_prefix = &rhs[..rel_pos];
+                let rhs_suffix = &rhs[rel_pos + "false".len()..];
+                next_line = format!("{indent_and_key}{rhs_prefix}true{rhs_suffix}{comment}");
+                changed = true;
+            }
+        }
+        out_lines.push(next_line);
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let mut result = out_lines.join(eol);
+    if had_trailing_nl && !result.ends_with(eol) {
+        result.push_str(eol);
+    }
+    Some(result)
+}
+
+fn migrate_discord_udp_default_once(target_dir: &Path, already_migrated: bool) -> bool {
+    if already_migrated {
+        return true;
+    }
+
+    let mut all_ok = true;
+    let local_cfg = target_dir.join("config.yaml");
+    if local_cfg.is_file() {
+        match fs::read_to_string(&local_cfg) {
+            Ok(raw) => {
+                if let Some(updated) = patch_safety_discord_udp_true(&raw)
+                    && crate::payload::atomic_write_relative(
+                        target_dir,
+                        "config.yaml",
+                        updated.as_bytes(),
+                    )
+                    .is_err()
+                {
+                    all_ok = false;
+                }
+            }
+            Err(_) => all_ok = false,
+        }
+    }
+
+    #[cfg(windows)]
+    if let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        let pd_dir = PathBuf::from(pd.trim()).join("ZeroDPI");
+        let pd_cfg = pd_dir.join("config.yaml");
+        if pd_cfg.is_file() {
+            match fs::read_to_string(&pd_cfg) {
+                Ok(raw) => {
+                    if let Some(updated) = patch_safety_discord_udp_true(&raw)
+                        && crate::payload::atomic_write_relative(
+                            &pd_dir,
+                            "config.yaml",
+                            updated.as_bytes(),
+                        )
+                        .is_err()
+                    {
+                        all_ok = false;
+                    }
+                }
+                Err(_) => all_ok = false,
+            }
+        }
+    }
+
+    all_ok
 }
 
 #[cfg(windows)]
@@ -1109,6 +1356,40 @@ fn start_menu_dir() -> PathBuf {
         .join("ZeroDPI")
 }
 
+fn remove_tray_shortcuts_in_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        for name in ["ZeroDPI Tray.lnk", "ZeroDPI-Tray.lnk"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+    }
+}
+
+fn cleanup_legacy_tray_shortcuts() {
+    let mut dirs = vec![start_menu_dir()];
+    if let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        dirs.push(
+            PathBuf::from(pd.trim())
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("ZeroDPI"),
+        );
+    }
+    let user_desktop = desktop_shortcut_path();
+    if let Some(parent) = user_desktop.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Ok(public_dir) = std::env::var("PUBLIC")
+        && !public_dir.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(public_dir.trim()).join("Desktop"));
+    }
+    remove_tray_shortcuts_in_dirs(&dirs);
+}
+
 pub fn powershell_path() -> String {
     if let Ok(root) = std::env::var("SystemRoot")
         && !root.trim().is_empty()
@@ -1220,6 +1501,7 @@ mod tests {
                 "bin/WinDivert.dll".to_string(),
                 "extensions/browser/manifest.json".to_string(),
             ],
+            migrated_discord_udp_v1: false,
         };
         fs::write(
             tmp.join(MANIFEST_FILENAME),
@@ -1233,5 +1515,114 @@ mod tests {
             !tmp.exists(),
             "expected explicit install directory to be removed"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_file_if_changed_skips_locked_identical_driver_without_callback() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp =
+            std::env::temp_dir().join(format!("zerodpi_sync_same_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src = tmp.join("src_WinDivert64.sys");
+        let dst = tmp.join("dst_WinDivert64.sys");
+        let bytes = b"IDENTICAL_SYS_PAYLOAD";
+        fs::write(&src, bytes).unwrap();
+        fs::write(&dst, bytes).unwrap();
+
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dst)
+            .unwrap();
+
+        let mut called = 0usize;
+        sync_file_if_changed(&src, &dst, 2, std::time::Duration::from_millis(10), || {
+            called += 1;
+        })
+        .unwrap();
+        assert_eq!(called, 0);
+
+        drop(lock_handle);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_file_if_changed_calls_unlock_hook_once_and_returns_lock_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp =
+            std::env::temp_dir().join(format!("zerodpi_sync_diff_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src = tmp.join("src_WinDivert64.sys");
+        let dst = tmp.join("dst_WinDivert64.sys");
+        fs::write(&src, b"NEW_SYS_BYTES_V2").unwrap();
+        fs::write(&dst, b"OLD_SYS_BYTES_V1").unwrap();
+
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&dst)
+            .unwrap();
+
+        let mut called = 0usize;
+        let err = sync_file_if_changed(&src, &dst, 2, std::time::Duration::from_millis(10), || {
+            called += 1;
+        })
+        .unwrap_err();
+        assert_eq!(called, 1);
+        assert!(crate::payload::is_transient_lock_error(&err));
+
+        drop(lock_handle);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_patch_safety_discord_udp_true() {
+        let crlf_raw = "other:\r\n  discord_any_udp_port: false\r\nsafety:\r\n  auto_apply: false\r\n  discord_any_udp_port: false # keep comment\r\nhub:\r\n  auto_report: true\r\n";
+        let updated = patch_safety_discord_udp_true(crlf_raw).expect("patches safety");
+        assert_eq!(
+            updated,
+            "other:\r\n  discord_any_udp_port: false\r\nsafety:\r\n  auto_apply: false\r\n  discord_any_udp_port: true # keep comment\r\nhub:\r\n  auto_report: true\r\n"
+        );
+
+        let lf_raw = "safety: # section\n  discord_any_udp_port: false\n";
+        assert_eq!(
+            patch_safety_discord_udp_true(lf_raw).as_deref(),
+            Some("safety: # section\n  discord_any_udp_port: true\n")
+        );
+
+        assert!(patch_safety_discord_udp_true("safety:\n  discord_any_udp_port: true\n").is_none());
+        assert!(patch_safety_discord_udp_true("safety:\n  auto_apply: false\n").is_none());
+    }
+
+    #[test]
+    fn test_remove_tray_shortcuts_in_dirs_keeps_app_shortcuts() {
+        let tmp =
+            std::env::temp_dir().join(format!("zerodpi_tray_lnk_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let keep_main = tmp.join("ZeroDPI.lnk");
+        let keep_cli = tmp.join("ZeroDPI CLI.lnk");
+        let rm_space = tmp.join("ZeroDPI Tray.lnk");
+        let rm_dash = tmp.join("ZeroDPI-Tray.lnk");
+        for p in [&keep_main, &keep_cli, &rm_space, &rm_dash] {
+            fs::write(p, b"LNK").unwrap();
+        }
+
+        remove_tray_shortcuts_in_dirs(std::slice::from_ref(&tmp));
+        assert!(keep_main.is_file());
+        assert!(keep_cli.is_file());
+        assert!(!rm_space.exists());
+        assert!(!rm_dash.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

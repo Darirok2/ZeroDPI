@@ -299,13 +299,13 @@ fn ffi_null_safety_validation_export_sync_and_lifecycle_roundtrip() {
         serde_json::from_str(&take_c_string_and_free(zerodpi_mobile_stats_json())).unwrap();
     assert!(!post_stop_snap.running);
 
-    // Probe candidates FFI (null defaults to fast, explicit full returns 9)
+    // Probe candidates FFI (null defaults to fast=8, explicit full returns 14)
     let cand_fast: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
         zerodpi_mobile_probe_candidates_json(std::ptr::null())
     }))
     .unwrap();
     assert_eq!(cand_fast["ok"], true);
-    assert_eq!(cand_fast["candidates"].as_array().unwrap().len(), 5);
+    assert_eq!(cand_fast["candidates"].as_array().unwrap().len(), 8);
 
     let full_cstr = CString::new("full").unwrap();
     let cand_full: serde_json::Value = serde_json::from_str(&take_c_string_and_free(unsafe {
@@ -313,7 +313,7 @@ fn ffi_null_safety_validation_export_sync_and_lifecycle_roundtrip() {
     }))
     .unwrap();
     assert_eq!(cand_full["ok"], true);
-    assert_eq!(cand_full["candidates"].as_array().unwrap().len(), 9);
+    assert_eq!(cand_full["candidates"].as_array().unwrap().len(), 16);
 
     // Offline auto-probe FFI roundtrip
     let closed_port = {
@@ -336,7 +336,7 @@ fn ffi_null_safety_validation_export_sync_and_lifecycle_roundtrip() {
     .unwrap();
     assert_eq!(probe_resp["ok"], true);
     assert_eq!(probe_resp["targets_tested"], 1);
-    assert_eq!(probe_resp["candidates"].as_array().unwrap().len(), 5);
+    assert_eq!(probe_resp["candidates"].as_array().unwrap().len(), 8);
 }
 
 #[tokio::test]
@@ -438,7 +438,7 @@ fn android_project_structure_and_required_files_exist() {
     )
     .unwrap();
     assert!(manifest.contains("android.permission.CAMERA"));
-    assert!(activity.contains("tg://proxy?server=127.0.0.1&port=1080&secret="));
+    assert!(activity.contains("tg://proxy?server=127.0.0.1&port=14443&secret="));
     assert!(activity.contains("zdpi-qr1:"));
     assert!(activity.contains("zdpi-sync1:"));
     assert!(activity.contains("ScanContract"));
@@ -539,4 +539,186 @@ fn compact_qr_vpn_validation_and_happ_personal_vpn_work() {
         generate_happ_chain_config(&sub_cfg).is_err(),
         "unresolved HTTPS subscription URL must not emit invalid outbound"
     );
+}
+
+#[test]
+fn pc_genome_translates_branches_through_qr_and_sync_into_mobile_runtime() {
+    use zerodpi_core::sync_bundle::{SyncBundleV1, encode_sync_code};
+    use zerodpi_engine::genome::SplitPos;
+    use zerodpi_mobile::{MobileBranchMap, MobileDesyncKind, parse_sync_bundle};
+
+    let _guard = FFI_RUNTIME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let genome = StrategyGenome {
+        id: "coevolved-super-pc".to_string(),
+        name: "Coevolved Super (PC)".to_string(),
+        branches: vec![
+            BranchPolicy {
+                branch: BranchKind::TcpGoogle,
+                enabled: true,
+                actions: vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
+                fooling: vec![FoolingMode::Ts],
+                split_pos: vec![SplitPos::Abs(1)],
+                repeats: 5,
+                ..Default::default()
+            },
+            BranchPolicy {
+                branch: BranchKind::TcpGeneral443,
+                enabled: true,
+                actions: vec![DesyncAction::Multisplit],
+                fooling: vec![FoolingMode::None],
+                split_pos: vec![SplitPos::Abs(1)],
+                ..Default::default()
+            },
+        ],
+    };
+    let tg = SyncTgProxyConfig {
+        enabled: true,
+        listen_addr: "127.0.0.1:1080".to_string(),
+        relay_url: None,
+        split_client_hello: true,
+    };
+
+    let qr_code =
+        encode_compact_qr_code(&genome, &tg, &["discord.com".to_string()]).expect("compact QR");
+    let imported_qr = parse_sync_bundle(&qr_code).expect("parse compact QR");
+    assert_eq!(
+        imported_qr.desync_kind,
+        Some(MobileDesyncKind::TlsRecordSplit)
+    );
+    assert_eq!(imported_qr.split_chunk_len, Some(1));
+    let qr_map: MobileBranchMap = imported_qr.branch_policies.expect("qr branch_policies");
+    let qr_google = qr_map.google.expect("qr google branch");
+    assert_eq!(qr_google.desync_kind, MobileDesyncKind::TcpFakeHead);
+    assert_eq!(qr_google.split_chunk_len, 1);
+    assert_eq!(qr_google.fake_ttl, Some(5));
+    let qr_general = qr_map.general.expect("qr general branch");
+    assert_eq!(qr_general.desync_kind, MobileDesyncKind::TlsRecordSplit);
+    assert_eq!(qr_general.split_chunk_len, 1);
+
+    let bundle = SyncBundleV1::from_genome(
+        &genome,
+        "windows",
+        tg,
+        vec!["discord.com".to_string()],
+        Vec::new(),
+    )
+    .expect("from_genome");
+    let sync_code = encode_sync_code(&bundle, true).expect("encode sync1");
+    let imported_sync = parse_sync_bundle(&sync_code).expect("parse zdpi-sync1");
+    assert_eq!(
+        imported_sync.desync_kind,
+        Some(MobileDesyncKind::TlsRecordSplit)
+    );
+    let sync_map = imported_sync.branch_policies.expect("sync branch_policies");
+    assert_eq!(
+        sync_map.google.expect("sync google branch").desync_kind,
+        MobileDesyncKind::TcpFakeHead
+    );
+    assert_eq!(
+        sync_map.general.expect("sync general branch").desync_kind,
+        MobileDesyncKind::TlsRecordSplit
+    );
+
+    let cfg = MobileConfig {
+        mode: AndroidCompatMode::ModeBUnifiedVpn,
+        listen_addr: "127.0.0.1:10808".to_string(),
+        tg_proxy_addr: Some("127.0.0.1:1080".to_string()),
+        strategy_share_code: imported_sync.strategy_share_code,
+        desync_kind: imported_qr.desync_kind,
+        split_chunk_len: imported_qr.split_chunk_len.unwrap_or(2),
+        fake_ttl: imported_qr.fake_ttl,
+        branch_policies: Some(qr_map),
+        needs_tunnel: imported_qr.needs_tunnel,
+        ..Default::default()
+    };
+    cfg.validate().expect("translated mobile config validates");
+}
+
+#[test]
+fn direct_domains_enable_doh_diagnostics_and_hub_top_work() {
+    use zerodpi_mobile::{
+        MobileDomainDiagStatus, diagnostics_json_str, is_domain_in_list,
+        parse_hub_top_response_json, zerodpi_mobile_diagnostics_json,
+        zerodpi_mobile_fetch_hub_top_json,
+    };
+
+    let cfg = MobileConfig {
+        direct_domains: vec!["*.gosuslugi.ru".to_string(), "rzd.ru".to_string()],
+        enable_doh: false,
+        ..Default::default()
+    };
+    cfg.validate().expect("valid direct_domains config");
+    assert!(is_domain_in_list("esia.gosuslugi.ru", &cfg.direct_domains));
+    assert!(is_domain_in_list("rzd.ru:443", &cfg.direct_domains));
+    assert!(!is_domain_in_list("youtube.com", &cfg.direct_domains));
+
+    let bad = MobileConfig {
+        direct_domains: vec!["bad domain.ru".to_string()],
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    let diag: serde_json::Value = serde_json::from_str(&diagnostics_json_str()).unwrap();
+    assert_eq!(diag["ok"], true);
+    assert!(diag["logs"].is_array());
+    assert!(diag["stats"]["doh_queries"].is_number());
+
+    let ffi_diag = take_c_string_and_free(zerodpi_mobile_diagnostics_json());
+    let ffi_diag_val: serde_json::Value = serde_json::from_str(&ffi_diag).unwrap();
+    assert_eq!(ffi_diag_val["ok"], true);
+
+    let bad_hub_url = CString::new("http://insecure.example").unwrap();
+    let bad_hub_resp =
+        take_c_string_and_free(unsafe { zerodpi_mobile_fetch_hub_top_json(bad_hub_url.as_ptr()) });
+    let bad_hub_val: serde_json::Value = serde_json::from_str(&bad_hub_resp).unwrap();
+    assert_eq!(bad_hub_val["ok"], false);
+
+    let freeze_json = serde_json::to_string(&MobileDomainDiagStatus::Freeze16kb).unwrap();
+    assert_eq!(freeze_json, "\"freeze_16kb\"");
+
+    use zerodpi_engine::genome::SplitPos;
+    let genome = StrategyGenome {
+        id: "general-alt".to_string(),
+        name: "general (ALT)".to_string(),
+        branches: vec![BranchPolicy {
+            branch: BranchKind::TcpGeneral443,
+            enabled: true,
+            actions: vec![DesyncAction::Multisplit],
+            fooling: vec![FoolingMode::None],
+            split_pos: vec![SplitPos::Abs(1)],
+            ..Default::default()
+        }],
+    };
+    let share = genome.to_share_code().expect("share code");
+    let sample_hub_json = serde_json::json!([{
+        "rank": 1,
+        "short_hash": "deadbeef1234",
+        "name": "general (ALT)",
+        "share_code": share,
+        "score": 0.96,
+        "median_latency_ms": 48,
+        "report_count": 21,
+        "works_reviews": 19,
+        "broken_reviews": 1
+    }])
+    .to_string();
+    let raw_hub_out = parse_hub_top_response_json("https://zerodpi.space", &sample_hub_json);
+    let hub_out: serde_json::Value = serde_json::from_str(&raw_hub_out).unwrap();
+    assert_eq!(hub_out["ok"], true, "unexpected hub_out: {raw_hub_out}");
+    let items = hub_out["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "general (ALT)");
+    assert!(items[0]["desync_kind"].is_string());
+}
+
+#[test]
+fn mobile_config_uses_port_14443_and_validates_cfproxy_relays() {
+    let mut cfg = MobileConfig::default();
+    assert_eq!(cfg.tg_proxy_addr.as_deref(), Some("127.0.0.1:14443"));
+    cfg.tg_relay_url = Some("cfproxy://example.com".to_string());
+    assert!(cfg.validate().is_ok());
+
+    cfg.tg_relay_url = Some("cfproxy://".to_string());
+    assert!(cfg.validate().is_err());
 }

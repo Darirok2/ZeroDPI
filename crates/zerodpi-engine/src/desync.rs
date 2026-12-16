@@ -465,8 +465,11 @@ fn is_fatal_tls_alert(payload: &[u8]) -> bool {
 }
 
 fn select_reflex_branch(dst_port: u16, policy: &CompiledPolicy) -> Option<BranchKind> {
-    if dst_port == 80 && policy.branches.contains_key(&BranchKind::TcpGeneral80) {
-        return Some(BranchKind::TcpGeneral80);
+    if dst_port == 80 {
+        return policy
+            .branches
+            .contains_key(&BranchKind::TcpGeneral80)
+            .then_some(BranchKind::TcpGeneral80);
     }
     if policy.branches.contains_key(&BranchKind::TcpGeneral443) {
         return Some(BranchKind::TcpGeneral443);
@@ -873,7 +876,9 @@ fn match_tcp_branch(
         if d == MatchDecision::Excluded {
             return (MatchDecision::Excluded, BranchKind::TcpDiscordMedia);
         }
-        if d == MatchDecision::Included && matches!(dst_port, 2053 | 2083 | 2087 | 2096 | 8443) {
+        if d == MatchDecision::Included
+            && matches!(dst_port, 443 | 2053 | 2083 | 2087 | 2096 | 8443)
+        {
             return (MatchDecision::Included, BranchKind::TcpDiscordMedia);
         }
     }
@@ -900,9 +905,12 @@ fn match_tcp_branch(
         }
     }
 
-    if dst_port == 80 && policy.branches.contains_key(&BranchKind::TcpGeneral80) {
-        let d = policy.general_matcher.evaluate(host, Some(dst_ip));
-        return (d, BranchKind::TcpGeneral80);
+    if dst_port == 80 {
+        if policy.branches.contains_key(&BranchKind::TcpGeneral80) {
+            let d = policy.general_matcher.evaluate(host, Some(dst_ip));
+            return (d, BranchKind::TcpGeneral80);
+        }
+        return (MatchDecision::NoMatch, BranchKind::TcpGeneral80);
     }
 
     if policy.branches.contains_key(&BranchKind::TcpGeneral443) {
@@ -926,21 +934,7 @@ fn craft_tcp_desync_sequence(
     let bp = &branch.policy;
     let fake_opts = build_fake_opts(bp, parsed, synack_ttl);
 
-    // 1. Emit fake ClientHello/HTTP packet(s) only on the initial chunk
-    if !is_continuation_chunk
-        && bp.actions.contains(&DesyncAction::Fake)
-        && !branch.fake_payload_bytes.is_empty()
-    {
-        for _ in 0..bp.repeats.max(1) {
-            if let Some(pkt) =
-                build_tcp_packet(raw, parsed, &branch.fake_payload_bytes, fake_opts.clone())
-            {
-                out.push(pkt);
-            }
-        }
-    }
-
-    // 2. Determine split strategy
+    // Determine split strategy before emitting initial fakes so badseq repeat caps know the mode
     let has_hostfake = bp.actions.contains(&DesyncAction::Hostfakesplit);
     let has_fakedsplit = bp.actions.contains(&DesyncAction::Fakedsplit)
         || bp.actions.contains(&DesyncAction::Fakeddisorder);
@@ -950,8 +944,45 @@ fn craft_tcp_desync_sequence(
         && !has_fakedsplit
         && !has_multisplit
         && bp.actions.contains(&DesyncAction::TlsRecordSplit);
+    let has_continuation_fake_fallback = !has_hostfake
+        && !has_fakedsplit
+        && !has_multisplit
+        && !bp.actions.contains(&DesyncAction::TlsRecordSplit)
+        && is_continuation_chunk
+        && bp.actions.contains(&DesyncAction::Fake);
     let is_disorder = bp.actions.contains(&DesyncAction::Multidisorder)
         || bp.actions.contains(&DesyncAction::Fakeddisorder);
+
+    // Avoid triggering 3-dupACK Fast Retransmit on Windows when fakes rely solely on badseq/ack
+    // (including when FoolingMode::Ts falls back to badseq because TCP Timestamps are disabled).
+    let ts_effective = fake_opts.ts_increment.is_some() && parsed.ts_val_offset.is_some();
+    let badseq_only_fooling = (fake_opts.seq_delta != 0 || fake_opts.ack_delta != 0)
+        && fake_opts.ttl.is_none()
+        && !fake_opts.bad_sum
+        && !fake_opts.add_md5sig
+        && !fake_opts.data_no_ack
+        && !fake_opts.hop_by_hop
+        && !ts_effective;
+    let fake_repeats = if badseq_only_fooling {
+        let cap = if has_fakedsplit || has_hostfake { 1 } else { 2 };
+        bp.repeats.clamp(1, cap)
+    } else {
+        bp.repeats.max(1)
+    };
+
+    // 1. Emit fake ClientHello/HTTP packet(s) only on the initial chunk
+    if !is_continuation_chunk
+        && bp.actions.contains(&DesyncAction::Fake)
+        && !branch.fake_payload_bytes.is_empty()
+    {
+        for _ in 0..fake_repeats {
+            if let Some(pkt) =
+                build_tcp_packet(raw, parsed, &branch.fake_payload_bytes, fake_opts.clone())
+            {
+                out.push(pkt);
+            }
+        }
+    }
 
     if has_hostfake && let Some((host_start, host_end)) = resolve_host_bounds(l7, payload.len()) {
         let fake_host = branch.fake_host_name.as_deref().unwrap_or("www.google.com");
@@ -988,22 +1019,26 @@ fn craft_tcp_desync_sequence(
         return out;
     }
 
-    if has_multisplit || has_fakedsplit || has_tlsrec_fallback {
-        let fallback_positions = if has_tlsrec_fallback && bp.split_pos.is_empty() {
-            vec![SplitPos::MarkerOffset {
-                marker: "midsld".into(),
-                offset: 0,
-            }]
-        } else {
-            Vec::new()
-        };
+    if has_multisplit || has_fakedsplit || has_tlsrec_fallback || has_continuation_fake_fallback {
+        let fallback_positions =
+            if has_continuation_fake_fallback || (has_tlsrec_fallback && bp.split_pos.is_empty()) {
+                vec![SplitPos::MarkerOffset {
+                    marker: "midsld".into(),
+                    offset: 0,
+                }]
+            } else {
+                Vec::new()
+            };
         let specs = if fallback_positions.is_empty() {
             bp.split_pos.as_slice()
         } else {
             fallback_positions.as_slice()
         };
         let mut positions = resolve_split_positions(specs, l7, payload.len());
-        if has_tlsrec_fallback && positions.is_empty() && payload.len() > 2 {
+        if (has_tlsrec_fallback || has_continuation_fake_fallback)
+            && positions.is_empty()
+            && payload.len() > 2
+        {
             positions.push(1);
         }
         if !positions.is_empty() {
@@ -1033,7 +1068,8 @@ fn craft_tcp_desync_sequence(
                         out.push(p);
                     }
                 }
-                if let Some(ovl) = bp.seqovl
+                if !is_continuation_chunk
+                    && let Some(ovl) = bp.seqovl
                     && ovl > 0
                     && *seq_off == 0
                 {
@@ -1323,7 +1359,7 @@ fn handle_outbound_udp(
     raw: &[u8],
     parsed: &ParsedPacket,
     now_ms: u64,
-    conntrack: &ConntrackState,
+    conntrack: &mut ConntrackState,
     policy: &CompiledPolicy,
     stats: &mut DesyncStats,
     process_role: Option<ProcessRole>,
@@ -1385,6 +1421,11 @@ fn handle_outbound_udp(
         return PacketAction::Pass;
     }
 
+    if is_excluded_udp_dst(parsed.dst_ip, policy) {
+        stats.packets_passed += 1;
+        return PacketAction::Pass;
+    }
+
     let Some(branch) = policy.branches.get(&BranchKind::UdpQuic) else {
         stats.packets_passed += 1;
         return PacketAction::Pass;
@@ -1398,15 +1439,32 @@ fn handle_outbound_udp(
     let quic_info = parse_quic_initial_sni(payload);
     let sni = quic_info.as_ref().and_then(|q| q.sni.as_deref());
 
-    let decision = match policy.general_matcher.evaluate(sni, Some(parsed.dst_ip)) {
+    let mut decision = match policy.general_matcher.evaluate(sni, Some(parsed.dst_ip)) {
         MatchDecision::Included => MatchDecision::Included,
         MatchDecision::Excluded => MatchDecision::Excluded,
         MatchDecision::NoMatch => policy.google_matcher.evaluate(sni, Some(parsed.dst_ip)),
     };
+    if decision == MatchDecision::NoMatch
+        && policy.branches.contains_key(&BranchKind::TcpCloudflare)
+    {
+        decision = policy.cloudflare_matcher.evaluate(sni, Some(parsed.dst_ip));
+    }
+    if decision == MatchDecision::NoMatch
+        && sni.is_none()
+        && conntrack
+            .lookup_included_ip(parsed.dst_ip, now_ms)
+            .is_some()
+    {
+        decision = MatchDecision::Included;
+    }
 
     if decision != MatchDecision::Included {
         stats.packets_passed += 1;
         return PacketAction::Pass;
+    }
+
+    if !is_ip_excluded_in_policy(parsed.dst_ip, policy) {
+        conntrack.record_included_ip(parsed.dst_ip, BranchKind::UdpQuic, now_ms);
     }
 
     let mut out = Vec::with_capacity(branch.policy.repeats as usize + 1);
@@ -1908,5 +1966,80 @@ mod tests {
             PacketAction::Pass
         );
         assert_eq!(stats.reflex_promoted_hosts, 1);
+    }
+
+    #[test]
+    fn test_udp_quic_uses_learned_ip_when_pq_initial_lacks_sni() {
+        let mut inc_hosts = HostMatcher::new();
+        inc_hosts.insert("googlevideo.com");
+        let rm = RuleMatcher {
+            include_hosts: inc_hosts,
+            exclude_hosts: HostMatcher::new(),
+            include_ips: IpMatcher::new(),
+            exclude_ips: IpMatcher::new(),
+        };
+        let genome = StrategyGenome {
+            id: "quic-learned-ip".into(),
+            name: "quic-learned-ip".into(),
+            branches: vec![BranchPolicy {
+                branch: BranchKind::UdpQuic,
+                enabled: true,
+                actions: vec![DesyncAction::Fake],
+                fooling: vec![FoolingMode::BadSum],
+                repeats: 2,
+                ..Default::default()
+            }],
+        };
+        let policy = CompiledPolicy::from_genome_in_memory(&genome, rm.clone(), rm.clone(), rm);
+        let mut ct = ConntrackTable::new();
+        let mut stats = DesyncStats::default();
+
+        let client = [192, 168, 1, 10];
+        let ggc_ip = [142, 250, 74, 14];
+        let excluded_ip = [192, 168, 1, 1];
+
+        // Learn GGC IP via an earlier flow (e.g., TLS ClientHello or first SNI packet)
+        ct.split_mut().0.record_included_ip(
+            IpAddr::V4(Ipv4Addr::from(ggc_ip)),
+            BranchKind::UdpQuic,
+            100,
+        );
+
+        // Construct minimal QUIC v1 Initial Long Header (unreadable SNI -> sni = None)
+        let mut quic_payload = vec![0u8; 1200];
+        quic_payload[0] = 0xc3; // Long header, Initial type 00
+        quic_payload[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+        let udp_len = 8 + quic_payload.len();
+        let total_len = 20 + udp_len;
+        let make_udp = |dst_ip: [u8; 4]| {
+            let mut pkt = vec![0u8; total_len];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = IPPROTO_UDP;
+            pkt[12..16].copy_from_slice(&client);
+            pkt[16..20].copy_from_slice(&dst_ip);
+            recalc_ipv4_checksum(&mut pkt);
+            pkt[20..22].copy_from_slice(&55123u16.to_be_bytes());
+            pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+            pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            pkt[28..].copy_from_slice(&quic_payload);
+            recalc_udp_checksum(&mut pkt);
+            pkt
+        };
+
+        let ggc_pkt = make_udp(ggc_ip);
+        match process_packet(&ggc_pkt, true, 120, &mut ct, &policy, &mut stats) {
+            PacketAction::Replace(pkts) => assert_eq!(pkts.len(), 3), // 2 fakes + 1 real
+            other => panic!("expected QUIC Replace on learned IP, got {other:?}"),
+        }
+        assert_eq!(stats.quic_desynced, 1);
+
+        // Private RFC1918 IP must still pass untouched
+        let exc_pkt = make_udp(excluded_ip);
+        assert_eq!(
+            process_packet(&exc_pkt, true, 130, &mut ct, &policy, &mut stats),
+            PacketAction::Pass
+        );
     }
 }

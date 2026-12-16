@@ -126,7 +126,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
   .c-am { background: rgba(245,158,11,0.14); color: #FBBF24; border: 1px solid rgba(245,158,11,0.42); }
   .c-bad { background: rgba(239,68,68,0.14); color: #FCA5A5; border: 1px solid rgba(239,68,68,0.45); }
 
-  .matrix { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .matrix { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 0; }
   .m-cell { background: var(--inset); border: 1px solid var(--grid); padding: 7px 9px; border-radius: 2px; display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; }
   .seg-bar { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; }
   .seg { height: 6px; background: #1E283B; border-radius: 1px; }
@@ -136,11 +136,11 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
   .lane-row { background: var(--inset); border: 1px solid var(--grid); border-radius: 3px; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .lane-name { font-size: 13px; font-weight: 600; }
   .lane-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; }
-  .bot-2col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .grid-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 9px; }
-  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .m-tile { background: var(--inset); border: 1px solid var(--grid); border-radius: 3px; padding: 9px 10px; }
+  .bot-2col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 9px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .m-tile { background: var(--inset); border: 1px solid var(--grid); border-radius: 3px; padding: 9px 10px; min-width: 0; overflow: hidden; }
 
   .mode-sw, .t-sw { display: inline-flex; background: var(--inset); border: 1px solid var(--grid); border-radius: 2px; padding: 2px; gap: 2px; }
   .mode-opt, .sw-opt { padding: 5px 11px; border-radius: 2px; font-family: var(--mono); font-size: 10px; font-weight: 700; color: var(--muted); cursor: pointer; border: 1px solid transparent; background: transparent; }
@@ -161,6 +161,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
     padding: 7px 10px; font-family: var(--mono); font-size: 11.5px;
   }
   input:focus, select:focus { outline: none; border-color: var(--accent); }
+  .secret-input { -webkit-text-security: disc; }
 
   .log-box {
     min-height: 190px; max-height: 290px; overflow-y: auto; background: #080C12;
@@ -271,7 +272,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="matrix">
             <div class="m-cell"><span style="color:var(--muted);">ПАКЕТЫ</span><span style="font-weight:700;" id="homeSeen">0</span></div>
             <div class="m-cell"><span style="color:var(--muted);">DESYNC</span><span style="color:#4ADE80;font-weight:700;" id="homeDesync">0</span></div>
-            <div class="m-cell"><span style="color:var(--muted);">TG WS</span><span style="color:var(--accent);font-weight:700;" id="homeTg">127.0.0.1:1080</span></div>
+            <div class="m-cell"><span style="color:var(--muted);">TG WS</span><span style="color:var(--accent);font-weight:700;" id="homeTg">127.0.0.1:14443</span></div>
             <div class="m-cell"><span style="color:var(--muted);">БАНК/ИГРЫ</span><span style="color:#4ADE80;font-weight:700;">LOCK</span></div>
           </div>
           <div class="seg-bar" id="homeSegBar">
@@ -285,7 +286,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="lane-list">
             <div class="lane-row"><div><div class="lane-name">Банки РФ, Госуслуги, игры</div><div class="lane-sub">Минимальный пинг, не затрагивается авторефлексом (Банк LOCK)</div></div><span class="chip c-ok">DIRECT</span></div>
             <div class="lane-row"><div><div class="lane-name">YouTube, Discord, Web</div><div class="lane-sub">TLS Split + AutoTTL · локальная десинхронизация</div></div><span class="chip c-cy">TLS SPLIT</span></div>
-            <div class="lane-row"><div><div class="lane-name">Telegram Desktop</div><div class="lane-sub">Встроенный WS-Proxy 127.0.0.1:1080</div></div><span class="chip c-bl">TG-WS</span></div>
+            <div class="lane-row"><div><div class="lane-name">Telegram Desktop</div><div class="lane-sub">Встроенный WS-Proxy 127.0.0.1:14443</div></div><span class="chip c-bl">TG-WS</span></div>
             <div class="lane-row"><div><div class="lane-name">IpBlocked (needs_tunnel)</div><div class="lane-sub">Только домены со строгой IP-блокировкой</div></div><span class="chip c-am">VPN / RELAY</span></div>
           </div>
         </section>
@@ -294,7 +295,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>03 // БЫСТРЫЕ ДЕЙСТВИЯ</span><span class="dim">TG-WS &amp; QR</span></div>
           <div class="bot-2col">
             <div class="lane-row" style="margin:0;">
-              <div><div class="lane-name">Telegram MTProto / WS</div><div class="lane-sub">127.0.0.1:1080 · подключение в 1 клик</div></div>
+              <div><div class="lane-name">Telegram MTProto / WS</div><div class="lane-sub">127.0.0.1:14443 · подключение в 1 клик</div></div>
               <div style="display:flex;gap:6px;">
                 <button class="btn btn-cta" id="btnHomeConnectTg" type="button">Подключить TG</button>
                 <button class="btn btn-cy" type="button" data-tab="tgws">Настроить</button>
@@ -314,8 +315,8 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
           <div class="sec-head"><span>01 // АВТОПОДБОР СТРАТЕГИЙ</span><span class="dim">БЕЗ ОЦЕНКИ ВРЕМЕНИ</span></div>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
             <div class="mode-sw">
-              <button class="mode-opt active" id="probeModeQuick" type="button" data-probe-mode="quick">БЫСТРЫЙ</button>
-              <button class="mode-opt" id="probeModeFull" type="button" data-probe-mode="full">ПОЛНЫЙ</button>
+              <button class="mode-opt active" id="probeModeQuick" type="button" data-probe-mode="quick">БЫСТРЫЙ (12×3)</button>
+              <button class="mode-opt" id="probeModeFull" type="button" data-probe-mode="full">ПОЛНЫЙ (24×8)</button>
             </div>
             <div style="font-family:var(--mono);font-size:11px;color:var(--muted);flex:1;" id="probeSummary">Готово к запуску автоподбора на вашей линии</div>
             <button class="btn btn-cta" id="btnStartProbe" type="button">Запустить автоподбор</button>
@@ -329,7 +330,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         </section>
 
         <section class="block">
-          <div class="sec-head"><span>02 // ВСТРОЕННЫЕ И ЛОКАЛЬНЫЕ СТРАТЕГИИ</span><span class="dim">1-CLICK APPLY</span></div>
+          <div class="sec-head"><span>02 // ВСТРОЕННЫЕ И ЛОКАЛЬНЫЕ СТРАТЕГИИ</span><span class="dim" id="probeCandsMeta">1-CLICK APPLY</span></div>
           <div id="probeCandidates" style="display:flex;flex-direction:column;gap:8px;"></div>
         </section>
 
@@ -352,17 +353,17 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <section class="block">
           <div class="sec-head"><span>01 // 4 ПОЛОСЫ ТРАФИКА</span><span class="dim">КАК НА ANDROID</span></div>
           <div class="grid-4">
-            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-ok">DIRECT</span><strong id="cntDirect">0</strong></div><div style="font-size:11px;color:var(--muted);">Банки РФ, Госуслуги, игры</div></div>
-            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-cy">TLS SPLIT</span><strong id="cntSplit">0</strong></div><div style="font-size:11px;color:var(--muted);">YouTube, Discord, Web</div></div>
-            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-bl">TG-WS</span><strong>5 DC</strong></div><div style="font-size:11px;color:var(--muted);">WS 127.0.0.1:1080</div></div>
-            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-am">VPN / RELAY</span><strong>KEY</strong></div><div style="font-size:11px;color:var(--muted);">Только IP-блоки</div></div>
+            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-ok">DIRECT</span><strong id="cntDirect">Щит</strong></div><div style="font-size:11px;color:var(--muted);">Банки РФ, Госуслуги, игры</div></div>
+            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-cy">TLS SPLIT</span><strong id="cntSplit">База</strong></div><div style="font-size:11px;color:var(--muted);">YouTube, Discord, Web</div></div>
+            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-bl">TG-WS</span><strong>5 DC</strong></div><div style="font-size:11px;color:var(--muted);">WS 127.0.0.1:14443</div></div>
+            <div class="m-tile"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><span class="chip c-am">VPN / RELAY</span><strong id="cntVpn">НЕТ</strong></div><div style="font-size:11px;color:var(--muted);">Только IP-блоки</div></div>
           </div>
         </section>
 
         <section class="block">
           <div class="sec-head"><span>02 // ДОМЕНЫ И БАНКОВСКИЙ ЩИТ</span><span class="dim">БАНК LOCK</span></div>
           <div style="display:flex;gap:8px;margin-bottom:10px;">
-            <input id="routeDomainIn" style="flex:1;" placeholder="Введите домен, например x.com или openai.com">
+            <input id="routeDomainIn" type="text" autocomplete="off" spellcheck="false" style="flex:1;" placeholder="Введите домен, например x.com или openai.com">
             <select id="routeLaneIn">
               <option value="split">TLS SPLIT (обход DPI)</option>
               <option value="direct">DIRECT (исключение)</option>
@@ -375,7 +376,7 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         <section class="block">
           <div class="sec-head"><span>03 // ЛИЧНЫЙ VPN-КЛЮЧ ДЛЯ NEEDS_TUNNEL</span><span class="dim" id="vpnKeyBadge">НЕ ЗАДАН</span></div>
           <div style="display:flex;gap:8px;margin-bottom:8px;">
-            <input id="vpnKeyIn" type="password" style="flex:1;" placeholder="https://sub.example.com/... · vless:// · trojan:// · hy2:// · ss:// · wg://">
+            <input id="vpnKeyIn" type="text" class="secret-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" name="zerodpi_vpn_uri" style="flex:1;" placeholder="https://sub... · vless:// · trojan:// · hy2:// · ss:// · wg://">
             <button class="btn btn-cta" id="btnSaveVpnKey" type="button">Сохранить ключ</button>
             <button class="btn btn-stop" id="btnClearVpnKey" type="button">Очистить</button>
           </div>
@@ -399,19 +400,19 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
       <!-- TAB 04: TG-WS -->
       <div id="tabTgws" style="display:none;flex-direction:column;gap:12px;">
         <section class="block block-ok" id="tgwsMainBlock">
-          <div class="sec-head"><span>01 // ЛОКАЛЬНЫЙ ПРОКСИ (MTPROTO + SOCKS5)</span><span class="dim">127.0.0.1:1080</span></div>
+          <div class="sec-head"><span>01 // ЛОКАЛЬНЫЙ ПРОКСИ (MTPROTO + SOCKS5)</span><span class="dim">127.0.0.1:14443</span></div>
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
             <div>
               <div style="font-family:var(--mono);font-size:20px;font-weight:700;display:flex;align-items:center;gap:10px;">
-                127.0.0.1:1080 <span class="chip" id="tgwsChip">ПРОВЕРКА</span>
+                127.0.0.1:14443 <span class="chip" id="tgwsChip">ПРОВЕРКА</span>
               </div>
-              <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;">MTProto Obfuscated2 (рекомендуется) + SOCKS5 → wss://kws*.web.telegram.org</div>
+              <div style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:4px;">MTProto Obfuscated2 (рекомендуется) + SOCKS5 → DC2/DC4 (149.154.167.220) + WSS</div>
               <div style="font-family:var(--mono);font-size:10.5px;color:#FCA5A5;margin-top:4px;display:none;" id="tgwsErrLine"></div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn btn-cy" id="btnConnectTg" type="button">⚡ Подключить Telegram</button>
               <button class="btn" id="btnCopyTgMtproto" type="button">Копировать tg://proxy</button>
-              <button class="btn" id="btnCopyTgSocks" type="button" data-copy="tg://socks?server=127.0.0.1&amp;port=1080">Копировать tg://socks</button>
+              <button class="btn" id="btnCopyTgSocks" type="button" data-copy="tg://socks?server=127.0.0.1&amp;port=14443">Копировать tg://socks</button>
               <button class="btn btn-cta" id="btnToggleTgws" type="button">Запустить прокси</button>
             </div>
           </div>
@@ -424,33 +425,65 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
         </section>
 
         <section class="block">
-          <div class="sec-head"><span>02 // TELEGRAM DC1–DC5</span><span class="dim">KWS*.WEB.TELEGRAM.ORG</span></div>
-          <div class="grid-5">
-            <div class="m-tile"><strong>DC1</strong><div style="font-size:11px;color:var(--muted);">Miami</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;">kws1.web.telegram.org</div></div>
-            <div class="m-tile" style="border-color:rgba(34,211,238,0.5);"><strong>DC2</strong><div style="font-size:11px;color:var(--muted);">Amsterdam</div><div style="font-family:var(--mono);font-size:10px;color:var(--accent);">kws2.web.telegram.org</div></div>
-            <div class="m-tile"><strong>DC3</strong><div style="font-size:11px;color:var(--muted);">Miami</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;">kws3.web.telegram.org</div></div>
-            <div class="m-tile"><strong>DC4</strong><div style="font-size:11px;color:var(--muted);">Amsterdam</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;">kws4.web.telegram.org</div></div>
-            <div class="m-tile"><strong>DC5</strong><div style="font-size:11px;color:var(--muted);">Singapore</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;">kws5.web.telegram.org</div></div>
+          <div class="sec-head">
+            <span>02 // TELEGRAM DC1–DC5</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="dim">KWS*.WEB.TELEGRAM.ORG</span>
+              <button class="btn" id="btnProbeTgDcs" type="button" style="height:24px;padding:0 10px;font-size:10px;">Проверить DC1–DC5</button>
+            </div>
           </div>
+          <div class="grid-5">
+            <div class="m-tile" id="dcTile1"><strong>DC1</strong><div style="font-size:11px;color:var(--muted);">Miami</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">kws1.web.telegram.org</div><div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:4px;" id="dcStatus1">—</div></div>
+            <div class="m-tile" id="dcTile2" style="border-color:rgba(34,211,238,0.5);"><strong>DC2</strong><div style="font-size:11px;color:var(--muted);">Amsterdam</div><div style="font-family:var(--mono);font-size:10px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">kws2.web.telegram.org</div><div style="font-family:var(--mono);font-size:10px;color:var(--accent);margin-top:4px;" id="dcStatus2">149.154.167.220</div></div>
+            <div class="m-tile" id="dcTile3"><strong>DC3</strong><div style="font-size:11px;color:var(--muted);">Miami</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">kws3.web.telegram.org</div><div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:4px;" id="dcStatus3">—</div></div>
+            <div class="m-tile" id="dcTile4" style="border-color:rgba(34,211,238,0.35);"><strong>DC4</strong><div style="font-size:11px;color:var(--muted);">Amsterdam</div><div style="font-family:var(--mono);font-size:10px;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">kws4.web.telegram.org</div><div style="font-family:var(--mono);font-size:10px;color:var(--accent);margin-top:4px;" id="dcStatus4">149.154.167.220</div></div>
+            <div class="m-tile" id="dcTile5"><strong>DC5</strong><div style="font-size:11px;color:var(--muted);">Singapore</div><div style="font-family:var(--mono);font-size:10px;color:#6E829F;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">kws5.web.telegram.org</div><div style="font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:4px;" id="dcStatus5">—</div></div>
+          </div>
+        </section>
+
+        <section class="block">
+          <div class="sec-head"><span>03 // WSS-РЕЛЕЙ ДЛЯ DC1 / DC3 / DC5 (ОПЦИОНАЛЬНО)</span><span class="dim">CF WORKER / FALLBACK</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input type="text" id="tgwsRelayInput" autocomplete="off" spellcheck="false" placeholder="wss://your-worker.workers.dev" style="flex:1;min-width:240px;height:34px;background:var(--inset);border:1px solid var(--grid);color:var(--text);padding:0 10px;font-family:var(--mono);font-size:11.5px;">
+            <button class="btn btn-cta" id="btnSaveTgRelay" type="button">Сохранить</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);margin-top:6px;">DC2 и DC4 работают напрямую через <code>149.154.167.220</code>. Если нужны каналы/медиа на заблокированных DC1, DC3 или DC5 — укажите свой WSS-релей (например, Cloudflare Worker); для DC2/DC4 останется быстрый прямой канал.</div>
         </section>
       </div>
 
       <!-- TAB 05: DIAG -->
       <div id="tabDiag" style="display:none;flex-direction:column;gap:12px;">
         <section class="block block-cy">
-          <div class="sec-head"><span>01 // ДИАГНОСТИКА КОНФЛИКТОВ И ЛИНИИ</span><span class="dim">ZERODPI DOCTOR</span></div>
+          <div class="sec-head"><span>01 // ЗАПИСЬ ТРАФИКА И ОТЧЁТ</span><span class="dim" id="diagTraceBadge">ЗАПИСЬ ВЫКЛ</span></div>
+          <div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin-bottom:10px;">
+            Чтобы не гадать, почему не открываются демки или звонок Discord: <b>1)</b> нажмите <b>Начать запись</b>, <b>2)</b> включите демку/звонок на 15–30 сек, <b>3)</b> нажмите <b>Собрать отчёт (.txt)</b> и отправьте файл (VPN-ключи, подписки и токены вырезаются автоматически).
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button class="btn btn-cy" id="btnToggleTrace" type="button">Начать запись (3 мин)</button>
+            <button class="btn btn-cta" id="btnExportDiag" type="button">Собрать отчёт (.txt)</button>
+            <button class="btn" id="btnOpenLogsDir" type="button">Открыть папку логов</button>
+            <a class="btn" id="btnDownloadDiag" href="#" style="display:none;text-decoration:none;align-items:center;">Скачать .txt</a>
+          </div>
+          <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:8px;word-break:break-all;" id="diagExportInfo">Папки логов: %ProgramData%\ZeroDPI\logs · &lt;папка установки&gt;\logs</div>
+        </section>
+
+        <section class="block">
+          <div class="sec-head"><span>02 // ДИАГНОСТИКА КОНФЛИКТОВ И ЛИНИИ</span><span class="dim">ZERODPI DOCTOR</span></div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
-            <div style="font-size:13px;color:var(--muted);">Проверяет права, конфликты <code>winws</code> / <code>GoodbyeDPI</code> / <code>WinDivert</code>, защиту игр Riot и связь с <code>zerodpi.space</code>.</div>
+            <div style="font-size:13px;color:var(--muted);">Проверяет права, конфликты <code>winws</code> / <code>GoodbyeDPI</code> / <code>WinDivert</code>, фильтр портов, адаптеры, защиту игр Riot и связь с <code>zerodpi.space</code>.</div>
             <button class="btn btn-cta" id="btnRunDiag" type="button">Запустить Doctor</button>
           </div>
         </section>
 
         <section class="block">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding-bottom:5px;border-bottom:1px solid var(--grid);">
-            <span style="font-family:var(--mono);font-size:10.5px;font-weight:600;color:var(--accent);">02 // ЖУРНАЛ И РЕЗУЛЬТАТ ПРОВЕРКИ</span>
-            <button class="btn" id="btnRefreshDiagLogs" type="button" style="height:26px;padding:0 10px;font-size:10px;">↻ Обновить</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;padding-bottom:5px;border-bottom:1px solid var(--grid);gap:8px;">
+            <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span style="font-family:var(--mono);font-size:10.5px;font-weight:600;color:var(--accent);">03 // ЖУРНАЛ И РЕЗУЛЬТАТ ПРОВЕРКИ</span>
+              <span class="dim" id="diagLogFile" style="margin-left:8px;font-size:10px;"></span>
+            </div>
+            <button class="btn" id="btnRefreshDiagLogs" type="button" style="height:26px;padding:0 10px;font-size:10px;flex-shrink:0;">↻ Обновить</button>
           </div>
-          <div class="log-box" id="diagLog">Загрузка логов...</div>
+          <div class="log-box" id="diagLog" style="max-height:340px;">Загрузка логов...</div>
         </section>
       </div>
 
@@ -503,8 +536,29 @@ pub const INDEX_HTML: &str = r#####"<!DOCTYPE html>
               </div>
             </div>
             <div class="lane-row">
-              <div><strong>Расширение браузера (127.0.0.1:18499)</strong><div class="lane-sub">Токен хранится в %LOCALAPPDATA%\ZeroDPI\tray-bridge.token</div></div>
-              <button class="btn btn-cy" id="btnCopyTrayToken" type="button">Копировать токен расширения</button>
+              <div><strong>Широкие UDP-порты Discord (голос)</strong><div class="lane-sub">Исправляет ошибку «Нет маршрута» в голосовых каналах на нестандартных портах. Игры, античиты и порты Riot (5000–5500, 7000–8500) исключены.</div></div>
+              <div class="t-sw">
+                <button class="sw-opt" id="setDiscordUdpOn" type="button" data-setting="discord_any_udp_port" data-val="true">ВКЛ</button>
+                <button class="sw-opt" id="setDiscordUdpOff" type="button" data-setting="discord_any_udp_port" data-val="false">ВЫКЛ</button>
+              </div>
+            </div>
+            <div class="lane-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+                <div>
+                  <strong>Расширение для Chrome / Edge (опционально)</strong>
+                  <div class="lane-sub">Добавляет текущий сайт в обход DPI или исключения в 1 клик прямо из браузера. Для работы ZeroDPI устанавливать не обязательно.</div>
+                </div>
+                <button class="btn btn-cy" id="btnCopyTrayToken" type="button">Копировать токен расширения</button>
+              </div>
+              <details style="font-family:var(--mono);font-size:11px;color:var(--muted);">
+                <summary style="cursor:pointer;color:var(--accent);">Как подключить расширение (4 шага)</summary>
+                <div style="margin-top:6px;line-height:1.6;">
+                  1. Запустите ZeroDPI Tray (значок в трее открывает локальный мост <code>127.0.0.1:18499</code>).<br>
+                  2. Откройте <code>chrome://extensions</code> или <code>edge://extensions</code> и включите <b>Режим разработчика</b>.<br>
+                  3. Нажмите <b>Загрузить распакованное расширение</b> и выберите папку <code id="extPathHint">extensions\browser</code>.<br>
+                  4. Нажмите «Копировать токен расширения» выше и вставьте его в окне расширения (<code>tray-bridge.token</code>).
+                </div>
+              </details>
             </div>
           </div>
         </section>
@@ -544,15 +598,21 @@ let csrfToken = '';
 let probeMode = 'quick';
 let currentQrCode = '';
 let currentSingboxJson = '';
-let currentMtprotoLink = 'tg://proxy?server=127.0.0.1&port=1080&secret=dd7a65726f6470697467777370726f7879';
+let currentMtprotoLink = 'tg://proxy?server=127.0.0.1&port=14443&secret=dd7a65726f6470697467777370726f7879';
 let tgwsListening = false;
 let probeTimer = null;
 let probeRunning = false;
+let lastNotifiedProbeId = 0;
 let lastServiceOnline = false;
 let lastDiscovered = [];
+let lastDiscoveredFromCache = false;
 let lastBuiltinStrategies = [];
 let lastActiveStrategy = '';
+let lastActiveHash = '';
+let lastActiveTechniques = '';
 let applyingStrategyId = null;
+let diagTraceEnabled = false;
+let lastDiagExportFile = '';
 let activeTab = 'home';
 let toastTimer = null;
 
@@ -634,7 +694,7 @@ function openTab(name) {
   });
   if (name === 'routes') loadRoutes();
   if (name === 'tgws') loadTgws();
-  if (name === 'diag') loadDiagLogs();
+  if (name === 'diag') { loadDiagLogs(); loadTraceStatus(); }
   if (name === 'qr') loadQr();
   if (name === 'settings') loadSettings();
 }
@@ -648,11 +708,15 @@ async function loadStatus() {
     const s = await api('/api/status');
     const online = Boolean(s.service && s.service.running);
     const strat = (s.service && s.service.strategy_name) || s.default_strategy || 'builtin';
+    const activeHash = String((s.service && s.service.genome_hash) || '').trim().toLowerCase();
+    const stratDisplay = (activeHash && strat.toLowerCase().indexOf(activeHash) === -1)
+      ? (strat + ' · ' + activeHash.slice(0, 12))
+      : strat;
     document.getElementById('sideServiceBlock').className = 'block ' + (online ? 'block-ok' : 'block-bad');
     document.getElementById('sideStateTag').textContent = online ? 'ACTIVE' : 'OFFLINE';
     document.getElementById('sideStateTag').style.color = online ? '#4ADE80' : '#FCA5A5';
     document.getElementById('sideServiceTitle').textContent = online ? 'Обход активен' : 'Служба остановлена';
-    document.getElementById('sideStrategy').textContent = strat + ' · WinDivert';
+    document.getElementById('sideStrategy').textContent = stratDisplay + ' · WinDivert';
 
     const sideActionBtn = document.getElementById('btnStopService');
     if (sideActionBtn && !sideActionBtn.disabled) {
@@ -674,7 +738,7 @@ async function loadStatus() {
 
     document.getElementById('telPackets').textContent = String((s.service && s.service.packets_desynced) || 0);
     document.getElementById('telReflex').textContent = String((s.service && s.service.reflex_promoted_hosts) || 0);
-    document.getElementById('telTgws').textContent = s.tgws_listening ? 'OK (1080)' : 'OFF';
+    document.getElementById('telTgws').textContent = s.tgws_listening ? 'OK (14443)' : 'OFF';
     document.getElementById('telTgws').style.color = s.tgws_listening ? '#4ADE80' : '#8EA0B8';
     const admEl = document.getElementById('kvAdmin');
     if (admEl) {
@@ -682,10 +746,13 @@ async function loadStatus() {
       admEl.style.color = s.is_admin ? '#4ADE80' : '#FBBF24';
     }
     const dirEl = document.getElementById('kvDir');
-    dirEl.textContent = s.zapret_dir_short || s.zapret_dir || '.';
-    dirEl.title = s.zapret_dir || '';
+    const fullDir = s.zapret_dir || '.';
+    dirEl.textContent = s.zapret_dir_short || fullDir;
+    dirEl.title = fullDir;
+    const extHintEl = document.getElementById('extPathHint');
+    if (extHintEl) extHintEl.textContent = fullDir.replace(/[\\/]+$/, '') + '\\extensions\\browser';
     document.getElementById('kvUptime').textContent = formatUptime((s.service && s.service.uptime_secs) || 0);
-    document.getElementById('homeStrategyName').textContent = strat;
+    document.getElementById('homeStrategyName').textContent = stratDisplay;
     document.getElementById('homeSeen').textContent = String((s.service && s.service.packets_seen) || 0);
     document.getElementById('homeDesync').textContent = String((s.service && s.service.packets_desynced) || 0);
     document.getElementById('topMeta').textContent = 'v' + (s.version || '1.0.0') + ' · Ed25519';
@@ -693,50 +760,110 @@ async function loadStatus() {
     lastServiceOnline = online;
     lastBuiltinStrategies = s.builtin_strategies || [];
     lastActiveStrategy = strat;
-    renderCandidates(lastBuiltinStrategies, strat, online);
+    lastActiveHash = activeHash;
+    lastActiveTechniques = String(s.active_strategy_techniques || '');
+    if ((!lastDiscovered || lastDiscovered.length === 0)
+        && Array.isArray(s.discovered_strategies)
+        && s.discovered_strategies.length > 0
+        && !probeRunning) {
+      lastDiscovered = s.discovered_strategies;
+      lastDiscoveredFromCache = Boolean(s.discovered_from_cache);
+    }
+    renderCandidates(lastBuiltinStrategies, strat, activeHash, online);
   } catch (e) {
     toast(e.message, 'err');
   }
 }
 
-function renderCandidates(builtinList, activeStrat, isOnline) {
+function isCandidateApplied(c, activeStrat, activeHash, isOnline) {
+  if (!isOnline) return false;
+  const candHash = String((c && c.hash) || '').trim().toLowerCase();
+  const actHash = String(activeHash || '').trim().toLowerCase();
+  if (actHash && candHash) {
+    return actHash === candHash || actHash.startsWith(candHash) || candHash.startsWith(actHash);
+  }
+  const stratStr = String(activeStrat || '').trim();
+  if (candHash && stratStr.toLowerCase().indexOf(candHash) !== -1) {
+    return true;
+  }
+  return Boolean(c && c.name && c.name === stratStr);
+}
+
+function buildPinnedActiveRow(activeStrat, activeHash, isOnline) {
+  if (!isOnline) return '';
+  const name = String(activeStrat || '').trim();
+  const shortHash = String(activeHash || '').trim().toLowerCase().slice(0, 12);
+  if (!name && !shortHash) return '';
+  const techSuffix = lastActiveTechniques ? (' · ' + esc(lastActiveTechniques)) : '';
+  return `
+    <div class="strip applied">
+      <div class="rk-num">★</div>
+      <div>
+        <div style="font-size:14px;font-weight:700;">${esc(name || 'Активная стратегия')} <span class="chip c-ok" style="margin-left:6px;">ПРИМЕНЕНА</span></div>
+        <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">hash: ${esc(shortHash || '—')} · активная стратегия службы${techSuffix}</div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button class="btn btn-cy" type="button" disabled>ПРИМЕНЕНА</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderCandidates(builtinList, activeStrat, activeHash, isOnline) {
   const candsEl = document.getElementById('probeCandidates');
+  const metaEl = document.getElementById('probeCandsMeta');
   if (lastDiscovered && lastDiscovered.length > 0) {
-    candsEl.innerHTML = lastDiscovered.map(function (c, idx) {
+    if (metaEl) {
+      metaEl.textContent = lastDiscoveredFromCache
+        ? 'ИЗ КЭША · 1-CLICK APPLY'
+        : 'РЕЗУЛЬТАТ ПОДБОРА · 1-CLICK APPLY';
+    }
+    let anyApplied = false;
+    const rowsHtml = lastDiscovered.map(function (c, idx) {
       const targetId = c.hash || c.name;
-      const applied = Boolean(isOnline) && (c.name === activeStrat || (c.hash && String(activeStrat).indexOf(c.hash) !== -1));
+      const applied = isCandidateApplied(c, activeStrat, activeHash, isOnline);
+      if (applied) anyApplied = true;
       const isApplying = Boolean(applyingStrategyId && applyingStrategyId === targetId);
-      const label = isApplying ? 'Применяю...' : (applied ? 'ПРИМЕНЁН' : 'Применить');
+      const label = isApplying ? 'Применяю...' : (applied ? 'ПРИМЕНЕНА' : 'Применить');
+      const appliedChip = applied ? ' <span class="chip c-ok" style="margin-left:6px;">ПРИМЕНЕНА</span>' : '';
       return `
         <div class="strip ${applied ? 'applied' : ''}">
           <div class="rk-num">#${idx + 1}</div>
           <div>
-            <div style="font-size:14px;font-weight:700;">${esc(c.name)} <span style="font-family:var(--mono);font-size:11.5px;color:#4ADE80;">${esc(c.success)}</span></div>
+            <div style="font-size:14px;font-weight:700;">${esc(c.name)} <span style="font-family:var(--mono);font-size:11.5px;color:#4ADE80;">${esc(c.success)}</span>${appliedChip}</div>
             <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">hash: ${esc(c.hash || '—')} · fitness: ${esc(c.fitness)} · ${esc(c.techniques)}</div>
           </div>
           <div style="display:flex;justify-content:flex-end;">
-            <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(targetId)}" ${isApplying ? 'disabled' : ''}>${label}</button>
+            <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(targetId)}" ${(isApplying || applied) ? 'disabled' : ''}>${label}</button>
           </div>
         </div>
       `;
     }).join('');
+    const pinnedHtml = anyApplied ? '' : buildPinnedActiveRow(activeStrat, activeHash, isOnline);
+    candsEl.innerHTML = pinnedHtml + rowsHtml;
     return;
   }
-  candsEl.innerHTML = (builtinList || []).map(function (c, idx) {
+  if (metaEl) metaEl.textContent = 'СТАНДАРТНЫЕ · 1-CLICK APPLY';
+  let anyApplied = false;
+  const rowsHtml = (builtinList || []).map(function (c, idx) {
     const targetId = c.hash || c.id || c.name;
-    const applied = Boolean(isOnline) && (c.name === activeStrat || (c.hash && String(activeStrat).indexOf(c.hash) !== -1));
+    const applied = isCandidateApplied(c, activeStrat, activeHash, isOnline);
+    if (applied) anyApplied = true;
     const isApplying = Boolean(applyingStrategyId && applyingStrategyId === targetId);
-    const label = isApplying ? 'Применяю...' : (applied ? 'ПРИМЕНЁН' : 'Применить');
+    const label = isApplying ? 'Применяю...' : (applied ? 'ПРИМЕНЕНА' : 'Применить');
+    const appliedChip = applied ? ' <span class="chip c-ok" style="margin-left:6px;">ПРИМЕНЕНА</span>' : '';
     return `
       <div class="strip ${applied ? 'applied' : ''}">
         <div class="rk-num">#${idx + 1}</div>
-        <div><div style="font-size:14px;font-weight:700;">${esc(c.name)}</div><div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">branches: ${Number(c.branches) || 0} · builtin</div></div>
+        <div><div style="font-size:14px;font-weight:700;">${esc(c.name)}${appliedChip}</div><div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">branches: ${Number(c.branches) || 0} · builtin</div></div>
         <div style="display:flex;justify-content:flex-end;">
-          <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(targetId)}" ${isApplying ? 'disabled' : ''}>${label}</button>
+          <button class="btn ${applied ? 'btn-cy' : ''}" type="button" data-apply="${esc(targetId)}" ${(isApplying || applied) ? 'disabled' : ''}>${label}</button>
         </div>
       </div>
     `;
   }).join('');
+  const pinnedHtml = anyApplied ? '' : buildPinnedActiveRow(activeStrat, activeHash, isOnline);
+  candsEl.innerHTML = pinnedHtml + rowsHtml;
 }
 
 async function serviceAction(action, confirmPrompt, triggerBtn) {
@@ -801,6 +928,7 @@ function setProbeRunningUi(running) {
 async function startProbe() {
   try {
     lastDiscovered = [];
+    lastDiscoveredFromCache = false;
     const wrap = document.getElementById('probeMatrixWrap');
     if (wrap) wrap.style.display = 'none';
     const mat = document.getElementById('probeMatrix');
@@ -861,7 +989,12 @@ async function pollProbe() {
     }
     if (p.discovered && p.discovered.length > 0) {
       lastDiscovered = p.discovered;
-      renderCandidates([], document.getElementById('homeStrategyName').textContent, lastServiceOnline);
+      lastDiscoveredFromCache = Boolean(p.from_cache);
+      renderCandidates(lastBuiltinStrategies, lastActiveStrategy, lastActiveHash, lastServiceOnline);
+    }
+    if (!p.running && !p.finished && p.from_cache && p.discovered && p.discovered.length > 0) {
+      document.getElementById('probeSummary').textContent =
+        p.status_line || ('Загружены сохранённые стратегии прошлого подбора (' + p.discovered.length + ')');
     }
     if (!p.running && p.finished) {
       if (probeTimer) {
@@ -869,11 +1002,31 @@ async function pollProbe() {
         probeTimer = null;
       }
       setProbeRunningUi(false);
-      document.getElementById('probeSummary').textContent = p.cancelled
-        ? 'Подбор остановлен пользователем'
-        : (p.success
-            ? 'Подбор завершён' + (lastDiscovered.length ? ' · найдено ' + lastDiscovered.length + ' стратегий' : '')
-            : (p.status_line || 'Подбор завершился с ошибкой'));
+      if (p.cancelled) {
+        document.getElementById('probeSummary').textContent = 'Подбор остановлен пользователем';
+      } else if (p.auto_applied) {
+        document.getElementById('probeSummary').textContent =
+          p.status_line || ('Автоматически применена #1: ' + (p.applied_strategy || ''));
+        if (p.applied_strategy) lastActiveStrategy = p.applied_strategy;
+        if (p.applied_hash) lastActiveHash = p.applied_hash;
+        lastServiceOnline = true;
+        renderCandidates(lastBuiltinStrategies, lastActiveStrategy, lastActiveHash, lastServiceOnline);
+        if (p.probe_id && p.probe_id !== lastNotifiedProbeId) {
+          lastNotifiedProbeId = p.probe_id;
+          toast('Автоматически выбрана и применена #1: ' + (p.applied_strategy || ''), 'ok');
+        }
+      } else if (p.auto_apply_error) {
+        document.getElementById('probeSummary').textContent =
+          p.status_line || 'Подбор завершён · не удалось применить #1';
+        if (p.probe_id && p.probe_id !== lastNotifiedProbeId) {
+          lastNotifiedProbeId = p.probe_id;
+          toast('Подбор завершён, автоприменение не удалось: ' + p.auto_apply_error, 'warn');
+        }
+      } else {
+        document.getElementById('probeSummary').textContent = p.success
+          ? (p.status_line || ('Подбор завершён' + (lastDiscovered.length ? ' · найдено ' + lastDiscovered.length + ' стратегий' : '')))
+          : (p.status_line || 'Подбор завершился с ошибкой');
+      }
       loadStatus();
     }
   } catch (_) {}
@@ -881,7 +1034,7 @@ async function pollProbe() {
 
 async function applyStrategy(id, triggerBtn) {
   applyingStrategyId = id;
-  renderCandidates(lastBuiltinStrategies, lastActiveStrategy, lastServiceOnline);
+  renderCandidates(lastBuiltinStrategies, lastActiveStrategy, lastActiveHash, lastServiceOnline);
   await withBusyButton(triggerBtn || { disabled: false }, async function () {
     try {
       const r = await api('/api/strategy/apply', { method: 'POST', body: JSON.stringify({ id: id }) });
@@ -920,10 +1073,16 @@ async function fetchHubTop() {
 
 function renderVpnState(vpn) {
   const badge = document.getElementById('vpnKeyBadge');
+  const cntVpn = document.getElementById('cntVpn');
   const sumEl = document.getElementById('vpnKeySummary');
   const subBox = document.getElementById('vpnSubBox');
   const subBadge = document.getElementById('vpnSubBadge');
   const nodeSelect = document.getElementById('vpnNodeSelect');
+  if (cntVpn) {
+    cntVpn.textContent = (vpn && (vpn.is_subscription || vpn.subscription_url))
+      ? 'ПОДПИСКА'
+      : ((vpn && vpn.configured) ? 'КЛЮЧ' : 'НЕТ');
+  }
   if (vpn && vpn.configured) {
     badge.textContent = vpn.is_subscription ? 'ПОДПИСКА АКТИВНА' : 'КЛЮЧ АКТИВЕН';
     badge.style.color = '#4ADE80';
@@ -967,8 +1126,10 @@ function renderVpnState(vpn) {
 async function loadRoutes() {
   try {
     const r = await api('/api/routes');
-    document.getElementById('cntDirect').textContent = String((r.direct || []).length);
-    document.getElementById('cntSplit').textContent = String((r.split || []).length);
+    const directN = (r.direct || []).length;
+    const splitN = (r.split || []).length;
+    document.getElementById('cntDirect').textContent = directN > 0 ? ('Щит +' + directN) : 'Щит';
+    document.getElementById('cntSplit').textContent = splitN > 0 ? ('База +' + splitN) : 'База';
     const items = []
       .concat((r.split || []).map(function (d) { return { d: d, lane: 'TLS SPLIT', rawLane: 'split', cls: 'c-cy' }; }))
       .concat((r.direct || []).map(function (d) { return { d: d, lane: 'DIRECT', rawLane: 'direct', cls: 'c-ok' }; }));
@@ -1034,7 +1195,10 @@ async function addRoute() {
       const r = await api('/api/routes/add', { method: 'POST', body: JSON.stringify({ domain: domain, lane: lane }) });
       document.getElementById('routeDomainIn').value = '';
       if (r.reload_error) {
-        toast('Сохранено, но служба не обновлена: ' + r.reload_error, 'warn');
+        const msg = r.reload_error.indexOf('Служба ZeroDPI') === 0
+          ? r.reload_error
+          : ('Сохранено локально, служба не обновлена: ' + r.reload_error);
+        toast(msg, 'warn');
       } else {
         toast(r.added ? 'Правило добавлено и применено' : 'Домен уже был в списке', 'ok');
       }
@@ -1047,7 +1211,14 @@ async function removeRoute(domain, lane, triggerBtn) {
   await withBusyButton(triggerBtn || { disabled: false }, async function () {
     try {
       const r = await api('/api/routes/remove', { method: 'POST', body: JSON.stringify({ domain: domain, lane: lane }) });
-      toast(r.reload_error ? ('Удалено локально: ' + r.reload_error) : 'Правило удалено', r.reload_error ? 'warn' : 'ok');
+      if (r.reload_error) {
+        const msg = r.reload_error.indexOf('Служба ZeroDPI') === 0
+          ? r.reload_error
+          : ('Удалено локально: ' + r.reload_error);
+        toast(msg, 'warn');
+      } else {
+        toast('Правило удалено', 'ok');
+      }
       loadRoutes();
     } catch (e) { toast(e.message, 'err'); }
   });
@@ -1068,6 +1239,64 @@ async function exportSingbox() {
   });
 }
 
+let tgDcProbeMap = {};
+
+function shortDcErrReason(msg) {
+  const m = String(msg || '').toLowerCase();
+  if (!m) return 'ошибка';
+  if (m.includes('таймаут') || m.includes('timed out') || m.includes('timeout')) return 'таймаут';
+  if (m.includes('reset') || m.includes('eof') || m.includes('tls') || m.includes('certificate') || m.includes('handshake')) return 'TLS/сброс';
+  return 'ошибка';
+}
+
+function renderDcTiles(dcStats) {
+  const byDc = {};
+  (dcStats || []).forEach(function (d) { byDc[d.dc] = d; });
+  for (let dc = 1; dc <= 5; dc++) {
+    const st = byDc[dc];
+    const pr = tgDcProbeMap[dc];
+    const el = document.getElementById('dcStatus' + dc);
+    const tile = document.getElementById('dcTile' + dc);
+    if (!el || !tile) continue;
+
+    let text = (dc === 2 || dc === 4) ? '149.154.167.220' : 'ожидание / WSS';
+    let color = (dc === 2 || dc === 4) ? 'var(--accent)' : 'var(--muted)';
+    let border = (dc === 2) ? 'rgba(34,211,238,0.5)' : (dc === 4 ? 'rgba(34,211,238,0.35)' : '');
+    tile.title = (st && st.last_error) ? st.last_error : '';
+
+    if (st && st.ok > 0) {
+      const lat = pr && (pr.direct_ws_ms || pr.split_ws_ms || pr.relay_ws_ms);
+      text = 'OK · ' + st.ok + (lat ? ' (' + lat + 'ms)' : '');
+      color = '#4ADE80';
+      border = 'rgba(34,197,94,0.55)';
+    } else if (pr && pr.status === 'DirectOk') {
+      text = 'OK ' + (pr.direct_ws_ms || pr.direct_tcp_ms || '') + 'ms';
+      color = '#4ADE80';
+      border = 'rgba(34,197,94,0.55)';
+    } else if (pr && pr.status === 'SplitBypassOk') {
+      text = 'SPLIT OK ' + (pr.split_ws_ms || '') + 'ms';
+      color = '#4ADE80';
+      border = 'rgba(34,197,94,0.55)';
+    } else if (pr && pr.status === 'RelayRequired') {
+      text = 'РЕЛЕЙ OK ' + (pr.relay_ws_ms || '') + 'ms';
+      color = '#22D3EE';
+      border = 'rgba(34,211,238,0.55)';
+    } else if (st && st.err > 0) {
+      const reason = shortDcErrReason(st.last_error);
+      text = 'ОШ: ' + st.err + ((dc === 1 || dc === 3 || dc === 5) && reason === 'таймаут' ? ' (IP-блок)' : (' (' + reason + ')'));
+      color = (dc === 2 || dc === 4) ? '#FBBF24' : '#FCA5A5';
+      border = 'rgba(245,158,11,0.45)';
+    } else if (pr && (pr.status === 'Timeout' || pr.status === 'Blocked' || pr.status === 'Error')) {
+      text = pr.status === 'Blocked' ? 'TLS/СБРОС' : 'IP-БЛОК';
+      color = '#FCA5A5';
+      border = 'rgba(239,68,68,0.45)';
+    }
+    el.textContent = text;
+    el.style.color = color;
+    tile.style.borderColor = border;
+  }
+}
+
 async function loadTgws() {
   try {
     const r = await api('/api/tgws/status');
@@ -1076,19 +1305,26 @@ async function loadTgws() {
     if (r.mtproto_link) currentMtprotoLink = r.mtproto_link;
     const chip = document.getElementById('tgwsChip');
     chip.className = 'chip ' + (isExternal ? 'c-am' : (tgwsListening ? 'c-ok' : 'c-am'));
-    chip.textContent = isExternal ? 'ЗАНЯТ ДРУГИМ ПРОЦЕССОМ' : (tgwsListening ? 'ВКЛЮЧЁН' : 'ОФФЛАЙН');
+    chip.textContent = isExternal
+      ? 'ЗАНЯТ ДРУГИМ ПРОЦЕССОМ'
+      : (tgwsListening ? (r.managed_by_service ? 'ВКЛЮЧЁН · ФОН' : 'ВКЛЮЧЁН') : 'ОФФЛАЙН');
 
     const homeTg = document.getElementById('homeTg');
     if (homeTg) {
-      homeTg.textContent = isExternal ? 'ВНЕШНИЙ :1080' : (tgwsListening ? '127.0.0.1:1080 (ВКЛ)' : 'ВЫКЛ');
+      homeTg.textContent = isExternal ? 'ВНЕШНИЙ :14443' : (tgwsListening ? '127.0.0.1:14443 (ВКЛ)' : 'ВЫКЛ');
       homeTg.style.color = isExternal ? '#FBBF24' : (tgwsListening ? '#4ADE80' : 'var(--muted)');
+    }
+
+    const relayIn = document.getElementById('tgwsRelayInput');
+    if (relayIn && !relayIn.dataset.dirty && document.activeElement !== relayIn) {
+      relayIn.value = r.relay_url || '';
     }
 
     const btn = document.getElementById('btnToggleTgws');
     if (btn) {
       btn.dataset.keepDisabled = isExternal ? '1' : '0';
       if (isExternal) {
-        btn.textContent = 'Порт 1080 занят';
+        btn.textContent = 'Порт 14443 занят';
         btn.className = 'btn btn-warn';
         btn.disabled = true;
       } else if (tgwsListening) {
@@ -1105,17 +1341,65 @@ async function loadTgws() {
     document.getElementById('tgwsWsCount').textContent = String(r.tg_ws_tunneled || 0);
     document.getElementById('tgwsActiveCount').textContent = String(r.active_connections || 0);
     document.getElementById('tgwsErrCount').textContent = String(r.ws_errors || 0);
+    renderDcTiles(r.dc_stats || []);
     const errEl = document.getElementById('tgwsErrLine');
     if (isExternal) {
       errEl.style.display = 'block';
-      errEl.textContent = 'Порт 127.0.0.1:1080 уже занят другим процессом (не этим окном ZeroDPI Desktop).';
+      errEl.style.color = '#FBBF24';
+      errEl.textContent = 'Порт 127.0.0.1:14443 уже занят другим процессом. Закройте его, чтобы использовать встроенный прокси ZeroDPI.';
     } else if (r.last_error) {
+      const hasSuccess = (r.mtproto_tunneled || 0) > 0 || (r.tg_ws_tunneled || 0) > 0 || Boolean(r.dc24_healthy);
+      const dc24Err = (r.dc_stats || []).find(function (d) {
+        return (d.dc === 2 || d.dc === 4) && d.last_error && d.ok === 0;
+      });
       errEl.style.display = 'block';
-      errEl.textContent = 'Последняя ошибка: ' + r.last_error;
+      if (hasSuccess) {
+        errEl.style.color = '#FBBF24';
+        errEl.textContent = 'Частично (DC2/DC4 работают): ' + r.last_error;
+      } else {
+        errEl.style.color = '#FCA5A5';
+        const prefix = (dc24Err && dc24Err.last_error !== r.last_error)
+          ? (dc24Err.last_error + ' · ')
+          : '';
+        errEl.textContent = 'Последняя ошибка: ' + prefix + r.last_error;
+      }
     } else {
       errEl.style.display = 'none';
     }
   } catch (_) {}
+}
+
+async function probeTgDcs() {
+  await withBusyButton(document.getElementById('btnProbeTgDcs'), async function () {
+    try {
+      for (let dc = 1; dc <= 5; dc++) {
+        const el = document.getElementById('dcStatus' + dc);
+        if (el) { el.textContent = 'проверка...'; el.style.color = 'var(--muted)'; }
+      }
+      const r = await api('/api/tgws/probe');
+      tgDcProbeMap = {};
+      (r.dcs || []).forEach(function (d) { tgDcProbeMap[d.dc] = d; });
+      await loadTgws();
+      const okCount = (r.dcs || []).filter(function (d) {
+        return d.status === 'DirectOk' || d.status === 'SplitBypassOk' || d.status === 'RelayRequired';
+      }).length;
+      toast('Проверка DC1–DC5: доступно ' + okCount + ' из 5', okCount > 0 ? 'ok' : 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function saveTgRelay() {
+  await withBusyButton(document.getElementById('btnSaveTgRelay'), async function () {
+    try {
+      const relayIn = document.getElementById('tgwsRelayInput');
+      const val = relayIn ? relayIn.value.trim() : '';
+      const r = await api('/api/tgws/config', { method: 'POST', body: JSON.stringify({ relay_url: val }) });
+      if (relayIn) relayIn.dataset.dirty = '';
+      toast(r.message || 'Настройки WSS-релея сохранены', 'ok');
+      await loadTgws();
+      loadQr();
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function toggleTgws() {
@@ -1126,6 +1410,7 @@ async function toggleTgws() {
       toast(r.message || (tgwsListening ? 'Прокси остановлен' : 'Прокси запущен'), r.external ? 'warn' : 'ok');
       await loadTgws();
       loadStatus();
+      loadQr();
     } catch (e) { toast(e.message, 'err'); }
   });
 }
@@ -1133,24 +1418,17 @@ async function toggleTgws() {
 async function connectTelegramOneClick(triggerBtn) {
   await withBusyButton(triggerBtn || document.getElementById('btnConnectTg'), async function () {
     try {
-      const st = await api('/api/tgws/status');
-      if (st.external) {
-        await loadTgws();
-        toast('Порт 127.0.0.1:1080 занят другим процессом — ссылка встроенного прокси недоступна.', 'warn');
-        return;
-      }
-      if (!st.listening) {
-        const r = await api('/api/tgws/start', { method: 'POST', body: '{}' });
-        if (r.external) {
-          await loadTgws();
-          toast(r.message || 'Порт 1080 занят другим процессом', 'warn');
-          return;
-        }
-      }
+      const r = await api('/api/tgws/open-telegram', { method: 'POST', body: '{}' });
+      if (r.mtproto_link) currentMtprotoLink = r.mtproto_link;
       await loadTgws();
       loadStatus();
-      window.location.href = currentMtprotoLink;
-      toast('Открытие Telegram (MTProto): ' + currentMtprotoLink, 'ok');
+      loadQr();
+      if (r.launched) {
+        toast(r.message || ('Открыт Telegram (MTProto): ' + currentMtprotoLink), 'ok');
+      } else {
+        await copyText(currentMtprotoLink);
+        toast(r.message || 'Клиент Telegram не найден — ссылка скопирована в буфер', 'warn');
+      }
     } catch (e) { toast(e.message, 'err'); }
   });
 }
@@ -1158,8 +1436,99 @@ async function connectTelegramOneClick(triggerBtn) {
 async function loadDiagLogs() {
   try {
     const r = await api('/api/diag/logs');
+    const fileEl = document.getElementById('diagLogFile');
+    if (fileEl) fileEl.textContent = r.file ? ('· ' + r.file) : '';
     document.getElementById('diagLog').textContent = (r.lines || []).join('\n') || 'Логи пока пусты.';
+    if (!lastDiagExportFile && Array.isArray(r.log_dirs) && r.log_dirs.length > 0) {
+      const infoEl = document.getElementById('diagExportInfo');
+      if (infoEl) infoEl.textContent = 'Папки логов: ' + r.log_dirs.join(' · ');
+    }
   } catch (e) { toast(e.message, 'err'); }
+}
+
+async function loadTraceStatus() {
+  try {
+    const r = await api('/api/diag/trace');
+    const badge = document.getElementById('diagTraceBadge');
+    const btn = document.getElementById('btnToggleTrace');
+    diagTraceEnabled = Boolean(r.enabled);
+    if (badge) {
+      if (!r.service_online) {
+        badge.textContent = 'СЛУЖБА ОФЛАЙН';
+        badge.style.color = '#FCA5A5';
+      } else if (diagTraceEnabled) {
+        badge.textContent = 'ЗАПИСЬ · ' + (r.remaining_secs || 0) + 'с · ' + (r.captured || 0) + ' соб.';
+        badge.style.color = '#4ADE80';
+      } else if ((r.captured || 0) > 0) {
+        badge.textContent = 'ЗАПИСЬ ВЫКЛ (' + r.captured + ' в буфере)';
+        badge.style.color = 'var(--accent)';
+      } else {
+        badge.textContent = 'ЗАПИСЬ ВЫКЛ';
+        badge.style.color = 'var(--muted)';
+      }
+    }
+    if (btn) {
+      btn.textContent = diagTraceEnabled ? 'Остановить запись' : 'Начать запись (3 мин)';
+      btn.className = 'btn ' + (diagTraceEnabled ? 'btn-stop' : 'btn-cy');
+    }
+    if (r.error && !r.service_online && r.error.indexOf('старой версии') !== -1) {
+      const infoEl = document.getElementById('diagExportInfo');
+      if (infoEl) infoEl.textContent = r.error;
+    }
+  } catch (_) {}
+}
+
+async function toggleTrace() {
+  await withBusyButton(document.getElementById('btnToggleTrace'), async function () {
+    try {
+      const targetEnable = !diagTraceEnabled;
+      const r = await api('/api/diag/trace', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: targetEnable, duration_secs: 180 })
+      });
+      if (r.enabled) {
+        toast('Запись трафика включена на ' + (r.remaining_secs || 180) + 'с — включите демку Discord', 'ok');
+      } else {
+        toast('Запись остановлена (событий: ' + (r.captured || 0) + ')', 'ok');
+        await loadDiagLogs();
+      }
+      await loadTraceStatus();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function exportDiagReport() {
+  await withBusyButton(document.getElementById('btnExportDiag'), async function () {
+    try {
+      const r = await api('/api/diag/export', { method: 'POST', body: '{}' });
+      lastDiagExportFile = r.filename || '';
+      const infoEl = document.getElementById('diagExportInfo');
+      const kb = Math.max(1, Math.round((r.size_bytes || 0) / 1024));
+      if (infoEl) {
+        infoEl.textContent = 'Отчёт сохранён: ' + (r.saved_path || r.filename) + ' (' + kb + ' КБ, строк трассировки: ' + (r.trace_lines || 0) + ')';
+      }
+      const dl = document.getElementById('btnDownloadDiag');
+      if (dl && lastDiagExportFile) {
+        dl.href = '/api/diag/download?file=' + encodeURIComponent(lastDiagExportFile);
+        dl.setAttribute('download', lastDiagExportFile);
+        dl.style.display = 'inline-flex';
+      }
+      toast('Отчёт собран (секреты удалены): ' + (r.filename || 'готово'), 'ok');
+      await loadTraceStatus();
+    } catch (e) { toast(e.message, 'err'); }
+  });
+}
+
+async function openLogsDir() {
+  await withBusyButton(document.getElementById('btnOpenLogsDir'), async function () {
+    try {
+      const r = await api('/api/diag/open-logs', {
+        method: 'POST',
+        body: JSON.stringify({ filename: lastDiagExportFile || null })
+      });
+      toast('Открыта папка: ' + (r.path || ''), 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
 }
 
 async function runDiag() {
@@ -1196,6 +1565,11 @@ async function loadSettings() {
     document.getElementById('setAutoReportOff').className = 'sw-opt' + (!s.auto_report ? ' off-active' : '');
     document.getElementById('setCheckUpdOn').className = 'sw-opt' + (s.check_updates ? ' on' : '');
     document.getElementById('setCheckUpdOff').className = 'sw-opt' + (!s.check_updates ? ' off-active' : '');
+    const dUdp = s.discord_any_udp_port !== false;
+    const dOn = document.getElementById('setDiscordUdpOn');
+    const dOff = document.getElementById('setDiscordUdpOff');
+    if (dOn) dOn.className = 'sw-opt' + (dUdp ? ' on' : '');
+    if (dOff) dOff.className = 'sw-opt' + (!dUdp ? ' off-active' : '');
     document.getElementById('setVersion').textContent = 'v' + (s.version || '1.0.0');
     return s;
   } catch (_) { return null; }
@@ -1205,8 +1579,12 @@ async function setSetting(field, val) {
   try {
     const body = {};
     body[field] = val;
-    await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
-    toast('Настройка сохранена', 'ok');
+    const r = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
+    if (r && r.restart_required) {
+      toast('Сохранено. Перезапустите службу ZeroDPI или нажмите «Применить» на стратегии для обновления фильтра голоса.', 'warn');
+    } else {
+      toast('Настройка сохранена', 'ok');
+    }
     loadSettings();
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -1296,6 +1674,14 @@ document.getElementById('btnCopySingbox').addEventListener('click', function () 
   if (currentSingboxJson) copyText(currentSingboxJson);
 });
 document.getElementById('btnToggleTgws').addEventListener('click', toggleTgws);
+document.getElementById('btnProbeTgDcs').addEventListener('click', probeTgDcs);
+document.getElementById('btnSaveTgRelay').addEventListener('click', saveTgRelay);
+document.getElementById('tgwsRelayInput').addEventListener('input', function () {
+  this.dataset.dirty = '1';
+});
+document.getElementById('tgwsRelayInput').addEventListener('keydown', function (ev) {
+  if (ev.key === 'Enter') { ev.preventDefault(); saveTgRelay(); }
+});
 document.getElementById('btnConnectTg').addEventListener('click', function () {
   connectTelegramOneClick(this);
 });
@@ -1305,8 +1691,14 @@ document.getElementById('btnHomeConnectTg').addEventListener('click', function (
 document.getElementById('btnCopyTgMtproto').addEventListener('click', function () {
   copyText(currentMtprotoLink);
 });
+document.getElementById('btnToggleTrace').addEventListener('click', toggleTrace);
+document.getElementById('btnExportDiag').addEventListener('click', exportDiagReport);
+document.getElementById('btnOpenLogsDir').addEventListener('click', openLogsDir);
 document.getElementById('btnRunDiag').addEventListener('click', runDiag);
-document.getElementById('btnRefreshDiagLogs').addEventListener('click', loadDiagLogs);
+document.getElementById('btnRefreshDiagLogs').addEventListener('click', function () {
+  loadDiagLogs();
+  loadTraceStatus();
+});
 document.getElementById('btnCopyQr').addEventListener('click', function () {
   if (currentQrCode) copyText(currentQrCode);
 });
@@ -1330,6 +1722,13 @@ ensureCsrf().then(async function () {
 setInterval(function () {
   loadStatus();
   loadTgws();
+  if (activeTab === 'diag') loadTraceStatus();
 }, 3500);
+document.addEventListener('contextmenu', function (e) {
+  var t = e.target;
+  var editable = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+  var sel = window.getSelection ? String(window.getSelection()).length > 0 : false;
+  if (!editable && !sel) e.preventDefault();
+});
 })();
 "#####;

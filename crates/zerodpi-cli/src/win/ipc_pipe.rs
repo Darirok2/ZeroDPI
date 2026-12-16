@@ -220,6 +220,15 @@ pub fn sddl_for_pipe_mode(mode: PipeSecurityMode) -> &'static str {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcTgDcStats {
+    pub dc: u8,
+    pub ok: u64,
+    pub err: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -235,6 +244,21 @@ pub enum IpcRequest {
         domain: String,
         #[serde(default)]
         exclude: bool,
+    },
+    SetTrace {
+        enabled: bool,
+        #[serde(default)]
+        duration_secs: u32,
+    },
+    GetTraceStatus,
+    DumpTrace,
+    GetTgProxyStatus,
+    SetTgProxy {
+        enabled: bool,
+        #[serde(default)]
+        update_relay: bool,
+        #[serde(default)]
+        relay_url: Option<String>,
     },
 }
 
@@ -277,6 +301,32 @@ pub enum IpcResponse {
         exclude: bool,
         changed: bool,
         generation: u64,
+    },
+    TraceStatus {
+        enabled: bool,
+        remaining_secs: u64,
+        captured: u64,
+        dropped: u64,
+        #[serde(default)]
+        trace_file: Option<String>,
+        #[serde(default)]
+        tail: Vec<String>,
+    },
+    TgProxyStatus {
+        enabled: bool,
+        running: bool,
+        port_busy: bool,
+        addr: String,
+        #[serde(default)]
+        relay_url: Option<String>,
+        active_connections: u64,
+        tg_ws_tunneled: u64,
+        mtproto_tunneled: u64,
+        ws_errors: u64,
+        #[serde(default)]
+        dc_stats: Vec<IpcTgDcStats>,
+        #[serde(default)]
+        last_error: Option<String>,
     },
     Error {
         message: String,
@@ -802,6 +852,11 @@ fn is_unprivileged_status_or_domain_cmd(req: &IpcRequest) -> bool {
             | IpcRequest::GetStatus
             | IpcRequest::AddUserDomain { .. }
             | IpcRequest::RemoveUserDomain { .. }
+            | IpcRequest::SetTrace { .. }
+            | IpcRequest::GetTraceStatus
+            | IpcRequest::DumpTrace
+            | IpcRequest::GetTgProxyStatus
+            | IpcRequest::SetTgProxy { .. }
     )
 }
 
@@ -955,6 +1010,51 @@ mod tests {
                     generation: next_gen,
                 }
             }
+            IpcRequest::SetTrace { .. } | IpcRequest::GetTraceStatus | IpcRequest::DumpTrace => {
+                IpcResponse::TraceStatus {
+                    enabled: false,
+                    remaining_secs: 0,
+                    captured: 0,
+                    dropped: 0,
+                    trace_file: None,
+                    tail: Vec::new(),
+                }
+            }
+            IpcRequest::GetTgProxyStatus => IpcResponse::TgProxyStatus {
+                enabled: false,
+                running: false,
+                port_busy: false,
+                addr: "127.0.0.1:1080".to_string(),
+                relay_url: None,
+                active_connections: 0,
+                tg_ws_tunneled: 0,
+                mtproto_tunneled: 0,
+                ws_errors: 0,
+                dc_stats: Vec::new(),
+                last_error: None,
+            },
+            IpcRequest::SetTgProxy {
+                enabled,
+                update_relay,
+                relay_url,
+            } => IpcResponse::TgProxyStatus {
+                enabled,
+                running: enabled,
+                port_busy: false,
+                addr: "127.0.0.1:1080".to_string(),
+                relay_url: if update_relay { relay_url } else { None },
+                active_connections: 0,
+                tg_ws_tunneled: 0,
+                mtproto_tunneled: 0,
+                ws_errors: 0,
+                dc_stats: vec![IpcTgDcStats {
+                    dc: 2,
+                    ok: 1,
+                    err: 0,
+                    last_error: None,
+                }],
+                last_error: None,
+            },
         });
 
         let mut server = IpcPipeServer::spawn(
@@ -1007,6 +1107,42 @@ mod tests {
                 uptime_secs: 43,
             }
         );
+
+        let tg_get = send_ipc_request(
+            Some(&pipe_name),
+            &IpcRequest::GetTgProxyStatus,
+            Duration::from_secs(3),
+        )
+        .expect("get_tg_proxy_status roundtrip");
+        assert!(matches!(
+            tg_get,
+            IpcResponse::TgProxyStatus {
+                enabled: false,
+                running: false,
+                ..
+            }
+        ));
+
+        let tg_set = send_ipc_request(
+            Some(&pipe_name),
+            &IpcRequest::SetTgProxy {
+                enabled: true,
+                update_relay: true,
+                relay_url: Some("wss://relay.example.com".to_string()),
+            },
+            Duration::from_secs(3),
+        )
+        .expect("set_tg_proxy roundtrip");
+        assert!(matches!(
+            tg_set,
+            IpcResponse::TgProxyStatus {
+                enabled: true,
+                running: true,
+                relay_url: Some(ref r),
+                ref dc_stats,
+                ..
+            } if r == "wss://relay.example.com" && dc_stats.len() == 1
+        ));
 
         let shutdown_start = Instant::now();
         server.shutdown_and_join();

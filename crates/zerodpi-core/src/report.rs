@@ -551,7 +551,7 @@ fn status_pill(status: DomainStatus) -> &'static str {
     }
 }
 
-fn summarize_techniques(g: &StrategyGenome) -> String {
+pub fn summarize_techniques(g: &StrategyGenome) -> String {
     let b = g
         .branches
         .iter()

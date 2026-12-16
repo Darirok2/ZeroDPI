@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use zerodpi_engine::{BranchKind, SplitPos, StrategyGenome};
+use zerodpi_engine::{BranchKind, BranchPolicy, DesyncAction, SplitPos, StrategyGenome};
 
 /// Canonical URI/share-code prefix for Stage 8 QR-Sync bundles.
 pub const SYNC_CODE_PREFIX: &str = "zdpi-sync1:";
@@ -101,6 +101,12 @@ pub struct CompactQrPayload {
     pub s: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c: Option<String>,
     pub tg: bool,
     pub p: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,36 +115,131 @@ pub struct CompactQrPayload {
     pub d: Vec<String>,
 }
 
-fn primary_split_and_ttl(genome: &StrategyGenome) -> (usize, Option<u8>) {
-    let preferred = [
-        BranchKind::TcpGeneral443,
-        BranchKind::TcpGoogle,
-        BranchKind::TcpCloudflare,
-    ];
-    let branch = preferred
-        .iter()
-        .find_map(|bk| {
-            genome
-                .branches
-                .iter()
-                .find(|b| b.enabled && b.branch == *bk)
-        })
-        .or_else(|| genome.branches.iter().find(|b| b.enabled))
-        .or_else(|| genome.branches.first());
-
-    let Some(b) = branch else {
-        return (2, None);
-    };
-    let split = b
+/// Maps a desktop `BranchPolicy` deterministically into a compact mobile spec `(tag, split, ttl)`.
+pub fn map_branch_to_mobile_compact(branch: &BranchPolicy) -> (String, usize, Option<u8>) {
+    let split = branch
         .split_pos
         .iter()
         .find_map(|p| match p {
             SplitPos::Abs(v) if *v > 0 => Some((*v as usize).min(1500)),
+            SplitPos::MarkerOffset { marker, offset } => {
+                let m = marker.to_ascii_lowercase();
+                if m == "midsld" {
+                    Some(0)
+                } else if m == "sni" || m == "host" {
+                    Some((*offset).max(1) as usize)
+                } else {
+                    None
+                }
+            }
             _ => None,
         })
         .unwrap_or(2);
-    let ttl = b.ttl.filter(|&v| v > 0);
-    (split, ttl)
+
+    let ttl = branch
+        .ttl
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, 32))
+        .or_else(|| branch.autottl.as_ref().map(|_| 5));
+
+    let has_tlsrec = branch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesyncAction::TlsRecordSplit));
+    let has_fake = branch.actions.iter().any(|a| {
+        matches!(
+            a,
+            DesyncAction::Fake | DesyncAction::Fakedsplit | DesyncAction::Fakeddisorder
+        )
+    });
+    let has_hostfake = branch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesyncAction::Hostfakesplit));
+    let has_disorder = branch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesyncAction::Multidisorder | DesyncAction::Fakeddisorder));
+    let has_multisplit = branch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesyncAction::Multisplit));
+
+    if has_tlsrec && has_fake {
+        return ("tf".to_string(), split.clamp(1, 8), ttl.or(Some(5)));
+    }
+    if branch
+        .actions
+        .iter()
+        .any(|a| matches!(a, DesyncAction::Fake))
+        && has_disorder
+    {
+        return if split == 0 {
+            ("ft".to_string(), 0, ttl.or(Some(5)))
+        } else {
+            ("fh".to_string(), split.clamp(1, 5), ttl.or(Some(5)))
+        };
+    }
+    if has_disorder {
+        return if split > 0 && split <= 5 {
+            ("dh".to_string(), split, ttl.or(Some(5)))
+        } else {
+            ("td".to_string(), split, ttl.or(Some(5)))
+        };
+    }
+    if has_fake || has_hostfake {
+        return if split > 0 && split <= 5 {
+            ("fh".to_string(), split, ttl.or(Some(5)))
+        } else {
+            ("ft".to_string(), split, ttl.or(Some(5)))
+        };
+    }
+    if has_tlsrec {
+        return if split <= 1 {
+            ("r4".to_string(), 1, None)
+        } else {
+            ("rs".to_string(), split, None)
+        };
+    }
+    if has_multisplit {
+        return ("rs".to_string(), split.max(1), None);
+    }
+    ("rs".to_string(), split.max(1), ttl)
+}
+
+fn find_enabled_branch<'a>(
+    genome: &'a StrategyGenome,
+    kinds: &[BranchKind],
+) -> Option<&'a BranchPolicy> {
+    kinds.iter().find_map(|bk| {
+        genome
+            .branches
+            .iter()
+            .find(|b| b.enabled && b.branch == *bk)
+    })
+}
+
+fn format_compact_branch_override(tag: &str, split: usize, ttl: Option<u8>) -> String {
+    format!("{tag}:{split}:{}", ttl.unwrap_or(0))
+}
+
+fn primary_compact_rule(genome: &StrategyGenome) -> (String, usize, Option<u8>) {
+    let branch = find_enabled_branch(
+        genome,
+        &[
+            BranchKind::TcpGeneral443,
+            BranchKind::TcpGoogle,
+            BranchKind::TcpCloudflare,
+            BranchKind::TcpDiscordMedia,
+        ],
+    )
+    .or_else(|| genome.branches.iter().find(|b| b.enabled))
+    .or_else(|| genome.branches.first());
+
+    match branch {
+        Some(b) => map_branch_to_mobile_compact(b),
+        None => ("rs".to_string(), 2, None),
+    }
 }
 
 fn parse_port_from_listen(addr: &str) -> u16 {
@@ -164,7 +265,32 @@ pub fn encode_compact_qr_code(
         .validate(None)
         .map_err(|errs| anyhow!("invalid strategy genome: {}", errs.join("; ")))?;
 
-    let (split_len, ttl) = primary_split_and_ttl(genome);
+    let (primary_tag, split_len, ttl) = primary_compact_rule(genome);
+    let google_override = find_enabled_branch(genome, &[BranchKind::TcpGoogle]).and_then(|b| {
+        let mapped = map_branch_to_mobile_compact(b);
+        if mapped != (primary_tag.clone(), split_len, ttl) {
+            Some(format_compact_branch_override(
+                &mapped.0, mapped.1, mapped.2,
+            ))
+        } else {
+            None
+        }
+    });
+    let cloudflare_override = find_enabled_branch(
+        genome,
+        &[BranchKind::TcpCloudflare, BranchKind::TcpDiscordMedia],
+    )
+    .and_then(|b| {
+        let mapped = map_branch_to_mobile_compact(b);
+        if mapped != (primary_tag.clone(), split_len, ttl) {
+            Some(format_compact_branch_override(
+                &mapped.0, mapped.1, mapped.2,
+            ))
+        } else {
+            None
+        }
+    });
+
     let mut name = truncate_chars(&genome.name, 40);
     if name.is_empty() {
         name = "ZeroDPI".to_string();
@@ -185,6 +311,9 @@ pub fn encode_compact_qr_code(
         n: name,
         s: split_len,
         t: ttl,
+        k: Some(primary_tag),
+        g: google_override,
+        c: cloudflare_override,
         tg: tg_proxy.enabled,
         p: parse_port_from_listen(&tg_proxy.listen_addr),
         r: relay,
@@ -233,6 +362,18 @@ pub fn decode_compact_qr_code(code: &str) -> Result<CompactQrPayload> {
     }
     if payload.s > 1500 {
         bail!("compact QR split length exceeds 1500");
+    }
+    if let Some(ref k) = payload.k
+        && (k.is_empty() || k.len() > 16 || !k.is_ascii())
+    {
+        bail!("compact QR technique tag is invalid");
+    }
+    for (field, val) in [("g", &payload.g), ("c", &payload.c)] {
+        if let Some(spec) = val
+            && (spec.is_empty() || spec.len() > 24 || !spec.is_ascii())
+        {
+            bail!("compact QR branch override '{field}' is invalid");
+        }
     }
     Ok(payload)
 }
@@ -387,7 +528,7 @@ fn base64url_decode_strict(input: &str) -> Result<Vec<u8>> {
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 digest.
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -642,6 +783,9 @@ mod tests {
         assert_eq!(decoded.v, 1);
         assert_eq!(decoded.n, "Z905 Test Strategy");
         assert_eq!(decoded.s, 2);
+        assert_eq!(decoded.k.as_deref(), Some("rs"));
+        assert_eq!(decoded.g, None);
+        assert_eq!(decoded.c, None);
         assert!(decoded.tg);
         assert_eq!(decoded.p, 1080);
         assert_eq!(decoded.d, vec!["instagram.com", "rutracker.org"]);
@@ -652,5 +796,86 @@ mod tests {
         let err = decode_compact_qr_code(&tampered.into_iter().collect::<String>())
             .expect_err("tampered compact QR must fail");
         assert!(err.to_string().contains("SHA-256"));
+    }
+
+    #[test]
+    fn test_compact_qr_encodes_coevolved_branches_and_decodes_legacy_v1() {
+        let genome = StrategyGenome {
+            id: "coevolved-super-1442d6c0".to_string(),
+            name: "Coevolved Super (5 branches)".to_string(),
+            branches: vec![
+                BranchPolicy {
+                    branch: BranchKind::UdpQuic,
+                    enabled: true,
+                    actions: vec![DesyncAction::Fake],
+                    fooling: vec![FoolingMode::None],
+                    ..Default::default()
+                },
+                BranchPolicy {
+                    branch: BranchKind::TcpDiscordMedia,
+                    enabled: true,
+                    actions: vec![DesyncAction::Multisplit],
+                    fooling: vec![FoolingMode::None],
+                    split_pos: vec![SplitPos::Abs(1)],
+                    ..Default::default()
+                },
+                BranchPolicy {
+                    branch: BranchKind::TcpGoogle,
+                    enabled: true,
+                    actions: vec![DesyncAction::Fake, DesyncAction::Fakedsplit],
+                    fooling: vec![FoolingMode::Ts],
+                    split_pos: vec![SplitPos::Abs(1)],
+                    repeats: 5,
+                    ..Default::default()
+                },
+                BranchPolicy {
+                    branch: BranchKind::TcpGeneral443,
+                    enabled: true,
+                    actions: vec![DesyncAction::Multisplit],
+                    fooling: vec![FoolingMode::None],
+                    split_pos: vec![SplitPos::Abs(1)],
+                    ..Default::default()
+                },
+            ],
+        };
+        let tg = SyncTgProxyConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:1080".to_string(),
+            relay_url: None,
+            split_client_hello: true,
+        };
+        let code = encode_compact_qr_code(&genome, &tg, &[]).expect("encode super compact QR");
+        assert!(
+            code.len() < 260,
+            "super compact QR exceeded 260 chars: {}",
+            code.len()
+        );
+        let qr = crate::encode_qr(code.as_bytes(), crate::QrEcLevel::M)
+            .expect("fits QR Level M cleanly");
+        assert!(
+            qr.version <= 10,
+            "expected QR version <= 10, got v{}",
+            qr.version
+        );
+
+        let decoded = decode_compact_qr_code(&code).expect("decode super compact QR");
+        assert_eq!(decoded.k.as_deref(), Some("rs"));
+        assert_eq!(decoded.s, 1);
+        assert_eq!(decoded.t, None);
+        assert_eq!(decoded.g.as_deref(), Some("fh:1:5"));
+        assert_eq!(decoded.c, None);
+
+        // Legacy payload without k/g/c still decodes cleanly.
+        let legacy_json = br#"{"v":1,"n":"Legacy Strategy","s":2,"t":5,"tg":true,"p":1080}"#;
+        let digest = sha256(legacy_json);
+        let mut frame = Vec::with_capacity(8 + legacy_json.len());
+        frame.extend_from_slice(&digest[..8]);
+        frame.extend_from_slice(legacy_json);
+        let legacy_code = format!("{COMPACT_QR_PREFIX}{}", base64url_encode(&frame));
+        let legacy = decode_compact_qr_code(&legacy_code).expect("decode legacy compact QR");
+        assert_eq!(legacy.n, "Legacy Strategy");
+        assert_eq!(legacy.k, None);
+        assert_eq!(legacy.g, None);
+        assert_eq!(legacy.c, None);
     }
 }

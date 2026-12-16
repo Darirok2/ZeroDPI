@@ -12,23 +12,41 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+/// User-space outgoing TLS `ClientHello` evasion mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitMode {
+    Passthrough,
+    TcpChunk(usize),
+    TlsRecordSplit(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SplitState {
     /// Waiting for the first TLS `ClientHello` write.
     Initial,
-    /// First fragment written; yield once before writing the remainder so the
+    /// First TCP fragment written; yield once before writing the remainder so the
     /// OS flushes fragment 1 independently of fragment 2.
     YieldOnce,
+    /// Streaming first split TLS record.
+    WritingFirst {
+        first: Vec<u8>,
+        first_pos: usize,
+        rest: Vec<u8>,
+    },
+    /// First split TLS record flushed; yield once before sending the second TLS record.
+    YieldRecord { rest: Vec<u8> },
+    /// Streaming second split TLS record.
+    WritingRest { rest: Vec<u8>, rest_pos: usize },
     /// Zero-overhead passthrough mode for all subsequent writes.
     Done,
 }
 
 /// Async stream wrapper that splits an outgoing TLS `ClientHello` record into
-/// two TCP writes and then switches to zero-overhead passthrough mode.
+/// two TCP segments or two TLS Handshake records and then switches to zero-overhead passthrough mode.
 #[derive(Debug)]
 pub struct SplittingStream<S = TcpStream> {
     inner: S,
-    split_chunk_len: usize,
+    mode: SplitMode,
     state: SplitState,
 }
 
@@ -36,8 +54,13 @@ impl SplittingStream<TcpStream> {
     /// Wraps a [`TcpStream`] with `TCP_NODELAY` enabled to prevent Nagle
     /// coalescing between the two `ClientHello` fragments.
     pub fn from_tcp(stream: TcpStream, split_chunk_len: usize) -> Self {
+        Self::from_tcp_with_mode(stream, SplitMode::TcpChunk(split_chunk_len))
+    }
+
+    /// Wraps a [`TcpStream`] with `TCP_NODELAY` enabled and an explicit [`SplitMode`].
+    pub fn from_tcp_with_mode(stream: TcpStream, mode: SplitMode) -> Self {
         let _ = stream.set_nodelay(true);
-        Self::new(stream, split_chunk_len)
+        Self::new_with_mode(stream, mode)
     }
 }
 
@@ -46,18 +69,24 @@ impl<S> SplittingStream<S> {
     /// write into a prefix of at most `split_chunk_len` bytes (or inside the
     /// SNI hostname when `split_chunk_len == 0`) followed by the remainder.
     pub fn new(inner: S, split_chunk_len: usize) -> Self {
-        Self {
-            inner,
-            split_chunk_len,
-            state: SplitState::Initial,
-        }
+        Self::new_with_mode(inner, SplitMode::TcpChunk(split_chunk_len))
+    }
+
+    /// Creates a [`SplittingStream`] using an explicit [`SplitMode`].
+    pub fn new_with_mode(inner: S, mode: SplitMode) -> Self {
+        let state = if matches!(mode, SplitMode::Passthrough) {
+            SplitState::Done
+        } else {
+            SplitState::Initial
+        };
+        Self { inner, mode, state }
     }
 
     /// Creates a [`SplittingStream`] already in passthrough mode (no splitting).
     pub fn passthrough(inner: S) -> Self {
         Self {
             inner,
-            split_chunk_len: 0,
+            mode: SplitMode::Passthrough,
             state: SplitState::Done,
         }
     }
@@ -175,32 +204,152 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SplittingStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.state {
-            SplitState::Done => Pin::new(&mut self.inner).poll_write(cx, buf),
-            SplitState::YieldOnce => {
-                self.state = SplitState::Done;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            SplitState::Initial => {
-                if buf.is_empty() {
-                    return Poll::Ready(Ok(0));
-                }
-                if !is_tls_client_hello(buf) || buf.len() <= 1 {
+        loop {
+            match std::mem::replace(&mut self.state, SplitState::Done) {
+                SplitState::Done => {
                     self.state = SplitState::Done;
                     return Pin::new(&mut self.inner).poll_write(cx, buf);
                 }
-
-                let split_pos = compute_split_pos(buf, self.split_chunk_len);
-                match Pin::new(&mut self.inner).poll_write(cx, &buf[..split_pos]) {
-                    Poll::Ready(Ok(0)) => Poll::Ready(Ok(0)),
-                    Poll::Ready(Ok(n)) => {
-                        let _ = Pin::new(&mut self.inner).poll_flush(cx);
-                        self.state = SplitState::YieldOnce;
-                        Poll::Ready(Ok(n))
+                SplitState::YieldOnce => {
+                    self.state = SplitState::Done;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                SplitState::YieldRecord { rest } => {
+                    self.state = SplitState::WritingRest { rest, rest_pos: 0 };
+                }
+                SplitState::WritingFirst {
+                    first,
+                    mut first_pos,
+                    rest,
+                } => match Pin::new(&mut self.inner).poll_write(cx, &first[first_pos..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write first split TLS record",
+                        )));
                     }
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(k)) => {
+                        first_pos += k;
+                        if first_pos < first.len() {
+                            self.state = SplitState::WritingFirst {
+                                first,
+                                first_pos,
+                                rest,
+                            };
+                        } else {
+                            let _ = Pin::new(&mut self.inner).poll_flush(cx);
+                            self.state = SplitState::YieldRecord { rest };
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        self.state = SplitState::WritingFirst {
+                            first,
+                            first_pos,
+                            rest,
+                        };
+                        return Poll::Pending;
+                    }
+                },
+                SplitState::WritingRest { rest, mut rest_pos } => {
+                    match Pin::new(&mut self.inner).poll_write(cx, &rest[rest_pos..]) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "failed to write second split TLS record",
+                            )));
+                        }
+                        Poll::Ready(Ok(k)) => {
+                            rest_pos += k;
+                            if rest_pos < rest.len() {
+                                self.state = SplitState::WritingRest { rest, rest_pos };
+                            } else {
+                                self.state = SplitState::Done;
+                                return Poll::Ready(Ok(buf.len()));
+                            }
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {
+                            self.state = SplitState::WritingRest { rest, rest_pos };
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                SplitState::Initial => {
+                    if buf.is_empty() {
+                        self.state = SplitState::Initial;
+                        return Poll::Ready(Ok(0));
+                    }
+                    if !is_tls_client_hello(buf) || buf.len() <= 1 {
+                        self.state = SplitState::Done;
+                        return Pin::new(&mut self.inner).poll_write(cx, buf);
+                    }
+                    let chunk_len = match self.mode {
+                        SplitMode::Passthrough => {
+                            self.state = SplitState::Done;
+                            return Pin::new(&mut self.inner).poll_write(cx, buf);
+                        }
+                        SplitMode::TlsRecordSplit(rec_chunk) => {
+                            let n = rec_chunk.max(1);
+                            let declared_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                            if buf.len() > 5 + n && declared_len == buf.len() - 5 {
+                                let payload = &buf[5..];
+                                let rem = payload.len() - n;
+                                let mut first = Vec::with_capacity(5 + n);
+                                first.extend_from_slice(&[
+                                    buf[0],
+                                    buf[1],
+                                    buf[2],
+                                    (n >> 8) as u8,
+                                    (n & 0xFF) as u8,
+                                ]);
+                                first.extend_from_slice(&payload[..n]);
+
+                                let mut rest = Vec::with_capacity(5 + rem);
+                                rest.extend_from_slice(&[
+                                    buf[0],
+                                    buf[1],
+                                    buf[2],
+                                    (rem >> 8) as u8,
+                                    (rem & 0xFF) as u8,
+                                ]);
+                                rest.extend_from_slice(&payload[n..]);
+
+                                self.state = SplitState::WritingFirst {
+                                    first,
+                                    first_pos: 0,
+                                    rest,
+                                };
+                                continue;
+                            }
+                            n
+                        }
+                        SplitMode::TcpChunk(n) => n,
+                    };
+
+                    let split_pos = compute_split_pos(buf, chunk_len);
+                    match Pin::new(&mut self.inner).poll_write(cx, &buf[..split_pos]) {
+                        Poll::Ready(Ok(0)) => {
+                            self.state = SplitState::Done;
+                            return Poll::Ready(Ok(0));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            let _ = Pin::new(&mut self.inner).poll_flush(cx);
+                            self.state = SplitState::YieldOnce;
+                            return Poll::Ready(Ok(n));
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.state = SplitState::Done;
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Pending => {
+                            self.state = SplitState::Initial;
+                            return Poll::Pending;
+                        }
+                    }
                 }
             }
         }
@@ -316,5 +465,55 @@ mod tests {
         let mut expected = client_hello.clone();
         expected.extend_from_slice(app_data);
         assert_eq!(reassembled, expected);
+    }
+
+    #[tokio::test]
+    async fn tls_record_split_emits_two_valid_handshake_records_preserving_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_hello = build_synthetic_client_hello("kws4.web.telegram.org");
+        let app_data = b"AFTER_TLS_RECORD_SPLIT";
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+            }
+            all
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = SplittingStream::from_tcp_with_mode(tcp, SplitMode::TlsRecordSplit(2));
+        stream.write_all(&client_hello).await.unwrap();
+        assert!(stream.is_passthrough());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        stream.write_all(app_data).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let received = server_task.await.unwrap();
+        assert!(received.len() > client_hello.len() + app_data.len());
+        // Record 1: 5-byte TLS header + 2-byte payload
+        assert_eq!(&received[0..3], &[0x16, 0x03, 0x01]);
+        let r1_len = u16::from_be_bytes([received[3], received[4]]) as usize;
+        assert_eq!(r1_len, 2);
+
+        // Record 2 starts at offset 7
+        let r2_off = 5 + r1_len;
+        assert_eq!(&received[r2_off..r2_off + 3], &[0x16, 0x03, 0x01]);
+        let r2_len = u16::from_be_bytes([received[r2_off + 3], received[r2_off + 4]]) as usize;
+        let combined_payload: Vec<u8> = received[5..5 + r1_len]
+            .iter()
+            .chain(&received[r2_off + 5..r2_off + 5 + r2_len])
+            .copied()
+            .collect();
+        assert_eq!(combined_payload, client_hello[5..]);
+        assert_eq!(&received[r2_off + 5 + r2_len..], app_data);
     }
 }

@@ -19,6 +19,15 @@ pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcTgDcStats {
+    pub dc: u8,
+    pub ok: u64,
+    pub err: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -34,6 +43,21 @@ pub enum IpcRequest {
         domain: String,
         #[serde(default)]
         exclude: bool,
+    },
+    SetTrace {
+        enabled: bool,
+        #[serde(default)]
+        duration_secs: u32,
+    },
+    GetTraceStatus,
+    DumpTrace,
+    GetTgProxyStatus,
+    SetTgProxy {
+        enabled: bool,
+        #[serde(default)]
+        update_relay: bool,
+        #[serde(default)]
+        relay_url: Option<String>,
     },
 }
 
@@ -77,6 +101,32 @@ pub enum IpcResponse {
         changed: bool,
         generation: u64,
     },
+    TraceStatus {
+        enabled: bool,
+        remaining_secs: u64,
+        captured: u64,
+        dropped: u64,
+        #[serde(default)]
+        trace_file: Option<String>,
+        #[serde(default)]
+        tail: Vec<String>,
+    },
+    TgProxyStatus {
+        enabled: bool,
+        running: bool,
+        port_busy: bool,
+        addr: String,
+        #[serde(default)]
+        relay_url: Option<String>,
+        active_connections: u64,
+        tg_ws_tunneled: u64,
+        mtproto_tunneled: u64,
+        ws_errors: u64,
+        #[serde(default)]
+        dc_stats: Vec<IpcTgDcStats>,
+        #[serde(default)]
+        last_error: Option<String>,
+    },
     Error {
         message: String,
     },
@@ -113,7 +163,9 @@ pub fn compute_traffic_light(
             IpcResponse::Status { running: true, .. }
             | IpcResponse::Pong { .. }
             | IpcResponse::Reloaded { .. }
-            | IpcResponse::DomainUpdated { .. },
+            | IpcResponse::DomainUpdated { .. }
+            | IpcResponse::TraceStatus { .. }
+            | IpcResponse::TgProxyStatus { .. },
         ) => None,
     };
 
@@ -408,6 +460,32 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` when `err` indicates the `ZeroDPI` service Named Pipe is simply not running yet.
+pub fn is_pipe_offline_error(err: &anyhow::Error) -> bool {
+    let full = format!("{err:#}");
+    let lower = full.to_ascii_lowercase();
+    full.contains("os error 2")
+        || full.contains("Не удается найти указанный файл")
+        || lower.contains("not found")
+        || lower.contains("timed out connecting to control pipe")
+        || lower.contains("cannot find the file specified")
+}
+
+/// Formats a Windows Named Pipe IPC failure into a clear user-facing Russian message.
+pub fn format_pipe_error_ru(err: &anyhow::Error) -> String {
+    if is_pipe_offline_error(err) {
+        return "Служба ZeroDPI сейчас не запущена — нажмите «Запустить» в панели слева."
+            .to_string();
+    }
+    let full = format!("{err:#}");
+    let lower = full.to_ascii_lowercase();
+    if lower.contains("access denied") || full.contains("os error 5") {
+        return "Нет прав доступа к службе ZeroDPI — перезапустите ZeroDPI от имени администратора."
+            .to_string();
+    }
+    format!("Ошибка связи со службой ZeroDPI: {full}")
+}
+
 /// Atomically appends a normalized domain to `zapret_dir/lists/<filename>` (deduplicated
 /// case-insensitively) and adds/reloads it in the running service via Named Pipe IPC.
 fn default_service_lists_dir(zapret_dir: &Path) -> Option<std::path::PathBuf> {
@@ -557,7 +635,11 @@ pub fn append_domain_and_reload(
         }
         Err(err) => {
             let added = write_local()?;
-            let reload_error = Some(format!("{err:#}"));
+            let reload_error = Some(if is_pipe_offline_error(&err) {
+                "Служба ZeroDPI остановлена — правило сохранено локально и вступит в силу после запуска обхода.".to_string()
+            } else {
+                format_pipe_error_ru(&err)
+            });
             Ok(AppendReloadOutcome {
                 domain: normalized,
                 list_file: filename.to_string(),
@@ -638,13 +720,18 @@ pub fn remove_domain_and_reload(
         }
         Err(err) => {
             let removed = remove_local()?;
+            let reload_error = Some(if is_pipe_offline_error(&err) {
+                "Служба ZeroDPI остановлена — изменение сохранено локально и вступит в силу после запуска обхода.".to_string()
+            } else {
+                format_pipe_error_ru(&err)
+            });
             Ok(AppendReloadOutcome {
                 domain: normalized,
                 list_file: filename.to_string(),
                 added: removed,
                 reloaded: false,
                 generation: None,
-                reload_error: Some(format!("{err:#}")),
+                reload_error,
             })
         }
     }
@@ -884,6 +971,11 @@ mod win_pipe {
                 | IpcRequest::ReloadLists
                 | IpcRequest::AddUserDomain { .. }
                 | IpcRequest::RemoveUserDomain { .. }
+                | IpcRequest::SetTrace { .. }
+                | IpcRequest::GetTraceStatus
+                | IpcRequest::DumpTrace
+                | IpcRequest::GetTgProxyStatus
+                | IpcRequest::SetTgProxy { .. }
         );
         let guard = match connect_pipe_client(target, timeout) {
             Ok(g) => g,

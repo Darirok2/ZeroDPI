@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader as StdBufReader, Read};
+use std::io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,8 +16,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use zerodpi_core::{
-    AppConfig, CacheStore, QrEcLevel, SyncBundleV1, SyncTgProxyConfig, encode_compact_qr_code,
-    encode_qr, encode_sync_code, patch_yaml_section_key, render_qr_svg,
+    AppConfig, AuditLogger, CacheStore, QrEcLevel, RankedStrategy, SyncBundleV1, SyncTgProxyConfig,
+    atomic_write, encode_compact_qr_code, encode_qr, encode_sync_code, patch_yaml_section_key,
+    render_qr_svg, summarize_techniques,
 };
 use zerodpi_engine::{
     BranchKind, StrategyGenome, builtin_fallback_seeds, is_hard_protected_domain,
@@ -27,12 +28,12 @@ use zerodpi_router::{
     export_singbox_hybrid_json, resolve_subscription_url,
 };
 use zerodpi_tgproxy::{
-    DEFAULT_LOCAL_MTPROTO_SECRET_HEX, TgProxyConfig, TgProxyStats, build_tg_mtproto_links,
-    build_tg_socks_links, run_tg_proxy_on_listener,
+    DEFAULT_LOCAL_MTPROTO_SECRET_HEX, DEFAULT_TG_PROXY_PORT, TgProxyConfig, TgProxyStats,
+    build_tg_mtproto_links, build_tg_socks_links, run_tg_proxy_on_listener,
 };
 use zerodpi_tray::ipc_client::{
-    IpcRequest, append_domain_and_reload, normalize_user_domain, query_service_snapshot,
-    remove_domain_and_reload, send_ipc_request,
+    IpcRequest, IpcResponse, append_domain_and_reload, format_pipe_error_ru, is_pipe_offline_error,
+    normalize_user_domain, query_service_snapshot, remove_domain_and_reload, send_ipc_request,
 };
 use zerodpi_tray::local_bridge::{
     constant_time_xor_eq, generate_bearer_token, validate_loopback_addr,
@@ -98,10 +99,16 @@ struct DiscoveredStrategy {
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct ProbeState {
+    probe_id: u64,
     running: bool,
     finished: bool,
     success: bool,
     cancelled: bool,
+    from_cache: bool,
+    auto_applied: bool,
+    applied_strategy: Option<String>,
+    applied_hash: Option<String>,
+    auto_apply_error: Option<String>,
     mode: String,
     progress: u8,
     status_line: String,
@@ -110,14 +117,311 @@ struct ProbeState {
     domain_matrix: Vec<String>,
 }
 
+fn local_cache_db_candidates(zapret_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let cfg_path = zapret_dir.join("config.yaml");
+    if let Ok(cfg) = AppConfig::load(&cfg_path) {
+        let p = &cfg.storage.cache_db_path;
+        let resolved = if p.is_absolute() {
+            p.clone()
+        } else {
+            zapret_dir.join(p)
+        };
+        candidates.push(resolved);
+    }
+    let default_db = zapret_dir.join("data").join("cache.db");
+    if !candidates.iter().any(|p| p == &default_db) {
+        candidates.push(default_db);
+    }
+    candidates
+}
+
+fn ranked_to_discovered(item: &RankedStrategy) -> DiscoveredStrategy {
+    DiscoveredStrategy {
+        name: item.genome.name.clone(),
+        hash: item.genome_hash.chars().take(12).collect(),
+        fitness: format!("{:.4}", item.fitness),
+        success: format!("{:.1}%", (item.success_ratio * 100.0).clamp(0.0, 100.0)),
+        techniques: summarize_techniques(&item.genome),
+    }
+}
+
+fn load_cached_discovered_strategies(zapret_dir: &Path, limit: usize) -> Vec<DiscoveredStrategy> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    for db_path in local_cache_db_candidates(zapret_dir) {
+        if !db_path.is_file() {
+            continue;
+        }
+        let Ok(store) = CacheStore::open(&db_path) else {
+            continue;
+        };
+        let Some(isp_key) = store.latest_real_isp_key().ok().flatten() else {
+            continue;
+        };
+        let Ok(rows) = store.top_strategies_for_profile(&isp_key, limit) else {
+            continue;
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        let mut seen_hashes = Vec::with_capacity(rows.len());
+        for item in &rows {
+            let entry = ranked_to_discovered(item);
+            let h_low = entry.hash.to_ascii_lowercase();
+            if !h_low.is_empty() && seen_hashes.iter().any(|x| x == &h_low) {
+                continue;
+            }
+            seen_hashes.push(h_low);
+            out.push(entry);
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+fn select_best_discovered_strategy(
+    discovered: &[DiscoveredStrategy],
+) -> Option<&DiscoveredStrategy> {
+    let mut best: Option<(&DiscoveredStrategy, f64, f64)> = None;
+    for cand in discovered {
+        let fit = cand.fitness.trim().parse::<f64>().unwrap_or(0.0);
+        let succ = cand
+            .success
+            .trim()
+            .trim_end_matches('%')
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(0.0);
+        if !fit.is_finite() || !succ.is_finite() {
+            continue;
+        }
+        match best {
+            None => best = Some((cand, fit, succ)),
+            Some((_, bf, bs)) => {
+                if fit > bf + 1e-9 || ((fit - bf).abs() <= 1e-9 && succ > bs + 1e-9) {
+                    best = Some((cand, fit, succ));
+                }
+            }
+        }
+    }
+    best.and_then(|(cand, fit, succ)| {
+        if fit <= 0.0 && succ <= 0.0 {
+            None
+        } else {
+            Some(cand)
+        }
+    })
+}
+
+fn restore_cached_discovered_if_empty(st: &Arc<GuiState>, dir: &Path, expected_gen: u64) {
+    let needs_restore = st
+        .probe
+        .lock()
+        .ok()
+        .is_some_and(|g| !g.running && g.discovered.is_empty());
+    if !needs_restore {
+        return;
+    }
+    let cached = load_cached_discovered_strategies(dir, 5);
+    if cached.is_empty() || st.probe_gen.load(Ordering::SeqCst) != expected_gen {
+        return;
+    }
+    if let Ok(mut g) = st.probe.lock()
+        && !g.running
+        && g.discovered.is_empty()
+    {
+        g.discovered = cached;
+        g.from_cache = true;
+    }
+}
+
+fn run_apply_strategy_cli(zapret_dir: &Path, id: &str) -> std::result::Result<(), String> {
+    let exe = resolve_cli_exe(zapret_dir);
+    let out = hidden_command(&exe)
+        .args(["apply", id, "--apply", "--stop-zapret"])
+        .current_dir(zapret_dir)
+        .output()
+        .map_err(|e| format!("Ошибка запуска: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stderr}\n{stdout}").trim().to_string();
+        if combined.is_empty() {
+            Err(format!(
+                "Ошибка применения стратегии (код {:?})",
+                out.status.code()
+            ))
+        } else {
+            Err(combined)
+        }
+    }
+}
+
 static TGWS_GEN: AtomicU64 = AtomicU64::new(1);
 
 struct TgWsHandle {
     id: u64,
     bind_addr: SocketAddr,
     secret_hex: String,
+    relay_url: Option<String>,
     stats: Arc<TgProxyStats>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+fn validate_tg_relay_url(raw: &str) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 512 {
+        return Err("WSS-релей / CF-Proxy URL слишком длинный (максимум 512 символов)".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "WSS-релей / CF-Proxy не должен содержать пробелы или управляющие символы".to_string(),
+        );
+    }
+
+    let (rest, normalized) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (r, trimmed.to_string())
+    } else if let Some(r) = trimmed.strip_prefix("cfproxy://") {
+        (r, trimmed.to_string())
+    } else if !trimmed.contains("://") {
+        let clean = trimmed.trim_end_matches('/');
+        if clean.contains('/') || clean.contains('?') || !clean.contains('.') {
+            return Err(
+                "Укажите wss://worker.workers.dev, cfproxy://domain.tld или домен CF-Proxy"
+                    .to_string(),
+            );
+        }
+        (clean, format!("cfproxy://{clean}"))
+    } else {
+        return Err("WSS-релей должен начинаться с wss:// или cfproxy://".to_string());
+    };
+
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        let Some(end) = after.find(']') else {
+            return Err("Некорректный IPv6 хост в WSS-релей URL".to_string());
+        };
+        let port_part = &after[end + 1..];
+        if !port_part.is_empty() {
+            let Some(p) = port_part.strip_prefix(':') else {
+                return Err("Некорректный порт в WSS-релей URL".to_string());
+            };
+            if p.parse::<u16>().is_err() {
+                return Err("Некорректный порт в WSS-релей URL".to_string());
+            }
+        }
+        &after[..end]
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.parse::<u16>().is_err() {
+            return Err("Некорректный порт в WSS-релей URL".to_string());
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty() || host.contains('@') {
+        return Err("Некорректный хост в WSS-релей URL".to_string());
+    }
+    Ok(Some(normalized))
+}
+
+fn load_saved_tg_relay_url(zapret_dir: &Path) -> Option<String> {
+    let cfg_path = zapret_dir.join("config.yaml");
+    AppConfig::load_or_default(&cfg_path)
+        .ok()
+        .and_then(|c| c.routing.tg_relay_url)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn load_saved_tg_proxy_enabled(zapret_dir: &Path) -> bool {
+    let cfg_path = zapret_dir.join("config.yaml");
+    AppConfig::load(&cfg_path)
+        .map(|c| c.routing.tg_proxy_enabled)
+        .unwrap_or(false)
+}
+
+fn persist_user_tg_proxy_enabled(zapret_dir: &Path, enabled: bool) {
+    let cfg_path = zapret_dir.join("config.yaml");
+    let _ = patch_yaml_section_key(
+        &cfg_path,
+        "routing",
+        "tg_proxy_enabled",
+        if enabled { "true" } else { "false" },
+    );
+}
+
+fn query_service_tg_proxy_status(pipe_name: Option<&str>) -> Option<IpcResponse> {
+    match send_ipc_request(
+        pipe_name,
+        &IpcRequest::GetTgProxyStatus,
+        Duration::from_secs(1),
+    ) {
+        Ok(resp @ IpcResponse::TgProxyStatus { .. }) => Some(resp),
+        _ => None,
+    }
+}
+
+fn stop_local_tgws(state: &Arc<GuiState>) -> bool {
+    let handle = state.tgws.lock().ok().and_then(|mut g| g.take());
+    if let Some(h) = handle {
+        let _ = h.shutdown_tx.send(true);
+        true
+    } else {
+        false
+    }
+}
+
+fn spawn_tgws_listener(
+    state: &Arc<GuiState>,
+    listener: TcpListener,
+    relay_url: Option<String>,
+) -> (TgWsHandle, SocketAddr, String) {
+    let actual_addr = listener.local_addr().unwrap_or_else(|_| {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT)
+    });
+    let secret_hex = DEFAULT_LOCAL_MTPROTO_SECRET_HEX.to_string();
+    let cfg = TgProxyConfig {
+        bind_addr: actual_addr,
+        split_client_hello: true,
+        relay_url: relay_url.clone(),
+        relay_fallback_only: true,
+        mtproto_secret: Some(secret_hex.clone()),
+        ..TgProxyConfig::default()
+    };
+    let stats = Arc::new(TgProxyStats::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle_id = TGWS_GEN.fetch_add(1, Ordering::Relaxed);
+    let stats_srv = Arc::clone(&stats);
+    let state_for_cleanup = Arc::clone(state);
+    tokio::spawn(async move {
+        if let Err(err) =
+            run_tg_proxy_on_listener(listener, cfg, stats_srv.clone(), shutdown_rx).await
+        {
+            stats_srv.record_error(format!("proxy stopped: {err}"));
+        }
+        if let Ok(mut g) = state_for_cleanup.tgws.lock()
+            && g.as_ref().is_some_and(|h| h.id == handle_id)
+        {
+            *g = None;
+        }
+    });
+    let handle = TgWsHandle {
+        id: handle_id,
+        bind_addr: actual_addr,
+        secret_hex: secret_hex.clone(),
+        relay_url,
+        stats,
+        shutdown_tx,
+    };
+    (handle, actual_addr, secret_hex)
 }
 
 struct GuiState {
@@ -126,8 +430,9 @@ struct GuiState {
     pipe_name: Option<String>,
     auth_token: String,
     csrf_token: String,
-    exchange_code: Mutex<Option<String>>,
+    exchange_code: Arc<Mutex<Option<String>>>,
     last_activity_epoch_secs: Arc<AtomicU64>,
+    request_count: Arc<AtomicU64>,
     probe: Mutex<ProbeState>,
     probe_gen: Arc<AtomicU64>,
     probe_pid: Arc<AtomicU32>,
@@ -135,6 +440,7 @@ struct GuiState {
     tgws: Mutex<Option<TgWsHandle>>,
     subscription_nodes: Mutex<Vec<SubscriptionNode>>,
     subscription_title: Mutex<Option<String>>,
+    audit: Option<Arc<AuditLogger>>,
 }
 
 fn current_epoch_secs() -> u64 {
@@ -376,10 +682,299 @@ fn terminate_process_by_pid(pid: u32) -> bool {
     }
 }
 
+fn build_explorer_uri_cmdline(explorer_path: &str, uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '"' || c.is_control()) {
+        return None;
+    }
+    Some(format!("\"{explorer_path}\" \"{trimmed}\""))
+}
+
+#[cfg(windows)]
+fn open_uri_via_shell_token(explorer_path: &str, uri: &str) -> bool {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+    const LOGON_WITH_PROFILE: u32 = 0x0000_0001;
+    const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct StartupInfoW {
+        cb: u32,
+        lpReserved: *mut u16,
+        lpDesktop: *mut u16,
+        lpTitle: *mut u16,
+        dwX: u32,
+        dwY: u32,
+        dwXSize: u32,
+        dwYSize: u32,
+        dwXCountChars: u32,
+        dwYCountChars: u32,
+        dwFillAttribute: u32,
+        dwFlags: u32,
+        wShowWindow: u16,
+        cbReserved2: u16,
+        lpReserved2: *mut u8,
+        hStdInput: *mut c_void,
+        hStdOutput: *mut c_void,
+        hStdError: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessInformation {
+        hProcess: *mut c_void,
+        hThread: *mut c_void,
+        dwProcessId: u32,
+        dwThreadId: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetShellWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, process_id: *mut u32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn DuplicateTokenEx(
+            existing_token: *mut c_void,
+            desired_access: u32,
+            token_attributes: *const c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            new_token: *mut *mut c_void,
+        ) -> i32;
+        fn CreateProcessWithTokenW(
+            token: *mut c_void,
+            logon_flags: u32,
+            application_name: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_directory: *const u16,
+            startup_info: *const StartupInfoW,
+            process_info: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    let Some(cmdline) = build_explorer_uri_cmdline(explorer_path, uri) else {
+        return false;
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.is_null() {
+        return false;
+    }
+    let mut shell_pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(shell_hwnd, &mut shell_pid) };
+    if shell_pid == 0 {
+        return false;
+    }
+
+    let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
+    if hproc.is_null() {
+        return false;
+    }
+
+    let mut htok: *mut c_void = null_mut();
+    let tok_ok = unsafe { OpenProcessToken(hproc, TOKEN_DUPLICATE, &mut htok) } != 0;
+    unsafe { CloseHandle(hproc) };
+    if !tok_ok || htok.is_null() {
+        return false;
+    }
+
+    let desired = TOKEN_ASSIGN_PRIMARY
+        | TOKEN_DUPLICATE
+        | TOKEN_QUERY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
+    let mut hprimary: *mut c_void = null_mut();
+    let dup_ok = unsafe {
+        DuplicateTokenEx(
+            htok,
+            desired,
+            null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut hprimary,
+        )
+    } != 0;
+    unsafe { CloseHandle(htok) };
+    if !dup_ok || hprimary.is_null() {
+        return false;
+    }
+
+    let app_w = to_wide(explorer_path);
+    let mut cmd_w = to_wide(&cmdline);
+    let si = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as u32,
+        lpReserved: null_mut(),
+        lpDesktop: null_mut(),
+        lpTitle: null_mut(),
+        dwX: 0,
+        dwY: 0,
+        dwXSize: 0,
+        dwYSize: 0,
+        dwXCountChars: 0,
+        dwYCountChars: 0,
+        dwFillAttribute: 0,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: 1,
+        cbReserved2: 0,
+        lpReserved2: null_mut(),
+        hStdInput: null_mut(),
+        hStdOutput: null_mut(),
+        hStdError: null_mut(),
+    };
+    let mut pi = ProcessInformation {
+        hProcess: null_mut(),
+        hThread: null_mut(),
+        dwProcessId: 0,
+        dwThreadId: 0,
+    };
+
+    let created = unsafe {
+        CreateProcessWithTokenW(
+            hprimary,
+            LOGON_WITH_PROFILE,
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            0,
+            null_mut(),
+            null(),
+            &si,
+            &mut pi,
+        )
+    } != 0;
+
+    if !pi.hThread.is_null() {
+        unsafe { CloseHandle(pi.hThread) };
+    }
+    if !pi.hProcess.is_null() {
+        unsafe { CloseHandle(pi.hProcess) };
+    }
+    unsafe { CloseHandle(hprimary) };
+
+    created
+}
+
+fn open_uri_via_shell_execute(uri: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::{OsStr, c_void};
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::{null, null_mut};
+
+        let explorer = std::env::var("SystemRoot")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|root| format!(r"{}\explorer.exe", root.trim_end_matches(['\\', '/'])))
+            .unwrap_or_else(|| r"C:\Windows\explorer.exe".to_string());
+
+        if open_uri_via_shell_token(&explorer, uri) {
+            return true;
+        }
+        if std::process::Command::new(&explorer)
+            .arg(uri)
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        let op_w = to_wide("open");
+        let uri_w = to_wide(uri);
+        let rc = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op_w.as_ptr(),
+                uri_w.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        rc > 32
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = uri;
+        false
+    }
+}
+
 pub struct GuiServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     state: Arc<GuiState>,
+}
+
+/// Handle for minting fresh one-time `/auth?code=...` URLs when recreating an embedded WebView2.
+#[derive(Clone)]
+pub struct GuiAuthUrlMinter {
+    local_addr: SocketAddr,
+    exchange_code: Arc<Mutex<Option<String>>>,
+}
+
+impl GuiAuthUrlMinter {
+    /// Generates and arms a new one-time exchange code for `/auth?code=...`.
+    pub fn mint_fresh_auth_url(&self) -> Result<String> {
+        let code = generate_bearer_token()?;
+        let mut guard = match self.exchange_code.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(code.clone());
+        Ok(format!("http://{}/auth?code={code}", self.local_addr))
+    }
 }
 
 impl GuiServer {
@@ -388,6 +983,7 @@ impl GuiServer {
         if config.auth_token.is_empty() {
             bail!("GUI auth_token must not be empty");
         }
+        let _ = fs::create_dir_all(config.zapret_dir.join("lists"));
         let listener = TcpListener::bind(config.bind_addr)
             .await
             .with_context(|| format!("failed to bind zerodpi-gui on {}", config.bind_addr))?;
@@ -395,21 +991,65 @@ impl GuiServer {
         validate_loopback_addr(local_addr)?;
         let csrf_token = generate_bearer_token()?;
         let exchange_code = generate_bearer_token()?;
+        let dir_for_cache = config.zapret_dir.clone();
+        let cached_discovered = tokio::task::spawn_blocking(move || {
+            load_cached_discovered_strategies(&dir_for_cache, 5)
+        })
+        .await
+        .unwrap_or_default();
+        let audit = AuditLogger::new(&config.zapret_dir.join("logs"), "gui")
+            .ok()
+            .or_else(|| {
+                std::env::var("LOCALAPPDATA")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|la| {
+                        AuditLogger::new(
+                            &PathBuf::from(la.trim()).join("ZeroDPI").join("logs"),
+                            "gui",
+                        )
+                        .ok()
+                    })
+            })
+            .map(Arc::new);
+        if let Some(ref log) = audit {
+            log.info(
+                "gui",
+                &format!(
+                    "gui_started zapret_dir={} is_admin={}",
+                    config.zapret_dir.display(),
+                    is_elevated_admin()
+                ),
+            );
+        }
+        let initial_probe = if cached_discovered.is_empty() {
+            ProbeState::default()
+        } else {
+            let n = cached_discovered.len();
+            ProbeState {
+                from_cache: true,
+                status_line: format!("Загружены сохранённые стратегии прошлого подбора (топ-{n})"),
+                discovered: cached_discovered,
+                ..ProbeState::default()
+            }
+        };
         let state = Arc::new(GuiState {
             bind_port: local_addr.port(),
             zapret_dir: config.zapret_dir,
             pipe_name: config.pipe_name,
             auth_token: config.auth_token,
             csrf_token,
-            exchange_code: Mutex::new(Some(exchange_code)),
+            exchange_code: Arc::new(Mutex::new(Some(exchange_code))),
             last_activity_epoch_secs: Arc::new(AtomicU64::new(current_epoch_secs())),
-            probe: Mutex::new(ProbeState::default()),
+            request_count: Arc::new(AtomicU64::new(0)),
+            probe: Mutex::new(initial_probe),
             probe_gen: Arc::new(AtomicU64::new(0)),
             probe_pid: Arc::new(AtomicU32::new(0)),
             probe_cancel: Arc::new(AtomicBool::new(false)),
             tgws: Mutex::new(None),
             subscription_nodes: Mutex::new(Vec::new()),
             subscription_title: Mutex::new(None),
+            audit,
         });
         Ok(Self {
             listener,
@@ -426,8 +1066,27 @@ impl GuiServer {
         Arc::clone(&self.state.last_activity_epoch_secs)
     }
 
+    pub fn request_count_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.state.request_count)
+    }
+
+    pub fn audit_handle(&self) -> Option<Arc<AuditLogger>> {
+        self.state.audit.as_ref().map(Arc::clone)
+    }
+
     pub fn session_cookie_name(&self) -> String {
         session_cookie_name_for_port(self.local_addr.port())
+    }
+
+    pub fn auth_token(&self) -> &str {
+        &self.state.auth_token
+    }
+
+    pub fn auth_url_minter(&self) -> GuiAuthUrlMinter {
+        GuiAuthUrlMinter {
+            local_addr: self.local_addr,
+            exchange_code: Arc::clone(&self.state.exchange_code),
+        }
     }
 
     pub fn auth_url(&self) -> String {
@@ -457,10 +1116,18 @@ impl GuiServer {
                                 let _ = handle_connection(stream, state).await;
                             });
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            if let Some(ref log) = self.state.audit {
+                                log.warn("gui", &format!("accept_error err={e}"));
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
                     }
                 }
             }
+        }
+        if let Some(ref log) = self.state.audit {
+            log.info("gui", "gui_stopping");
         }
         self.state.probe_cancel.store(true, Ordering::SeqCst);
         let pid = self.state.probe_pid.swap(0, Ordering::SeqCst);
@@ -499,33 +1166,35 @@ fn validate_strategy_id(id: &str) -> Result<&str> {
 }
 
 fn resolve_cli_exe(zapret_dir: &Path) -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "zerodpi.exe"
+    } else {
+        "zerodpi"
+    };
+    let local = zapret_dir.join(exe_name);
+    if local.is_file() {
+        return local;
+    }
     if let Ok(cur) = std::env::current_exe()
         && let Some(dir) = cur.parent()
     {
-        let sibling = dir.join(if cfg!(windows) {
-            "zerodpi.exe"
-        } else {
-            "zerodpi"
-        });
+        let sibling = dir.join(exe_name);
         if sibling.is_file() {
             return sibling;
         }
     }
-    let local = zapret_dir.join(if cfg!(windows) {
-        "zerodpi.exe"
-    } else {
-        "zerodpi"
-    });
-    if local.is_file() {
-        return local;
-    }
     PathBuf::from("zerodpi")
 }
 
-fn read_hostlist(zapret_dir: &Path, filename: &str) -> Vec<String> {
+fn read_hostlist(
+    zapret_dir: &Path,
+    filename: &str,
+    include_global_service_lists: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut dirs = vec![zapret_dir.join("lists")];
-    if let Ok(pf) = std::env::var("ProgramFiles")
+    if include_global_service_lists
+        && let Ok(pf) = std::env::var("ProgramFiles")
         && !pf.trim().is_empty()
     {
         let svc_lists = PathBuf::from(pf.trim()).join("ZeroDPI").join("lists");
@@ -695,6 +1364,28 @@ async fn write_http_response(
     Ok(())
 }
 
+async fn write_text_download_response(
+    stream: &mut TcpStream,
+    filename: &str,
+    body: &[u8],
+) -> Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Disposition: attachment; filename=\"{filename}\"\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.write_all(body).await?;
+    Ok(())
+}
+
 async fn write_auth_cookie_redirect(
     stream: &mut TcpStream,
     cookie_name: &str,
@@ -787,6 +1478,7 @@ struct RemoveRouteReq {
 struct UpdateSettingsReq {
     auto_report: Option<bool>,
     check_updates: Option<bool>,
+    discord_any_udp_port: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -819,6 +1511,7 @@ async fn dispatch_request(
     state
         .last_activity_epoch_secs
         .store(current_epoch_secs(), Ordering::Release);
+    state.request_count.fetch_add(1, Ordering::AcqRel);
     if let Some(origin) = req.headers.get("origin")
         && !is_allowed_origin(origin, state.bind_port)
     {
@@ -963,13 +1656,25 @@ async fn dispatch_request(
         }
         ("GET", "/api/status") => {
             let pipe = state.pipe_name.clone();
-            let (service, tcp_1080_listening) = tokio::task::spawn_blocking(move || {
-                (
-                    query_service_snapshot(pipe.as_deref()),
-                    probe_tcp_loopback(1080),
-                )
-            })
-            .await?;
+            let include_global = pipe.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let dir = state.zapret_dir.clone();
+            let (mut service, tcp_tg_listening, active_fallback) =
+                tokio::task::spawn_blocking(move || {
+                    (
+                        query_service_snapshot(pipe.as_deref()),
+                        probe_tcp_loopback(DEFAULT_TG_PROXY_PORT),
+                        load_active_or_fallback_genome(&dir, include_global),
+                    )
+                })
+                .await?;
+            let active_strategy_hash: String =
+                active_fallback.canonical_hash().chars().take(12).collect();
+            let active_strategy_techniques = summarize_techniques(&active_fallback);
+            if service.running && service.genome_hash.as_deref().is_none_or(str::is_empty) {
+                service.genome_hash = Some(active_strategy_hash.clone());
+            }
             let seeds = builtin_fallback_seeds(&[])
                 .into_iter()
                 .map(|g| {
@@ -982,13 +1687,15 @@ async fn dispatch_request(
                     })
                 })
                 .collect::<Vec<_>>();
-            let default_strategy = seeds
-                .first()
-                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
-                .unwrap_or("builtin")
-                .to_string();
+            let default_strategy = active_fallback.name;
             let tgws_listening =
-                state.tgws.lock().ok().is_some_and(|g| g.is_some()) || tcp_1080_listening;
+                state.tgws.lock().ok().is_some_and(|g| g.is_some()) || tcp_tg_listening;
+            let (discovered_strategies, discovered_from_cache) = state
+                .probe
+                .lock()
+                .ok()
+                .map(|g| (g.discovered.clone(), g.from_cache))
+                .unwrap_or_default();
             write_json(
                 stream,
                 200,
@@ -999,29 +1706,33 @@ async fn dispatch_request(
                     "zapret_dir": state.zapret_dir.display().to_string(),
                     "zapret_dir_short": short_dir_label(&state.zapret_dir),
                     "default_strategy": default_strategy,
+                    "active_strategy_hash": active_strategy_hash,
+                    "active_strategy_techniques": active_strategy_techniques,
                     "service": service,
                     "tgws_listening": tgws_listening,
                     "builtin_strategies": seeds,
+                    "discovered_strategies": discovered_strategies,
+                    "discovered_from_cache": discovered_from_cache,
                 }),
             )
             .await?;
         }
         ("POST", "/api/service/reload") => {
             let pipe = state.pipe_name.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let ipc_res = tokio::task::spawn_blocking(move || {
                 send_ipc_request(
                     pipe.as_deref(),
                     &IpcRequest::ReloadLists,
                     Duration::from_secs(2),
                 )
             })
-            .await??;
-            match res {
-                zerodpi_tray::ipc_client::IpcResponse::Reloaded {
+            .await?;
+            match ipc_res {
+                Ok(zerodpi_tray::ipc_client::IpcResponse::Reloaded {
                     strategy_name,
                     generation,
                     ..
-                } => {
+                }) => {
                     write_json(
                         stream,
                         200,
@@ -1032,7 +1743,7 @@ async fn dispatch_request(
                     )
                     .await?;
                 }
-                zerodpi_tray::ipc_client::IpcResponse::Error { message } => {
+                Ok(zerodpi_tray::ipc_client::IpcResponse::Error { message }) => {
                     write_err(
                         stream,
                         502,
@@ -1040,7 +1751,7 @@ async fn dispatch_request(
                     )
                     .await?;
                 }
-                other => {
+                Ok(other) => {
                     write_json(
                         stream,
                         200,
@@ -1048,31 +1759,55 @@ async fn dispatch_request(
                     )
                     .await?;
                 }
+                Err(e) => {
+                    let status = if is_pipe_offline_error(&e) { 409 } else { 502 };
+                    write_err(stream, status, &format_pipe_error_ru(&e)).await?;
+                }
             }
         }
         ("POST", "/api/service/action") => {
             let parsed: ServiceActionReq = serde_json::from_slice(&req.body)?;
             let exe = resolve_cli_exe(&state.zapret_dir);
-            let args: Vec<&str> = match parsed.action.as_str() {
-                "stop" => vec!["stop-service"],
-                "rollback_preview" => vec!["rollback", "--dry-run"],
+            let include_global = state.pipe_name.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let backups_dir_str = state.zapret_dir.join("backups").display().to_string();
+            let owned_args: Vec<String> = match parsed.action.as_str() {
+                "stop" => vec!["stop-service".to_string()],
+                "rollback_preview" => {
+                    vec![
+                        "rollback".to_string(),
+                        "--dry-run".to_string(),
+                        "--dir".to_string(),
+                        backups_dir_str.clone(),
+                    ]
+                }
                 "rollback" => {
                     if !parsed.confirm {
                         write_err(stream, 400, "rollback requires explicit confirm=true").await?;
                         return Ok(());
                     }
-                    vec!["rollback", "--remove-zerodpi"]
+                    vec![
+                        "rollback".to_string(),
+                        "--remove-zerodpi".to_string(),
+                        "--dir".to_string(),
+                        backups_dir_str.clone(),
+                    ]
                 }
                 "uninstall" => {
                     if !parsed.confirm {
                         write_err(stream, 400, "uninstall requires explicit confirm=true").await?;
                         return Ok(());
                     }
-                    vec!["uninstall-service"]
+                    vec![
+                        "uninstall-service".to_string(),
+                        "--backups-dir".to_string(),
+                        backups_dir_str.clone(),
+                    ]
                 }
                 "start" => {
                     let dir = state.zapret_dir.clone();
-                    let active_genome = load_active_or_fallback_genome(&dir);
+                    let active_genome = load_active_or_fallback_genome(&dir, include_global);
                     let start_res =
                         tokio::task::spawn_blocking(move || -> std::io::Result<(bool, String)> {
                             #[cfg(windows)]
@@ -1156,7 +1891,6 @@ async fn dispatch_request(
                 }
             };
             let dir = state.zapret_dir.clone();
-            let owned_args: Vec<String> = args.into_iter().map(str::to_string).collect();
             let out = tokio::task::spawn_blocking(move || {
                 hidden_command(&exe)
                     .args(&owned_args)
@@ -1180,12 +1914,29 @@ async fn dispatch_request(
                     let stdout = String::from_utf8_lossy(&o.stdout);
                     let stderr = String::from_utf8_lossy(&o.stderr);
                     let combined = format!("{stderr}\n{stdout}").trim().to_string();
-                    let err_msg = if combined.is_empty() {
-                        format!("Ошибка выполнения команды (код {:?})", o.status.code())
+                    if parsed.action == "rollback_preview"
+                        && combined
+                            .to_ascii_lowercase()
+                            .contains("no backups available")
+                    {
+                        write_json(
+                            stream,
+                            200,
+                            &serde_json::json!({
+                                "ok": true,
+                                "no_backups": true,
+                                "message": "Резервные копии исходного zapret не найдены — установка чистая, откат не требуется."
+                            }),
+                        )
+                        .await?;
                     } else {
-                        combined
-                    };
-                    write_err(stream, 500, &err_msg).await?;
+                        let err_msg = if combined.is_empty() {
+                            format!("Ошибка выполнения команды (код {:?})", o.status.code())
+                        } else {
+                            combined
+                        };
+                        write_err(stream, 500, &err_msg).await?;
+                    }
                 }
                 Err(e) => {
                     write_err(stream, 500, &format!("Ошибка запуска zerodpi: {e}")).await?;
@@ -1195,61 +1946,97 @@ async fn dispatch_request(
         ("POST", "/api/probe/start") => {
             let parsed: ProbeStartReq = serde_json::from_slice(&req.body)?;
             let is_full = parsed.mode == "full";
-            let (pop, gens) = if is_full { ("16", "4") } else { ("8", "2") };
-            let init_max_gens: usize = if is_full { 4 } else { 2 };
-            let already_running = {
+            let app_cfg = AppConfig::load_or_default(&state.zapret_dir.join("config.yaml"))
+                .unwrap_or_default();
+            let (pop_num, gens_num) = if is_full {
+                (
+                    app_cfg.evolution.population_size.clamp(16, 40),
+                    app_cfg.evolution.generations.clamp(5, 16),
+                )
+            } else {
+                (12usize, 3usize)
+            };
+            let pop = pop_num.to_string();
+            let gens = gens_num.to_string();
+            let init_max_gens: usize = gens_num;
+            state.probe_cancel.store(false, Ordering::SeqCst);
+            let mut admin_denied = false;
+            let maybe_gen = {
                 let mut guard = state.probe.lock().unwrap();
                 if guard.running {
-                    true
+                    None
                 } else {
-                    guard.running = true;
-                    guard.finished = false;
-                    guard.success = false;
-                    guard.cancelled = false;
-                    guard.mode = parsed.mode.clone();
-                    guard.progress = 10;
-                    guard.status_line = "Запуск zerodpi evolve...".to_string();
-                    guard.discovered.clear();
-                    guard.domain_matrix.clear();
-                    guard.lines = vec![format!(
-                        "[ZeroDPI] Запуск реального автоподбора ({}, pop={}, gens={})...",
-                        if is_full {
-                            "Полный"
-                        } else {
-                            "Быстрый"
-                        },
-                        pop,
-                        gens
-                    )];
-                    false
+                    #[cfg(windows)]
+                    let elevated = is_elevated_admin();
+                    #[cfg(not(windows))]
+                    let elevated = true;
+                    if !elevated {
+                        guard.running = false;
+                        guard.finished = true;
+                        guard.success = false;
+                        guard.cancelled = false;
+                        guard.auto_applied = false;
+                        guard.auto_apply_error = None;
+                        guard.progress = 0;
+                        guard.status_line = "Требуются права администратора".to_string();
+                        guard.lines.push(
+                            "Ошибка: реальный подбор стратегий (WinDivert) требует прав администратора. Перезапустите ZeroDPI от имени администратора."
+                                .to_string(),
+                        );
+                        admin_denied = true;
+                        None
+                    } else {
+                        let g = state.probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        guard.probe_id = g;
+                        guard.running = true;
+                        guard.finished = false;
+                        guard.success = false;
+                        guard.cancelled = false;
+                        guard.from_cache = false;
+                        guard.auto_applied = false;
+                        guard.applied_strategy = None;
+                        guard.applied_hash = None;
+                        guard.auto_apply_error = None;
+                        guard.mode = parsed.mode.clone();
+                        guard.progress = 10;
+                        guard.status_line = "Запуск zerodpi evolve...".to_string();
+                        guard.discovered.clear();
+                        guard.domain_matrix.clear();
+                        guard.lines = vec![format!(
+                            "[ZeroDPI] Запуск реального автоподбора ({}, pop={}, gens={})...",
+                            if is_full {
+                                "Полный"
+                            } else {
+                                "Быстрый"
+                            },
+                            pop,
+                            gens
+                        )];
+                        Some(g)
+                    }
                 }
             };
-            if already_running {
-                write_err(stream, 400, "автоподбор уже выполняется").await?;
-                return Ok(());
-            }
-
-            #[cfg(windows)]
-            if !is_elevated_admin() {
-                {
-                    let mut guard = state.probe.lock().unwrap();
-                    guard.running = false;
-                    guard.finished = true;
-                    guard.success = false;
-                    guard.cancelled = false;
-                    guard.progress = 0;
-                    guard.status_line = "Требуются права администратора".to_string();
-                    guard.lines.push(
-                        "Ошибка: реальный подбор стратегий (WinDivert) требует прав администратора. Перезапустите ZeroDPI от имени администратора."
-                            .to_string(),
-                    );
+            if admin_denied {
+                if let Some(ref log) = state.audit {
+                    log.warn("probe", "probe_start_denied reason=not_admin");
                 }
                 write_json(stream, 200, &serde_json::json!({ "ok": true })).await?;
                 return Ok(());
             }
+            let Some(my_gen) = maybe_gen else {
+                write_err(stream, 400, "автоподбор уже выполняется").await?;
+                return Ok(());
+            };
+            if let Some(ref log) = state.audit {
+                log.info(
+                    "probe",
+                    &format!(
+                        "probe_started gen={my_gen} mode={} pop={pop} gens={gens}",
+                        parsed.mode
+                    ),
+                );
+            }
 
-            state.probe_cancel.store(false, Ordering::SeqCst);
-            let my_gen = state.probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let st_clone = Arc::clone(state);
             let exe = resolve_cli_exe(&state.zapret_dir);
             let dir = state.zapret_dir.clone();
@@ -1260,8 +2047,8 @@ async fn dispatch_request(
                     return;
                 }
                 let spawned = hidden_command(&exe)
-                    .args(["evolve", "--pop", pop, "--gens", gens])
-                    .current_dir(dir)
+                    .args(["evolve", "--pop", &pop, "--gens", &gens])
+                    .current_dir(&dir)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1407,23 +2194,146 @@ async fn dispatch_request(
                             return;
                         }
                         let was_cancelled = st_clone.probe_cancel.load(Ordering::SeqCst);
-                        let mut g = st_clone.probe.lock().unwrap();
-                        if was_cancelled {
-                            g.running = false;
-                            g.finished = true;
-                            g.success = false;
-                            g.cancelled = true;
-                            g.progress = 0;
-                        } else {
-                            g.running = false;
-                            g.finished = true;
-                            g.success = ok;
-                            g.progress = if ok { 100 } else { 0 };
-                            if ok {
-                                g.status_line = "Подбор завершён".to_string();
-                            } else if !g.status_line.starts_with("Ошибка") {
-                                g.status_line = "Подбор завершился с ошибкой".to_string();
+                        let auto_apply_target = if !was_cancelled && ok {
+                            let mut g = st_clone.probe.lock().unwrap();
+                            if let Some(best) =
+                                select_best_discovered_strategy(&g.discovered).cloned()
+                            {
+                                let raw_id = if !best.hash.trim().is_empty() {
+                                    best.hash.clone()
+                                } else {
+                                    best.name.clone()
+                                };
+                                match validate_strategy_id(&raw_id) {
+                                    Ok(valid_id) => {
+                                        let target_id = valid_id.to_string();
+                                        g.progress = 96;
+                                        g.status_line = format!(
+                                            "Применение лучшей стратегии #1: {}...",
+                                            best.name
+                                        );
+                                        g.lines.push(format!(
+                                            "[ZeroDPI] Автоприменение лучшей стратегии #1: {} ({}, hash={})...",
+                                            best.name, best.success, target_id
+                                        ));
+                                        Some(Ok((best, target_id)))
+                                    }
+                                    Err(_) => Some(Err(
+                                        "Некорректный идентификатор стратегии #1".to_string()
+                                    )),
+                                }
+                            } else {
+                                g.running = false;
+                                g.finished = true;
+                                g.success = true;
+                                g.progress = 100;
+                                g.status_line = if g.discovered.is_empty() {
+                                    "Подбор завершён".to_string()
+                                } else {
+                                    "Подбор завершён · рабочих стратегий (0%) не найдено, активная не изменена"
+                                        .to_string()
+                                };
+                                None
                             }
+                        } else {
+                            let mut g = st_clone.probe.lock().unwrap();
+                            g.running = false;
+                            g.finished = true;
+                            if was_cancelled {
+                                g.success = false;
+                                g.cancelled = true;
+                                g.progress = 0;
+                            } else {
+                                g.success = false;
+                                g.progress = 0;
+                                if !g.status_line.starts_with("Ошибка") {
+                                    g.status_line = "Подбор завершился с ошибкой".to_string();
+                                }
+                            }
+                            None
+                        };
+
+                        if let Some(target_res) = auto_apply_target {
+                            match target_res {
+                                Ok((best, target_id)) => {
+                                    let apply_res = run_apply_strategy_cli(&dir, &target_id);
+                                    if st_clone.probe_gen.load(Ordering::SeqCst) != my_gen {
+                                        return;
+                                    }
+                                    let cancelled_now =
+                                        st_clone.probe_cancel.load(Ordering::SeqCst);
+                                    let mut g = st_clone.probe.lock().unwrap();
+                                    g.running = false;
+                                    g.finished = true;
+                                    if cancelled_now {
+                                        g.success = false;
+                                        g.cancelled = true;
+                                        g.progress = 0;
+                                        g.auto_applied = false;
+                                        g.auto_apply_error = None;
+                                    } else {
+                                        g.success = true;
+                                        g.progress = 100;
+                                        match apply_res {
+                                            Ok(()) => {
+                                                g.auto_applied = true;
+                                                g.applied_strategy = Some(best.name.clone());
+                                                g.applied_hash = Some(best.hash.clone());
+                                                g.auto_apply_error = None;
+                                                g.status_line = format!(
+                                                    "Автоматически применена #1: {} ({})",
+                                                    best.name, best.success
+                                                );
+                                                g.lines.push(format!(
+                                                    "[ZeroDPI] Готово: лучшая стратегия {} применена автоматически.",
+                                                    best.name
+                                                ));
+                                                if let Some(ref log) = st_clone.audit {
+                                                    log.info(
+                                                        "probe",
+                                                        &format!(
+                                                            "probe_auto_applied gen={my_gen} strategy={} hash={}",
+                                                            best.name, best.hash
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            Err(err_msg) => {
+                                                g.auto_applied = false;
+                                                g.auto_apply_error = Some(err_msg.clone());
+                                                g.status_line = format!(
+                                                    "Подбор завершён, не удалось применить #1: {}",
+                                                    best.name
+                                                );
+                                                g.lines.push(format!(
+                                                    "[ZeroDPI] Предупреждение: не удалось автоматически применить стратегию #1: {err_msg}"
+                                                ));
+                                                if let Some(ref log) = st_clone.audit {
+                                                    log.warn(
+                                                        "probe",
+                                                        &format!(
+                                                            "probe_auto_apply_failed gen={my_gen} strategy={} err={err_msg}",
+                                                            best.name
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(bad_id_err) => {
+                                    let mut g = st_clone.probe.lock().unwrap();
+                                    g.running = false;
+                                    g.finished = true;
+                                    g.success = true;
+                                    g.progress = 100;
+                                    g.auto_applied = false;
+                                    g.auto_apply_error = Some(bad_id_err);
+                                    g.status_line = "Подбор завершён".to_string();
+                                }
+                            }
+                        } else {
+                            restore_cached_discovered_if_empty(&st_clone, &dir, my_gen);
                         }
                     }
                     Err(e) => {
@@ -1431,14 +2341,17 @@ async fn dispatch_request(
                         if st_clone.probe_gen.load(Ordering::SeqCst) != my_gen {
                             return;
                         }
-                        let mut g = st_clone.probe.lock().unwrap();
-                        g.running = false;
-                        g.finished = true;
-                        g.success = false;
-                        g.cancelled = false;
-                        g.progress = 0;
-                        g.status_line = format!("Ошибка запуска zerodpi.exe: {e}");
-                        g.lines.push(format!("Ошибка запуска zerodpi.exe: {e}"));
+                        {
+                            let mut g = st_clone.probe.lock().unwrap();
+                            g.running = false;
+                            g.finished = true;
+                            g.success = false;
+                            g.cancelled = false;
+                            g.progress = 0;
+                            g.status_line = format!("Ошибка запуска zerodpi.exe: {e}");
+                            g.lines.push(format!("Ошибка запуска zerodpi.exe: {e}"));
+                        }
+                        restore_cached_discovered_if_empty(&st_clone, &dir, my_gen);
                     }
                 }
             });
@@ -1450,17 +2363,19 @@ async fn dispatch_request(
         }
         ("POST", "/api/probe/stop") => {
             state.probe_cancel.store(true, Ordering::SeqCst);
-            state.probe_gen.fetch_add(1, Ordering::SeqCst);
+            let stop_gen = state.probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let pid = state.probe_pid.swap(0, Ordering::SeqCst);
             if pid != 0 {
                 let _ = tokio::task::spawn_blocking(move || terminate_process_by_pid(pid)).await;
             }
-            {
+            let need_restore = {
                 let mut g = state.probe.lock().unwrap();
                 g.running = false;
                 g.finished = true;
                 g.success = false;
                 g.cancelled = true;
+                g.auto_applied = false;
+                g.auto_apply_error = None;
                 g.progress = 0;
                 g.status_line = "Подбор остановлен пользователем".to_string();
                 if pid != 0 {
@@ -1469,6 +2384,15 @@ async fn dispatch_request(
                             .to_string(),
                     );
                 }
+                g.discovered.is_empty()
+            };
+            if need_restore {
+                let st_c = Arc::clone(state);
+                let dir_c = state.zapret_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    restore_cached_discovered_if_empty(&st_c, &dir_c, stop_gen)
+                })
+                .await;
             }
             write_json(
                 stream,
@@ -1490,18 +2414,15 @@ async fn dispatch_request(
                     return Ok(());
                 }
             };
-            let exe = resolve_cli_exe(&state.zapret_dir);
             let dir = state.zapret_dir.clone();
             let id_cmd = id.clone();
-            let out = tokio::task::spawn_blocking(move || {
-                hidden_command(&exe)
-                    .args(["apply", &id_cmd, "--apply", "--stop-zapret"])
-                    .current_dir(dir)
-                    .output()
-            })
-            .await?;
-            match out {
-                Ok(o) if o.status.success() => {
+            let res =
+                tokio::task::spawn_blocking(move || run_apply_strategy_cli(&dir, &id_cmd)).await?;
+            match res {
+                Ok(()) => {
+                    if let Some(ref log) = state.audit {
+                        log.info("strategy", &format!("strategy_applied id={id}"));
+                    }
                     write_json(
                         stream,
                         200,
@@ -1509,25 +2430,23 @@ async fn dispatch_request(
                     )
                     .await?;
                 }
-                Ok(o) => {
-                    let stdout = String::from_utf8_lossy(&o.stdout);
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    let combined = format!("{stderr}\n{stdout}").trim().to_string();
-                    let err_msg = if combined.is_empty() {
-                        format!("Ошибка применения стратегии (код {:?})", o.status.code())
-                    } else {
-                        combined
-                    };
+                Err(err_msg) => {
+                    if let Some(ref log) = state.audit {
+                        log.warn(
+                            "strategy",
+                            &format!("strategy_apply_failed id={id} err={err_msg}"),
+                        );
+                    }
                     write_err(stream, 500, &err_msg).await?;
-                }
-                Err(e) => {
-                    write_err(stream, 500, &format!("Ошибка запуска: {e}")).await?;
                 }
             }
         }
         ("GET", "/api/routes") => {
-            let split = read_hostlist(&state.zapret_dir, "list-general-user.txt");
-            let direct = read_hostlist(&state.zapret_dir, "list-exclude-user.txt");
+            let include_global = state.pipe_name.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let split = read_hostlist(&state.zapret_dir, "list-general-user.txt", include_global);
+            let direct = read_hostlist(&state.zapret_dir, "list-exclude-user.txt", include_global);
             write_json(
                 stream,
                 200,
@@ -1633,8 +2552,13 @@ async fn dispatch_request(
             }
             let profile = match PersonalVpnProfile::parse(trimmed) {
                 Ok(p) => p,
-                Err(e) => {
-                    write_err(stream, 400, &format!("Некорректный VPN-ключ: {e}")).await?;
+                Err(_) => {
+                    write_err(
+                        stream,
+                        400,
+                        "Некорректный формат VPN-ключа или подписки. Поддерживаются: https://, vless://, trojan://, hy2://, ss://, socks5://, wg://",
+                    )
+                    .await?;
                     return Ok(());
                 }
             };
@@ -1761,7 +2685,13 @@ async fn dispatch_request(
         }
         ("POST", "/api/routes/export-singbox") => {
             let dir = state.zapret_dir.clone();
-            let res = tokio::task::spawn_blocking(move || build_singbox_export_json(&dir)).await?;
+            let include_global = state.pipe_name.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let res = tokio::task::spawn_blocking(move || {
+                build_singbox_export_json(&dir, include_global)
+            })
+            .await?;
             match res {
                 Ok(output) => {
                     write_json(
@@ -1777,34 +2707,121 @@ async fn dispatch_request(
             }
         }
         ("GET", "/api/tgws/status") => {
-            let (managed, addr, secret, snap, last_error) = {
+            let pipe = state.pipe_name.clone();
+            let svc_resp =
+                tokio::task::spawn_blocking(move || query_service_tg_proxy_status(pipe.as_deref()))
+                    .await?;
+
+            if let Some(IpcResponse::TgProxyStatus {
+                enabled,
+                running,
+                port_busy,
+                addr: svc_addr,
+                relay_url,
+                active_connections,
+                tg_ws_tunneled,
+                mtproto_tunneled,
+                ws_errors,
+                dc_stats,
+                last_error,
+            }) = svc_resp
+            {
+                let addr: SocketAddr = svc_addr.parse().unwrap_or_else(|_| {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT)
+                });
+                let saved_relay = relay_url.or_else(|| load_saved_tg_relay_url(&state.zapret_dir));
+                let external = if running {
+                    false
+                } else {
+                    port_busy
+                        || tokio::task::spawn_blocking(|| probe_tcp_loopback(DEFAULT_TG_PROXY_PORT))
+                            .await?
+                };
+                let listening = running || external;
+                let secret = DEFAULT_LOCAL_MTPROTO_SECRET_HEX;
+                let (mtproto_link, mtproto_https) = build_tg_mtproto_links(addr, secret);
+                let (socks_link, _) = build_tg_socks_links(addr);
+                let dc24_healthy = dc_stats
+                    .iter()
+                    .filter(|d| d.dc == 2 || d.dc == 4)
+                    .map(|d| d.ok)
+                    .sum::<u64>()
+                    > 0;
+                write_json(
+                    stream,
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "listening": listening,
+                        "managed": running,
+                        "managed_by_service": true,
+                        "enabled_saved": enabled,
+                        "external": external,
+                        "addr": addr.to_string(),
+                        "relay_url": saved_relay,
+                        "mtproto_link": mtproto_link,
+                        "mtproto_https": mtproto_https,
+                        "socks_link": socks_link,
+                        "secret": secret,
+                        "tg_ws_tunneled": tg_ws_tunneled,
+                        "mtproto_tunneled": mtproto_tunneled,
+                        "active_connections": active_connections,
+                        "ws_errors": ws_errors,
+                        "dc_stats": dc_stats,
+                        "dc24_healthy": dc24_healthy,
+                        "last_error": last_error,
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let (managed, addr, secret, active_relay, snap, dc_stats, last_error) = {
                 let guard = state.tgws.lock().unwrap();
                 if let Some(ref h) = *guard {
                     (
                         true,
                         h.bind_addr,
                         h.secret_hex.clone(),
+                        h.relay_url.clone(),
                         Some(h.stats.snapshot()),
+                        Some(h.stats.dc_snapshot()),
                         h.stats.last_error(),
                     )
                 } else {
                     (
                         false,
-                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT),
                         DEFAULT_LOCAL_MTPROTO_SECRET_HEX.to_string(),
+                        None,
+                        None,
                         None,
                         None,
                     )
                 }
             };
+            let saved_relay = if managed {
+                active_relay
+            } else {
+                load_saved_tg_relay_url(&state.zapret_dir)
+            };
+            let enabled_saved = load_saved_tg_proxy_enabled(&state.zapret_dir);
             let external = if managed {
                 false
             } else {
-                tokio::task::spawn_blocking(|| probe_tcp_loopback(1080)).await?
+                tokio::task::spawn_blocking(|| probe_tcp_loopback(DEFAULT_TG_PROXY_PORT)).await?
             };
             let listening = managed || external;
             let (mtproto_link, mtproto_https) = build_tg_mtproto_links(addr, &secret);
             let (socks_link, _) = build_tg_socks_links(addr);
+            let dc_stats =
+                dc_stats.unwrap_or_else(|| zerodpi_tgproxy::TgProxyStats::default().dc_snapshot());
+            let dc24_healthy = dc_stats
+                .iter()
+                .filter(|d| d.dc == 2 || d.dc == 4)
+                .map(|d| d.ok)
+                .sum::<u64>()
+                > 0;
             write_json(
                 stream,
                 200,
@@ -1812,8 +2829,11 @@ async fn dispatch_request(
                     "ok": true,
                     "listening": listening,
                     "managed": managed,
+                    "managed_by_service": false,
+                    "enabled_saved": enabled_saved,
                     "external": external,
                     "addr": addr.to_string(),
+                    "relay_url": saved_relay,
                     "mtproto_link": mtproto_link,
                     "mtproto_https": mtproto_https,
                     "socks_link": socks_link,
@@ -1822,33 +2842,139 @@ async fn dispatch_request(
                     "mtproto_tunneled": snap.map_or(0, |s| s.mtproto_tunneled),
                     "active_connections": snap.map_or(0, |s| s.active_connections),
                     "ws_errors": snap.map_or(0, |s| s.ws_errors),
+                    "dc_stats": dc_stats,
+                    "dc24_healthy": dc24_healthy,
                     "last_error": last_error,
                 }),
             )
             .await?;
         }
         ("POST", "/api/tgws/start") => {
-            let already = state.tgws.lock().unwrap().is_some();
-            if already {
-                write_json(
-                    stream,
-                    200,
-                    &serde_json::json!({ "ok": true, "external": false, "message": "TG WS-Proxy уже запущен на 127.0.0.1:1080" }),
-                )
-                .await?;
-                return Ok(());
+            #[derive(Deserialize, Default)]
+            struct TgWsStartReq {
+                relay_url: Option<String>,
             }
-            let req_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
-            let listener = match TcpListener::bind(req_addr).await {
-                Ok(l) => l,
-                Err(e) if probe_tcp_loopback(1080) => {
+            let start_req: TgWsStartReq = serde_json::from_slice(&req.body).unwrap_or_default();
+            let update_relay = start_req.relay_url.is_some();
+            let relay_url = match start_req.relay_url {
+                Some(raw) => match validate_tg_relay_url(&raw) {
+                    Ok(v) => {
+                        let cfg_path = state.zapret_dir.join("config.yaml");
+                        let yaml_val = match &v {
+                            Some(u) => serde_json::to_string(u)?,
+                            None => "null".to_string(),
+                        };
+                        patch_yaml_section_key(&cfg_path, "routing", "tg_relay_url", &yaml_val)?;
+                        v
+                    }
+                    Err(msg) => {
+                        write_err(stream, 400, &msg).await?;
+                        return Ok(());
+                    }
+                },
+                None => load_saved_tg_relay_url(&state.zapret_dir),
+            };
+            persist_user_tg_proxy_enabled(&state.zapret_dir, true);
+
+            if stop_local_tgws(state) {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+
+            let pipe = state.pipe_name.clone();
+            let relay_for_ipc = if update_relay {
+                relay_url.clone()
+            } else {
+                load_saved_tg_relay_url(&state.zapret_dir)
+            };
+            let ipc_req = IpcRequest::SetTgProxy {
+                enabled: true,
+                update_relay: update_relay || relay_for_ipc.is_some(),
+                relay_url: relay_for_ipc,
+            };
+            let ipc_res = tokio::task::spawn_blocking(move || {
+                send_ipc_request(pipe.as_deref(), &ipc_req, Duration::from_secs(3))
+            })
+            .await?;
+
+            match ipc_res {
+                Ok(IpcResponse::TgProxyStatus {
+                    running: true,
+                    addr,
+                    ..
+                }) => {
+                    let parsed_addr: SocketAddr = addr.parse().unwrap_or_else(|_| {
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT)
+                    });
+                    let (mtproto_link, _) =
+                        build_tg_mtproto_links(parsed_addr, DEFAULT_LOCAL_MTPROTO_SECRET_HEX);
+                    write_json(
+                        stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "external": false,
+                            "managed_by_service": true,
+                            "message": format!("TG MTProto/WS-Proxy запущен в фоне на {addr} (автозапуск после перезагрузки включён)"),
+                            "mtproto_link": mtproto_link
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(IpcResponse::TgProxyStatus {
+                    running: false,
+                    port_busy: true,
+                    last_error,
+                    ..
+                }) => {
                     write_json(
                         stream,
                         200,
                         &serde_json::json!({
                             "ok": true,
                             "external": true,
-                            "message": format!("Порт 1080 уже занят другим процессом ({e})")
+                            "managed_by_service": true,
+                            "message": format!("Порт {DEFAULT_TG_PROXY_PORT} уже занят другим процессом ({})", last_error.unwrap_or_default())
+                        }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(IpcResponse::TgProxyStatus {
+                    running: false,
+                    last_error,
+                    ..
+                }) => {
+                    write_err(
+                        stream,
+                        500,
+                        &format!(
+                            "Не удалось запустить фоновый прокси: {}",
+                            last_error.unwrap_or_else(|| "неизвестная ошибка".to_string())
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Ok(IpcResponse::Error { message }) if !message.contains("unknown variant") => {
+                    write_err(stream, 502, &message).await?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+
+            let req_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT);
+            let listener = match TcpListener::bind(req_addr).await {
+                Ok(l) => l,
+                Err(e) if probe_tcp_loopback(DEFAULT_TG_PROXY_PORT) => {
+                    write_json(
+                        stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "external": true,
+                            "managed_by_service": false,
+                            "message": format!("Порт {DEFAULT_TG_PROXY_PORT} уже занят другим процессом ({e})")
                         }),
                     )
                     .await?;
@@ -1858,44 +2984,14 @@ async fn dispatch_request(
                     write_err(
                         stream,
                         500,
-                        &format!("Не удалось открыть 127.0.0.1:1080: {e}"),
+                        &format!("Не удалось открыть 127.0.0.1:{DEFAULT_TG_PROXY_PORT}: {e}"),
                     )
                     .await?;
                     return Ok(());
                 }
             };
-            let actual_addr = listener.local_addr().unwrap_or(req_addr);
-            let secret_hex = DEFAULT_LOCAL_MTPROTO_SECRET_HEX.to_string();
-            let cfg = TgProxyConfig {
-                bind_addr: actual_addr,
-                split_client_hello: true,
-                mtproto_secret: Some(secret_hex.clone()),
-                ..TgProxyConfig::default()
-            };
-            let stats = Arc::new(TgProxyStats::default());
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let handle_id = TGWS_GEN.fetch_add(1, Ordering::Relaxed);
-            let stats_srv = Arc::clone(&stats);
-            let state_for_cleanup = Arc::clone(state);
-            tokio::spawn(async move {
-                if let Err(err) =
-                    run_tg_proxy_on_listener(listener, cfg, stats_srv.clone(), shutdown_rx).await
-                {
-                    stats_srv.record_error(format!("proxy stopped: {err}"));
-                }
-                if let Ok(mut g) = state_for_cleanup.tgws.lock()
-                    && g.as_ref().is_some_and(|h| h.id == handle_id)
-                {
-                    *g = None;
-                }
-            });
-            *state.tgws.lock().unwrap() = Some(TgWsHandle {
-                id: handle_id,
-                bind_addr: actual_addr,
-                secret_hex: secret_hex.clone(),
-                stats,
-                shutdown_tx,
-            });
+            let (handle, actual_addr, secret_hex) = spawn_tgws_listener(state, listener, relay_url);
+            *state.tgws.lock().unwrap() = Some(handle);
             let (mtproto_link, _) = build_tg_mtproto_links(actual_addr, &secret_hex);
             write_json(
                 stream,
@@ -1903,17 +2999,44 @@ async fn dispatch_request(
                 &serde_json::json!({
                     "ok": true,
                     "external": false,
-                    "message": format!("TG MTProto/WS-Proxy запущен на {actual_addr}"),
+                    "managed_by_service": false,
+                    "message": format!("TG MTProto/WS-Proxy запущен в окне на {actual_addr}"),
                     "mtproto_link": mtproto_link
                 }),
             )
             .await?;
         }
         ("POST", "/api/tgws/stop") => {
-            let handle = state.tgws.lock().unwrap().take();
-            if let Some(h) = handle {
-                let _ = h.shutdown_tx.send(true);
+            persist_user_tg_proxy_enabled(&state.zapret_dir, false);
+            let stopped_local = stop_local_tgws(state);
+            if stopped_local {
                 tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            let pipe = state.pipe_name.clone();
+            let ipc_res = tokio::task::spawn_blocking(move || {
+                send_ipc_request(
+                    pipe.as_deref(),
+                    &IpcRequest::SetTgProxy {
+                        enabled: false,
+                        update_relay: false,
+                        relay_url: None,
+                    },
+                    Duration::from_secs(3),
+                )
+            })
+            .await?;
+
+            if matches!(ipc_res, Ok(IpcResponse::TgProxyStatus { .. })) {
+                write_json(
+                    stream,
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "message": "TG WS-Proxy остановлен (автозапуск отключён)"
+                    }),
+                )
+                .await?;
+            } else if stopped_local {
                 write_json(
                     stream,
                     200,
@@ -1924,27 +3047,629 @@ async fn dispatch_request(
                 write_json(
                     stream,
                     200,
-                    &serde_json::json!({ "ok": true, "message": "TG WS-Proxy не запущен в окне Desktop" }),
+                    &serde_json::json!({ "ok": true, "message": "TG WS-Proxy уже выключен" }),
                 )
                 .await?;
             }
         }
-        ("GET", "/api/diag/logs") => {
-            let dir = state.zapret_dir.clone();
-            let lines = tokio::task::spawn_blocking(move || read_latest_log_lines(&dir)).await?;
+        ("POST", "/api/tgws/open-telegram") => {
+            persist_user_tg_proxy_enabled(&state.zapret_dir, true);
+            let pipe = state.pipe_name.clone();
+            let svc_status =
+                tokio::task::spawn_blocking(move || query_service_tg_proxy_status(pipe.as_deref()))
+                    .await?;
+
+            let (addr, secret_hex) = match svc_status {
+                Some(IpcResponse::TgProxyStatus {
+                    running: true,
+                    addr,
+                    ..
+                }) => {
+                    let parsed_addr: SocketAddr = addr.parse().unwrap_or_else(|_| {
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT)
+                    });
+                    (parsed_addr, DEFAULT_LOCAL_MTPROTO_SECRET_HEX.to_string())
+                }
+                Some(IpcResponse::TgProxyStatus { running: false, .. }) => {
+                    if stop_local_tgws(state) {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    }
+                    let pipe2 = state.pipe_name.clone();
+                    let relay = load_saved_tg_relay_url(&state.zapret_dir);
+                    let start_resp = tokio::task::spawn_blocking(move || {
+                        send_ipc_request(
+                            pipe2.as_deref(),
+                            &IpcRequest::SetTgProxy {
+                                enabled: true,
+                                update_relay: relay.is_some(),
+                                relay_url: relay,
+                            },
+                            Duration::from_secs(3),
+                        )
+                    })
+                    .await?;
+                    match start_resp {
+                        Ok(IpcResponse::TgProxyStatus {
+                            running: true,
+                            addr,
+                            ..
+                        }) => {
+                            let parsed_addr: SocketAddr = addr.parse().unwrap_or_else(|_| {
+                                SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                                    DEFAULT_TG_PROXY_PORT,
+                                )
+                            });
+                            (parsed_addr, DEFAULT_LOCAL_MTPROTO_SECRET_HEX.to_string())
+                        }
+                        Ok(IpcResponse::TgProxyStatus {
+                            port_busy: true, ..
+                        }) => {
+                            write_err(
+                                stream,
+                                409,
+                                &format!(
+                                    "Порт 127.0.0.1:{DEFAULT_TG_PROXY_PORT} занят другим процессом — ссылка встроенного прокси недоступна"
+                                ),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Ok(IpcResponse::TgProxyStatus { last_error, .. }) => {
+                            write_err(
+                                stream,
+                                500,
+                                &format!(
+                                    "Не удалось запустить 127.0.0.1:{DEFAULT_TG_PROXY_PORT}: {}",
+                                    last_error.unwrap_or_else(|| "неизвестная ошибка".to_string())
+                                ),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Ok(IpcResponse::Error { message }) => {
+                            write_err(stream, 502, &message).await?;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            write_err(stream, 502, &format_pipe_error_ru(&e)).await?;
+                            return Ok(());
+                        }
+                        _ => {
+                            write_err(stream, 502, "Неожиданный ответ службы ZeroDPI").await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => {
+                    let existing = {
+                        let guard = state.tgws.lock().unwrap();
+                        guard.as_ref().map(|h| (h.bind_addr, h.secret_hex.clone()))
+                    };
+                    if let Some((a, s)) = existing {
+                        (a, s)
+                    } else {
+                        let req_addr =
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_TG_PROXY_PORT);
+                        match TcpListener::bind(req_addr).await {
+                            Ok(listener) => {
+                                let relay_url = load_saved_tg_relay_url(&state.zapret_dir);
+                                let (handle, actual_addr, secret_hex) =
+                                    spawn_tgws_listener(state, listener, relay_url);
+                                *state.tgws.lock().unwrap() = Some(handle);
+                                (actual_addr, secret_hex)
+                            }
+                            Err(e) if probe_tcp_loopback(DEFAULT_TG_PROXY_PORT) => {
+                                write_err(
+                                    stream,
+                                    409,
+                                    &format!(
+                                        "Порт 127.0.0.1:{DEFAULT_TG_PROXY_PORT} занят другим процессом ({e}) — ссылка встроенного прокси недоступна"
+                                    ),
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                write_err(
+                                    stream,
+                                    500,
+                                    &format!(
+                                        "Не удалось открыть 127.0.0.1:{DEFAULT_TG_PROXY_PORT}: {e}"
+                                    ),
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            };
+            let (mtproto_link, _) = build_tg_mtproto_links(addr, &secret_hex);
+            let link_clone = mtproto_link.clone();
+            let launched =
+                tokio::task::spawn_blocking(move || open_uri_via_shell_execute(&link_clone))
+                    .await
+                    .unwrap_or(false);
+            let msg = if launched {
+                format!("Открыт Telegram (MTProto): {mtproto_link}")
+            } else {
+                "Клиент Telegram не обнаружен в системе — используйте скопированную ссылку вручную."
+                    .to_string()
+            };
             write_json(
                 stream,
                 200,
-                &serde_json::json!({ "ok": true, "lines": lines }),
+                &serde_json::json!({
+                    "ok": true,
+                    "launched": launched,
+                    "mtproto_link": mtproto_link,
+                    "message": msg,
+                }),
+            )
+            .await?;
+        }
+        ("POST", "/api/tgws/config") => {
+            #[derive(Deserialize)]
+            struct TgWsConfigReq {
+                relay_url: String,
+            }
+            let parsed: TgWsConfigReq = serde_json::from_slice(&req.body)?;
+            let relay_url = match validate_tg_relay_url(&parsed.relay_url) {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_err(stream, 400, &msg).await?;
+                    return Ok(());
+                }
+            };
+            let cfg_path = state.zapret_dir.join("config.yaml");
+            let yaml_val = match &relay_url {
+                Some(u) => serde_json::to_string(u)?,
+                None => "null".to_string(),
+            };
+            patch_yaml_section_key(&cfg_path, "routing", "tg_relay_url", &yaml_val)?;
+
+            let pipe = state.pipe_name.clone();
+            let svc_status =
+                tokio::task::spawn_blocking(move || query_service_tg_proxy_status(pipe.as_deref()))
+                    .await?;
+
+            let restarted = if let Some(IpcResponse::TgProxyStatus {
+                enabled,
+                running: was_running,
+                ..
+            }) = svc_status
+            {
+                let pipe2 = state.pipe_name.clone();
+                let relay_for_ipc = relay_url.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    send_ipc_request(
+                        pipe2.as_deref(),
+                        &IpcRequest::SetTgProxy {
+                            enabled,
+                            update_relay: true,
+                            relay_url: relay_for_ipc,
+                        },
+                        Duration::from_secs(3),
+                    )
+                })
+                .await?;
+                match res {
+                    Ok(IpcResponse::TgProxyStatus { .. }) => was_running,
+                    Ok(IpcResponse::Error { message }) => {
+                        write_err(stream, 502, &message).await?;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        write_err(stream, 502, &format_pipe_error_ru(&e)).await?;
+                        return Ok(());
+                    }
+                    _ => was_running,
+                }
+            } else {
+                let running = state.tgws.lock().unwrap().take();
+                if let Some(old) = running {
+                    let _ = old.shutdown_tx.send(true);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let listener = match TcpListener::bind(old.bind_addr).await {
+                        Ok(l) => l,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            TcpListener::bind(old.bind_addr).await?
+                        }
+                    };
+                    let (handle, _, _) = spawn_tgws_listener(state, listener, relay_url.clone());
+                    *state.tgws.lock().unwrap() = Some(handle);
+                    true
+                } else {
+                    false
+                }
+            };
+            let msg = match (&relay_url, restarted) {
+                (Some(_), true) => "WSS-релей сохранён, прокси перезапущен",
+                (Some(_), false) => "WSS-релей сохранён",
+                (None, true) => "WSS-релей очищен, прокси перезапущен в прямом режиме DC2/DC4",
+                (None, false) => "WSS-релей очищен",
+            };
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "restarted": restarted,
+                    "relay_url": relay_url,
+                    "message": msg,
+                }),
+            )
+            .await?;
+        }
+        ("GET", "/api/tgws/probe") => {
+            let relay_url = {
+                let guard = state.tgws.lock().unwrap();
+                guard.as_ref().and_then(|h| h.relay_url.clone())
+            }
+            .or_else(|| load_saved_tg_relay_url(&state.zapret_dir));
+            let dcs = zerodpi_tgproxy::check_all_telegram_dcs(3500, relay_url.as_deref()).await;
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "relay_url": relay_url,
+                    "dcs": dcs,
+                }),
+            )
+            .await?;
+        }
+        ("GET", "/api/diag/logs") => {
+            let dir = state.zapret_dir.clone();
+            let include_global = state.pipe_name.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let (file, lines, log_dirs) = tokio::task::spawn_blocking(move || {
+                let (file, lines) = read_latest_log_lines(&dir, include_global);
+                let dirs: Vec<String> = diag_log_roots_for_scope(&dir, include_global)
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                (file, lines, dirs)
+            })
+            .await?;
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "file": file,
+                    "lines": lines,
+                    "log_dirs": log_dirs
+                }),
+            )
+            .await?;
+        }
+        ("GET", "/api/diag/trace") => {
+            let pipe = state.pipe_name.clone();
+            let ipc_res = tokio::task::spawn_blocking(move || {
+                send_ipc_request(
+                    pipe.as_deref(),
+                    &IpcRequest::GetTraceStatus,
+                    Duration::from_secs(2),
+                )
+            })
+            .await?;
+            let payload = match ipc_res {
+                Ok(IpcResponse::TraceStatus {
+                    enabled,
+                    remaining_secs,
+                    captured,
+                    dropped,
+                    trace_file,
+                    ..
+                }) => serde_json::json!({
+                    "ok": true,
+                    "service_online": true,
+                    "enabled": enabled,
+                    "remaining_secs": remaining_secs,
+                    "captured": captured,
+                    "dropped": dropped,
+                    "trace_file": trace_file,
+                    "error": serde_json::Value::Null,
+                }),
+                Ok(IpcResponse::Error { message }) => {
+                    let mapped = map_ipc_trace_error(&message);
+                    let unsupported = message.contains("invalid IPC request")
+                        || message.contains("unknown variant");
+                    serde_json::json!({
+                        "ok": true,
+                        "service_online": !unsupported,
+                        "enabled": false,
+                        "remaining_secs": 0,
+                        "captured": 0,
+                        "dropped": 0,
+                        "trace_file": serde_json::Value::Null,
+                        "error": mapped,
+                    })
+                }
+                Ok(_) => serde_json::json!({
+                    "ok": true,
+                    "service_online": true,
+                    "enabled": false,
+                    "remaining_secs": 0,
+                    "captured": 0,
+                    "dropped": 0,
+                    "trace_file": serde_json::Value::Null,
+                    "error": "неожиданный ответ службы",
+                }),
+                Err(e) => {
+                    let raw = format!("{e:#}");
+                    let msg = if is_pipe_offline_error(&e) {
+                        format_pipe_error_ru(&e)
+                    } else {
+                        map_ipc_trace_error(&raw)
+                    };
+                    serde_json::json!({
+                        "ok": true,
+                        "service_online": false,
+                        "enabled": false,
+                        "remaining_secs": 0,
+                        "captured": 0,
+                        "dropped": 0,
+                        "trace_file": serde_json::Value::Null,
+                        "error": msg,
+                    })
+                }
+            };
+            write_json(stream, 200, &payload).await?;
+        }
+        ("POST", "/api/diag/trace") => {
+            #[derive(Deserialize)]
+            struct SetTraceReq {
+                enabled: bool,
+                #[serde(default)]
+                duration_secs: u32,
+            }
+            let parsed: SetTraceReq = serde_json::from_slice(&req.body)?;
+            let pipe = state.pipe_name.clone();
+            let enabled = parsed.enabled;
+            let duration_secs = parsed.duration_secs;
+            let ipc_res = tokio::task::spawn_blocking(move || {
+                send_ipc_request(
+                    pipe.as_deref(),
+                    &IpcRequest::SetTrace {
+                        enabled,
+                        duration_secs,
+                    },
+                    Duration::from_secs(3),
+                )
+            })
+            .await?;
+            match ipc_res {
+                Ok(IpcResponse::TraceStatus {
+                    enabled,
+                    remaining_secs,
+                    captured,
+                    dropped,
+                    trace_file,
+                    tail,
+                }) => {
+                    if let Some(ref log) = state.audit {
+                        log.info(
+                            "diag",
+                            &format!(
+                                "trace_ipc_set enabled={enabled} remaining={remaining_secs} captured={captured} dropped={dropped}"
+                            ),
+                        );
+                    }
+                    write_json(
+                        stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "enabled": enabled,
+                            "remaining_secs": remaining_secs,
+                            "captured": captured,
+                            "dropped": dropped,
+                            "trace_file": trace_file,
+                            "tail": tail,
+                        }),
+                    )
+                    .await?;
+                }
+                Ok(IpcResponse::Error { message }) => {
+                    write_err(stream, 502, &map_ipc_trace_error(&message)).await?;
+                }
+                Ok(_) => {
+                    write_err(stream, 502, "Неожиданный ответ службы на SetTrace").await?;
+                }
+                Err(e) => {
+                    let raw = format!("{e:#}");
+                    let msg = if is_pipe_offline_error(&e) {
+                        format!("Служба ZeroDPI не запущена ({})", format_pipe_error_ru(&e))
+                    } else {
+                        map_ipc_trace_error(&raw)
+                    };
+                    write_err(stream, 502, &msg).await?;
+                }
+            }
+        }
+        ("POST", "/api/diag/export") => {
+            let local_tgws_summary = {
+                let guard = state.tgws.lock().unwrap();
+                guard.as_ref().map(|h| {
+                    let s = h.stats.snapshot();
+                    let relay = h
+                        .relay_url
+                        .as_deref()
+                        .map(redact_sensitive_text)
+                        .unwrap_or_else(|| "none".to_string());
+                    let last_err = h
+                        .stats
+                        .last_error()
+                        .map(|e| redact_sensitive_text(&e))
+                        .unwrap_or_else(|| "none".to_string());
+                    let dc_json = serde_json::to_string_pretty(&h.stats.dc_snapshot())
+                        .unwrap_or_else(|_| "[]".to_string());
+                    format!(
+                        "source=gui bind={} relay={} active={} tg_ws_tunneled={} mtproto_tunneled={} ws_errors={} last_error={}\ndc_stats={dc_json}",
+                        h.bind_addr,
+                        relay,
+                        s.active_connections,
+                        s.tg_ws_tunneled,
+                        s.mtproto_tunneled,
+                        s.ws_errors,
+                        last_err
+                    )
+                })
+            };
+            let dir = state.zapret_dir.clone();
+            let pipe = state.pipe_name.clone();
+            let include_global = pipe.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let (report_text, trace_lines) = tokio::task::spawn_blocking(move || {
+                let tgws_summary = local_tgws_summary.or_else(|| {
+                    match query_service_tg_proxy_status(pipe.as_deref()) {
+                        Some(IpcResponse::TgProxyStatus {
+                            enabled,
+                            running,
+                            port_busy,
+                            addr,
+                            relay_url,
+                            active_connections,
+                            tg_ws_tunneled,
+                            mtproto_tunneled,
+                            ws_errors,
+                            dc_stats,
+                            last_error,
+                        }) => {
+                            let relay = relay_url
+                                .as_deref()
+                                .map(redact_sensitive_text)
+                                .unwrap_or_else(|| "none".to_string());
+                            let last_err = last_error
+                                .as_deref()
+                                .map(redact_sensitive_text)
+                                .unwrap_or_else(|| "none".to_string());
+                            let dc_json = serde_json::to_string_pretty(&dc_stats)
+                                .unwrap_or_else(|_| "[]".to_string());
+                            Some(format!(
+                                "source=service enabled={enabled} running={running} port_busy={port_busy} bind={addr} relay={relay} active={active_connections} tg_ws_tunneled={tg_ws_tunneled} mtproto_tunneled={mtproto_tunneled} ws_errors={ws_errors} last_error={last_err}\ndc_stats={dc_json}"
+                            ))
+                        }
+                        _ => None,
+                    }
+                });
+                build_diagnostic_report_text(&dir, pipe.as_deref(), include_global, tgws_summary)
+            })
+            .await?;
+
+            let filename = format!(
+                "zerodpi-diag-{}.txt",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S")
+            );
+            let dir_for_save = state.zapret_dir.clone();
+            let filename_c = filename.clone();
+            let bytes = report_text.into_bytes();
+            let size_bytes = bytes.len();
+            let saved_path = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                let out_dir = resolve_diag_export_dir(&dir_for_save);
+                fs::create_dir_all(&out_dir)?;
+                let target = out_dir.join(&filename_c);
+                atomic_write(&target, &bytes)?;
+                Ok(target)
+            })
+            .await??;
+
+            if let Some(ref log) = state.audit {
+                log.info(
+                    "diag",
+                    &format!(
+                        "diag_exported file={filename} bytes={size_bytes} trace_lines={trace_lines}"
+                    ),
+                );
+            }
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "filename": filename,
+                    "saved_path": saved_path.display().to_string(),
+                    "size_bytes": size_bytes,
+                    "trace_lines": trace_lines,
+                }),
+            )
+            .await?;
+        }
+        ("GET", "/api/diag/download") => {
+            let file_param = query_param(&req.query, "file").unwrap_or("");
+            let Some(valid_name) = validate_diag_filename(file_param) else {
+                write_err(stream, 400, "Некорректное имя файла отчёта").await?;
+                return Ok(());
+            };
+            let path = resolve_diag_export_dir(&state.zapret_dir).join(valid_name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => {
+                    write_err(stream, 404, "Файл отчёта не найден").await?;
+                    return Ok(());
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                write_err(stream, 403, "Недопустимый тип файла отчёта").await?;
+                return Ok(());
+            }
+            let bytes = fs::read(&path)?;
+            write_text_download_response(stream, valid_name, &bytes).await?;
+        }
+        ("POST", "/api/diag/open-logs") => {
+            #[derive(Deserialize, Default)]
+            struct OpenLogsReq {
+                filename: Option<String>,
+            }
+            let parsed: OpenLogsReq = serde_json::from_slice(&req.body).unwrap_or_default();
+            let export_dir = resolve_diag_export_dir(&state.zapret_dir);
+            let select_file = parsed
+                .filename
+                .as_deref()
+                .and_then(validate_diag_filename)
+                .map(|name| export_dir.join(name))
+                .filter(|p| p.is_file());
+            let open_target = if export_dir.is_dir() {
+                export_dir.clone()
+            } else {
+                diag_log_roots(&state.zapret_dir)
+                    .into_iter()
+                    .find(|d| d.is_dir())
+                    .unwrap_or_else(|| state.zapret_dir.clone())
+            };
+            #[cfg(windows)]
+            {
+                if let Some(ref fpath) = select_file {
+                    let arg = format!("/select,{}", fpath.display());
+                    let _ = Command::new("explorer.exe").arg(arg).spawn();
+                } else {
+                    let _ = Command::new("explorer.exe").arg(&open_target).spawn();
+                }
+            }
+            let shown_path = select_file.unwrap_or(open_target);
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "path": shown_path.display().to_string(),
+                }),
             )
             .await?;
         }
         ("POST", "/api/diag/run") => {
             let exe = resolve_cli_exe(&state.zapret_dir);
             let dir = state.zapret_dir.clone();
+            let dir_arg = dir.display().to_string();
             let out = tokio::task::spawn_blocking(move || {
                 hidden_command(&exe)
-                    .args(["doctor"])
+                    .args(["doctor", "--zapret-dir", &dir_arg])
                     .current_dir(dir)
                     .output()
             })
@@ -1991,13 +3716,18 @@ async fn dispatch_request(
         }
         ("GET", "/api/qr") => {
             let dir = state.zapret_dir.clone();
+            let include_global = state.pipe_name.as_deref().is_none_or(|p| {
+                p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+            });
+            let tg_managed = state.tgws.lock().ok().is_some_and(|g| g.is_some());
             let qr_res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
-                let genome = load_active_or_fallback_genome(&dir);
-                let needs_tunnel = load_needs_tunnel_hosts(&dir);
+                let genome = load_active_or_fallback_genome(&dir, include_global);
+                let needs_tunnel = load_needs_tunnel_hosts(&dir, include_global);
+                let tg_enabled = tg_managed || probe_tcp_loopback(DEFAULT_TG_PROXY_PORT);
                 let tg = SyncTgProxyConfig {
-                    enabled: true,
-                    listen_addr: "127.0.0.1:1080".to_string(),
-                    relay_url: None,
+                    enabled: tg_enabled,
+                    listen_addr: format!("127.0.0.1:{DEFAULT_TG_PROXY_PORT}"),
+                    relay_url: load_saved_tg_relay_url(&dir),
                     split_client_hello: true,
                 };
                 let (bundle, full_code) = build_qr_sync_bundle(&genome, tg.clone(), &needs_tunnel)?;
@@ -2028,7 +3758,8 @@ async fn dispatch_request(
                     "ok": true,
                     "version": env!("CARGO_PKG_VERSION"),
                     "auto_report": cfg.hub.auto_report,
-                    "check_updates": cfg.hub.check_updates
+                    "check_updates": cfg.hub.check_updates,
+                    "discord_any_udp_port": cfg.safety.discord_any_udp_port
                 }),
             )
             .await?;
@@ -2036,6 +3767,8 @@ async fn dispatch_request(
         ("POST", "/api/settings") => {
             let parsed: UpdateSettingsReq = serde_json::from_slice(&req.body)?;
             let cfg_path = state.zapret_dir.join("config.yaml");
+            let mut restart_required = false;
+            let mut changed_keys = Vec::new();
             if let Some(v) = parsed.auto_report {
                 patch_yaml_section_key(
                     &cfg_path,
@@ -2043,6 +3776,7 @@ async fn dispatch_request(
                     "auto_report",
                     if v { "true" } else { "false" },
                 )?;
+                changed_keys.push(format!("auto_report={v}"));
             }
             if let Some(v) = parsed.check_updates {
                 patch_yaml_section_key(
@@ -2051,8 +3785,46 @@ async fn dispatch_request(
                     "check_updates",
                     if v { "true" } else { "false" },
                 )?;
+                changed_keys.push(format!("check_updates={v}"));
             }
-            write_json(stream, 200, &serde_json::json!({ "ok": true })).await?;
+            if let Some(v) = parsed.discord_any_udp_port {
+                let val_str = if v { "true" } else { "false" };
+                patch_yaml_section_key(&cfg_path, "safety", "discord_any_udp_port", val_str)?;
+                let include_global = state.pipe_name.as_deref().is_none_or(|p| {
+                    p.eq_ignore_ascii_case(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+                });
+                if include_global
+                    && is_elevated_admin()
+                    && let Ok(pd) = std::env::var("ProgramData")
+                    && !pd.trim().is_empty()
+                {
+                    let pd_cfg = PathBuf::from(pd.trim()).join("ZeroDPI").join("config.yaml");
+                    if pd_cfg.is_file() && pd_cfg != cfg_path {
+                        let _ = patch_yaml_section_key(
+                            &pd_cfg,
+                            "safety",
+                            "discord_any_udp_port",
+                            val_str,
+                        );
+                    }
+                }
+                changed_keys.push(format!("discord_any_udp_port={v}"));
+                restart_required = true;
+            }
+            if !changed_keys.is_empty()
+                && let Some(ref log) = state.audit
+            {
+                log.info(
+                    "settings",
+                    &format!("settings_updated {}", changed_keys.join(" ")),
+                );
+            }
+            write_json(
+                stream,
+                200,
+                &serde_json::json!({ "ok": true, "restart_required": restart_required }),
+            )
+            .await?;
         }
         ("POST", "/api/update/check") => {
             let exe = resolve_cli_exe(&state.zapret_dir);
@@ -2274,9 +4046,10 @@ fn build_vpn_status_json(cfg: &AppConfig, state: &GuiState) -> serde_json::Value
     })
 }
 
-fn load_active_or_fallback_genome(zapret_dir: &Path) -> StrategyGenome {
+fn load_active_or_fallback_genome(zapret_dir: &Path, include_global: bool) -> StrategyGenome {
     let mut candidates = vec![zapret_dir.join("data").join("active_policy.json")];
-    if let Ok(pd) = std::env::var("ProgramData")
+    if include_global
+        && let Ok(pd) = std::env::var("ProgramData")
         && !pd.trim().is_empty()
     {
         candidates.push(
@@ -2314,9 +4087,10 @@ fn load_active_or_fallback_genome(zapret_dir: &Path) -> StrategyGenome {
         })
 }
 
-fn load_needs_tunnel_hosts(zapret_dir: &Path) -> Vec<String> {
+fn load_needs_tunnel_hosts(zapret_dir: &Path, include_global: bool) -> Vec<String> {
     let mut candidates = vec![zapret_dir.join("data").join("cache.db")];
-    if let Ok(pd) = std::env::var("ProgramData")
+    if include_global
+        && let Ok(pd) = std::env::var("ProgramData")
         && !pd.trim().is_empty()
     {
         candidates.push(
@@ -2355,7 +4129,10 @@ fn load_needs_tunnel_hosts(zapret_dir: &Path) -> Vec<String> {
     domains
 }
 
-fn build_singbox_export_json(zapret_dir: &Path) -> Result<String> {
+fn build_singbox_export_json(
+    zapret_dir: &Path,
+    include_global_service_lists: bool,
+) -> Result<String> {
     let cfg_path = zapret_dir.join("config.yaml");
     let cfg = AppConfig::load_or_default(&cfg_path).unwrap_or_default();
     let vpn_profile = cfg
@@ -2366,13 +4143,22 @@ fn build_singbox_export_json(zapret_dir: &Path) -> Result<String> {
         .filter(|s| !s.is_empty())
         .map(PersonalVpnProfile::parse)
         .transpose()?;
-    let extra_vpn_hosts = load_needs_tunnel_hosts(zapret_dir);
-    let tg_addr = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080));
+    let extra_vpn_hosts = load_needs_tunnel_hosts(zapret_dir, include_global_service_lists);
+    let tg_addr = Some(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        DEFAULT_TG_PROXY_PORT,
+    ));
     let mut policy = build_hybrid_policy_from_scan(None, tg_addr, None, &extra_vpn_hosts);
-    policy
-        .extra_direct_suffixes
-        .extend(read_hostlist(zapret_dir, "list-exclude-user.txt"));
-    for dom in read_hostlist(zapret_dir, "list-general-user.txt") {
+    policy.extra_direct_suffixes.extend(read_hostlist(
+        zapret_dir,
+        "list-exclude-user.txt",
+        include_global_service_lists,
+    ));
+    for dom in read_hostlist(
+        zapret_dir,
+        "list-general-user.txt",
+        include_global_service_lists,
+    ) {
         let low = dom.trim().to_ascii_lowercase();
         if !low.is_empty() {
             policy.dpi_bypass_hints.insert(low);
@@ -2513,33 +4299,1014 @@ fn collect_log_files_recursive(dir: &Path, depth: usize, out: &mut Vec<(SystemTi
     }
 }
 
-fn read_latest_log_lines(zapret_dir: &Path) -> Vec<String> {
-    let mut roots = vec![zapret_dir.join("logs")];
-    if let Ok(pd) = std::env::var("ProgramData")
-        && !pd.trim().is_empty()
+fn validate_diag_filename(raw: &str) -> Option<&str> {
+    if raw.len() != 32
+        || !raw.is_ascii()
+        || !raw.starts_with("zerodpi-diag-")
+        || !raw.ends_with(".txt")
     {
-        roots.push(PathBuf::from(pd.trim()).join("ZeroDPI").join("logs"));
+        return None;
+    }
+    let date_part = &raw[13..21];
+    let sep = &raw[21..22];
+    let time_part = &raw[22..28];
+    if sep == "-"
+        && date_part.bytes().all(|b| b.is_ascii_digit())
+        && time_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn map_ipc_trace_error(raw: &str) -> String {
+    if raw.contains("invalid IPC request") || raw.contains("unknown variant") {
+        "Служба ZeroDPI запущена в старой версии и не поддерживает запись трафика — обновите и перезапустите службу.".to_string()
+    } else {
+        format!("Ошибка IPC службы: {}", raw.trim())
+    }
+}
+
+fn push_unique_diag_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    let key = dir.to_string_lossy().to_string();
+    let dup = out.iter().any(|existing| {
+        #[cfg(windows)]
+        {
+            existing.to_string_lossy().eq_ignore_ascii_case(&key)
+        }
+        #[cfg(not(windows))]
+        {
+            existing.to_string_lossy() == key
+        }
+    });
+    if !dup {
+        out.push(dir);
+    }
+}
+
+fn diag_log_roots_for_scope(zapret_dir: &Path, include_global: bool) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    push_unique_diag_dir(&mut roots, zapret_dir.join("logs"));
+    if include_global {
+        if let Ok(pd) = std::env::var("ProgramData")
+            && !pd.trim().is_empty()
+        {
+            push_unique_diag_dir(
+                &mut roots,
+                PathBuf::from(pd.trim()).join("ZeroDPI").join("logs"),
+            );
+        }
+        if let Ok(la) = std::env::var("LOCALAPPDATA")
+            && !la.trim().is_empty()
+        {
+            push_unique_diag_dir(
+                &mut roots,
+                PathBuf::from(la.trim()).join("ZeroDPI").join("logs"),
+            );
+        }
+    }
+    roots
+}
+
+fn diag_log_roots(zapret_dir: &Path) -> Vec<PathBuf> {
+    diag_log_roots_for_scope(zapret_dir, true)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".zdpi_write_probe_{}", std::process::id()));
+    let ok = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+        .is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+fn resolve_diag_export_dir(zapret_dir: &Path) -> PathBuf {
+    let local = zapret_dir.join("logs");
+    if is_dir_writable(&local) {
+        return local;
     }
     if let Ok(la) = std::env::var("LOCALAPPDATA")
         && !la.trim().is_empty()
     {
-        roots.push(PathBuf::from(la.trim()).join("ZeroDPI").join("logs"));
+        return PathBuf::from(la.trim()).join("ZeroDPI").join("logs");
+    }
+    local
+}
+
+fn read_tail_text(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return Some(String::new());
+    }
+    let max_u64 = max_bytes as u64;
+    let truncated = len > max_u64;
+    if truncated {
+        file.seek(SeekFrom::Start(len - max_u64)).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.take(max_u64).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    if truncated && let Some(pos) = text.find('\n') {
+        return Some(text[pos + 1..].to_string());
+    }
+    Some(text.into_owned())
+}
+
+fn is_uri_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}' | ';' | '<' | '>')
+}
+
+fn redact_inline_uris(line: &str) -> String {
+    const VPN_SCHEMES: &[&str] = &[
+        "hysteria2://",
+        "socks5://",
+        "vless://",
+        "vmess://",
+        "trojan://",
+        "tuic://",
+        "hy2://",
+        "ssr://",
+        "ss://",
+        "wg://",
+    ];
+    const WS_SCHEMES: &[&str] = &["wss://", "ws://"];
+    const WEB_SCHEMES: &[&str] = &["https://", "http://", "tg://"];
+
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    let bytes = line.as_bytes();
+
+    while cursor < line.len() {
+        let rest = &line[cursor..];
+        let prev_ok = if cursor == 0 {
+            true
+        } else {
+            line[..cursor]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+        };
+
+        if prev_ok {
+            let mut matched_vpn = None;
+            for scheme in VPN_SCHEMES {
+                if rest.len() >= scheme.len()
+                    && rest.is_char_boundary(scheme.len())
+                    && rest[..scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    matched_vpn = Some(*scheme);
+                    break;
+                }
+            }
+            if let Some(scheme) = matched_vpn {
+                let uri_end = rest.find(is_uri_delimiter).unwrap_or(rest.len());
+                out.push_str(&rest[..scheme.len()]);
+                out.push_str("<REDACTED>");
+                cursor += uri_end.max(scheme.len());
+                continue;
+            }
+
+            let mut matched_ws = None;
+            for scheme in WS_SCHEMES {
+                if rest.len() >= scheme.len()
+                    && rest.is_char_boundary(scheme.len())
+                    && rest[..scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    matched_ws = Some(*scheme);
+                    break;
+                }
+            }
+            if let Some(scheme) = matched_ws {
+                let uri_end = rest.find(is_uri_delimiter).unwrap_or(rest.len());
+                let full_uri = &rest[..uri_end];
+                let after_scheme = &full_uri[scheme.len()..];
+                let auth_end = after_scheme
+                    .find(['/', '?', '#'])
+                    .unwrap_or(after_scheme.len());
+                let authority = &after_scheme[..auth_end];
+                let tail = &after_scheme[auth_end..];
+                let (had_userinfo, host_port) = match authority.rsplit_once('@') {
+                    Some((_, hp)) => (true, hp),
+                    None => (false, authority),
+                };
+                let has_secret_tail = !tail.is_empty() && tail != "/";
+                if had_userinfo || has_secret_tail {
+                    out.push_str(&full_uri[..scheme.len()]);
+                    out.push_str(host_port);
+                    out.push_str("/<REDACTED>");
+                } else {
+                    out.push_str(full_uri);
+                }
+                cursor += uri_end.max(scheme.len());
+                continue;
+            }
+
+            let mut matched_web = None;
+            for scheme in WEB_SCHEMES {
+                if rest.len() >= scheme.len()
+                    && rest.is_char_boundary(scheme.len())
+                    && rest[..scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    matched_web = Some(*scheme);
+                    break;
+                }
+            }
+            if let Some(scheme) = matched_web {
+                let uri_end = rest.find(is_uri_delimiter).unwrap_or(rest.len());
+                let full_uri = &rest[..uri_end];
+                let after_scheme = &full_uri[scheme.len()..];
+                let auth_end = after_scheme
+                    .find(['/', '?', '#'])
+                    .unwrap_or(after_scheme.len());
+                let authority = &after_scheme[..auth_end];
+                if let Some((_, host_port)) = authority.rsplit_once('@') {
+                    out.push_str(&full_uri[..scheme.len()]);
+                    out.push_str("<REDACTED>@");
+                    out.push_str(host_port);
+                    out.push_str(&after_scheme[auth_end..]);
+                    cursor += uri_end.max(scheme.len());
+                    continue;
+                }
+            }
+        }
+
+        let ch = line[cursor..].chars().next().unwrap_or('\0');
+        let next_pos = cursor + ch.len_utf8();
+        // Fast forward across plain runs where no ASCII char could start a scheme
+        let _ = bytes;
+        out.push(ch);
+        cursor = next_pos;
     }
 
-    let mut files = Vec::new();
-    for root in roots {
-        collect_log_files_recursive(&root, 0, &mut files);
+    out
+}
+
+fn is_unredacted_placeholder(val: &str) -> bool {
+    let trimmed = val.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    unquoted.is_empty()
+        || unquoted.eq_ignore_ascii_case("null")
+        || unquoted.eq_ignore_ascii_case("none")
+        || unquoted == "~"
+        || unquoted.eq_ignore_ascii_case("<redacted>")
+}
+
+fn redact_kv_line(line: &str) -> String {
+    const SECRET_KEYS: &[&str] = &[
+        "personal_vpn_subscription_url",
+        "personal_vpn_uri",
+        "x-zerodpi-token",
+        "x-zerodpi-csrf",
+        "exchange_code",
+        "access_token",
+        "refresh_token",
+        "tg_relay_url",
+        "authorization",
+        "set-cookie",
+        "auth_token",
+        "csrf_token",
+        "password",
+        "api_key",
+        "passwd",
+        "cookie",
+        "secret",
+        "token",
+    ];
+    const QUERY_ONLY_KEYS: &[&str] = &["code", "pass"];
+
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+
+    while cursor < line.len() {
+        let prev_char = if cursor == 0 {
+            None
+        } else {
+            line[..cursor].chars().next_back()
+        };
+        let boundary_ok = match prev_char {
+            None => true,
+            Some(c) => {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '{' | '[' | ',' | '(' | '&' | '?' | ';')
+            }
+        };
+
+        if boundary_ok {
+            let rest = &line[cursor..];
+            let mut matched_key: Option<&str> = None;
+            for k in SECRET_KEYS {
+                if rest.len() >= k.len()
+                    && rest.is_char_boundary(k.len())
+                    && rest[..k.len()].eq_ignore_ascii_case(k)
+                {
+                    matched_key = Some(*k);
+                    break;
+                }
+            }
+            if matched_key.is_none() && matches!(prev_char, Some('?' | '&')) {
+                for k in QUERY_ONLY_KEYS {
+                    if rest.len() >= k.len()
+                        && rest.is_char_boundary(k.len())
+                        && rest[..k.len()].eq_ignore_ascii_case(k)
+                    {
+                        matched_key = Some(*k);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(key) = matched_key {
+                let mut pos = cursor + key.len();
+                let key_quoted = prev_char.is_some_and(|c| c == '"' || c == '\'');
+                if line[pos..].starts_with('"') || line[pos..].starts_with('\'') {
+                    pos += 1;
+                } else if key_quoted {
+                    // Reject partial match inside a longer quoted string key
+                    let ch = line[cursor..].chars().next().unwrap_or('\0');
+                    out.push(ch);
+                    cursor += ch.len_utf8();
+                    continue;
+                }
+                while let Some(c) = line[pos..].chars().next() {
+                    if c == ' ' || c == '\t' {
+                        pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let sep = line[pos..].chars().next();
+                if matches!(sep, Some(':' | '=')) && !line[pos..].starts_with("://") {
+                    let sep_char = sep.unwrap();
+                    pos += 1;
+                    while let Some(c) = line[pos..].chars().next() {
+                        if c == ' ' || c == '\t' {
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let before_key = line[..cursor].trim_start();
+                    let is_yaml_or_header = sep_char == ':'
+                        && (before_key.is_empty() || before_key == "-" || before_key == "- ");
+
+                    let val_start = pos;
+                    let (replace_start, replace_end, replacement_owned) = if is_yaml_or_header {
+                        let raw_val = &line[val_start..];
+                        let trimmed = raw_val.trim_end();
+                        if trimmed.is_empty() {
+                            (val_start, val_start, String::new())
+                        } else if (trimmed.starts_with('"')
+                            && trimmed.ends_with('"')
+                            && trimmed.len() >= 2)
+                            || (trimmed.starts_with('\'')
+                                && trimmed.ends_with('\'')
+                                && trimmed.len() >= 2)
+                        {
+                            let q = trimmed.chars().next().unwrap();
+                            if is_unredacted_placeholder(trimmed) {
+                                (val_start, val_start + trimmed.len(), trimmed.to_string())
+                            } else {
+                                (
+                                    val_start,
+                                    val_start + trimmed.len(),
+                                    format!("{q}<REDACTED>{q}"),
+                                )
+                            }
+                        } else if is_unredacted_placeholder(trimmed)
+                            || trimmed
+                                .split_once('#')
+                                .is_some_and(|(v, _)| is_unredacted_placeholder(v))
+                        {
+                            (val_start, val_start + trimmed.len(), trimmed.to_string())
+                        } else {
+                            (val_start, line.len(), "<REDACTED>".to_string())
+                        }
+                    } else if line[val_start..].starts_with('"')
+                        || line[val_start..].starts_with('\'')
+                    {
+                        let q = line[val_start..].chars().next().unwrap();
+                        let inner_start = val_start + 1;
+                        let mut end_rel = line[inner_start..].len();
+                        let mut escaped = false;
+                        for (idx, c) in line[inner_start..].char_indices() {
+                            if escaped {
+                                escaped = false;
+                                continue;
+                            }
+                            if c == '\\' {
+                                escaped = true;
+                                continue;
+                            }
+                            if c == q {
+                                end_rel = idx;
+                                break;
+                            }
+                        }
+                        let inner_end = inner_start + end_rel;
+                        let inner = &line[inner_start..inner_end];
+                        if is_unredacted_placeholder(inner) {
+                            (inner_start, inner_end, inner.to_string())
+                        } else {
+                            (inner_start, inner_end, "<REDACTED>".to_string())
+                        }
+                    } else {
+                        let end_rel = line[val_start..]
+                            .find(|c: char| {
+                                c.is_whitespace()
+                                    || matches!(
+                                        c,
+                                        '&' | '"' | '\'' | ',' | '}' | ']' | ')' | ';' | '#'
+                                    )
+                            })
+                            .unwrap_or(line[val_start..].len());
+                        let val_end = val_start + end_rel;
+                        let raw_val = &line[val_start..val_end];
+                        if is_unredacted_placeholder(raw_val) {
+                            (val_start, val_end, raw_val.to_string())
+                        } else {
+                            (val_start, val_end, "<REDACTED>".to_string())
+                        }
+                    };
+
+                    out.push_str(&line[cursor..replace_start]);
+                    out.push_str(&replacement_owned);
+                    cursor = replace_end;
+                    continue;
+                }
+            }
+        }
+
+        let ch = line[cursor..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        cursor += ch.len_utf8();
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let Some((_, latest)) = files.last() else {
-        return vec!["Логи диагностики пока не созданы.".to_string()];
+
+    out
+}
+
+fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, segment) in input.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let had_cr = segment.ends_with('\r');
+        let line = segment.strip_suffix('\r').unwrap_or(segment);
+        let pass1 = redact_inline_uris(line);
+        let pass2 = redact_kv_line(&pass1);
+        out.push_str(&pass2);
+        if had_cr {
+            out.push('\r');
+        }
+    }
+    out
+}
+
+fn read_latest_log_lines_from_roots(
+    roots: &[PathBuf],
+    max_lines: usize,
+) -> (Option<String>, Vec<String>) {
+    let now = SystemTime::now();
+    let mut best_recent_trace: Option<(SystemTime, PathBuf)> = None;
+    for root in roots {
+        let trace_path = root.join("trace_latest.log");
+        if let Ok(meta) = fs::metadata(&trace_path)
+            && meta.is_file()
+            && meta.len() > 0
+            && let Ok(mtime) = meta.modified()
+            && now
+                .duration_since(mtime)
+                .is_ok_and(|age| age.as_secs() <= 600)
+        {
+            let replace = best_recent_trace
+                .as_ref()
+                .is_none_or(|(prev_t, _)| mtime > *prev_t);
+            if replace {
+                best_recent_trace = Some((mtime, trace_path));
+            }
+        }
+    }
+
+    let chosen = if let Some((_, path)) = best_recent_trace {
+        path
+    } else {
+        let mut files = Vec::new();
+        for root in roots {
+            collect_log_files_recursive(root, 0, &mut files);
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let non_update = files.iter().rev().find(|(_, p)| {
+            !p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("check-update_"))
+        });
+        let Some((_, selected)) = non_update.or_else(|| files.last()) else {
+            return (None, vec!["Логи диагностики пока не созданы.".to_string()]);
+        };
+        selected.clone()
     };
-    let Ok(raw) = fs::read_to_string(latest) else {
-        return vec!["Не удалось прочитать файл логов.".to_string()];
+
+    let display_path = chosen.display().to_string();
+    let Some(raw_tail) = read_tail_text(&chosen, 64 * 1024) else {
+        return (
+            Some(display_path),
+            vec!["Не удалось прочитать файл логов.".to_string()],
+        );
     };
-    let lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
-    let skip = lines.len().saturating_sub(60);
-    lines.into_iter().skip(skip).collect()
+    let clean = redact_sensitive_text(&raw_tail);
+    let lines: Vec<String> = clean.lines().map(ToString::to_string).collect();
+    let skip = lines.len().saturating_sub(max_lines);
+    let trimmed: Vec<String> = lines.into_iter().skip(skip).collect();
+    if trimmed.is_empty() {
+        (Some(display_path), vec!["Файл логов пуст.".to_string()])
+    } else {
+        (Some(display_path), trimmed)
+    }
+}
+
+fn read_latest_log_lines(zapret_dir: &Path, include_global: bool) -> (Option<String>, Vec<String>) {
+    let roots = diag_log_roots_for_scope(zapret_dir, include_global);
+    read_latest_log_lines_from_roots(&roots, 120)
+}
+
+fn run_doctor_with_timeout(zapret_dir: &Path, timeout: Duration) -> String {
+    let exe = resolve_cli_exe(zapret_dir);
+    let cfg_path = zapret_dir.join("config.yaml");
+    let mut child = match hidden_command(&exe)
+        .args([
+            "doctor",
+            "--config",
+            &cfg_path.display().to_string(),
+            "--zapret-dir",
+            &zapret_dir.display().to_string(),
+        ])
+        .current_dir(zapret_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("doctor_spawn_error: {e}"),
+    };
+
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(32 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(16 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let stdout_s = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_s = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let combined = format!("{stdout_s}\n{stderr_s}").trim().to_string();
+    let status_line = if timed_out {
+        "exit=timeout(10s)".to_string()
+    } else if let Some(st) = status {
+        format!("exit={:?}", st.code())
+    } else {
+        "exit=unknown".to_string()
+    };
+    if combined.is_empty() {
+        status_line
+    } else {
+        redact_sensitive_text(&format!("{status_line}\n{combined}"))
+    }
+}
+
+fn append_dir_inventory(out: &mut String, label: &str, dir: &Path, count_txt_lines: bool) {
+    out.push_str(&format!("[{label}] {}\n", dir.display()));
+    let Ok(entries) = fs::read_dir(dir) else {
+        out.push_str("  <недоступно или не существует>\n");
+        return;
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let lines_note = if count_txt_lines
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+            {
+                let cnt = fs::File::open(&p)
+                    .map(|f| StdBufReader::new(f).lines().count())
+                    .unwrap_or(0);
+                format!(", lines={cnt}")
+            } else {
+                String::new()
+            };
+            items.push(format!("  - {name} ({size} B{lines_note})"));
+        }
+    }
+    items.sort();
+    if items.is_empty() {
+        out.push_str("  <пусто>\n");
+    } else {
+        for item in items {
+            out.push_str(&item);
+            out.push('\n');
+        }
+    }
+}
+
+fn build_diagnostic_report_text(
+    zapret_dir: &Path,
+    pipe_name: Option<&str>,
+    include_global: bool,
+    tgws_summary: Option<String>,
+) -> (String, usize) {
+    let mut report = String::with_capacity(16 * 1024);
+
+    let mut roots = Vec::new();
+    push_unique_diag_dir(&mut roots, zapret_dir.join("logs"));
+    if include_global
+        && let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        push_unique_diag_dir(
+            &mut roots,
+            PathBuf::from(pd.trim()).join("ZeroDPI").join("logs"),
+        );
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA")
+        && !la.trim().is_empty()
+    {
+        push_unique_diag_dir(
+            &mut roots,
+            PathBuf::from(la.trim()).join("ZeroDPI").join("logs"),
+        );
+    }
+
+    // 01 HEADER
+    report.push_str("=== 01 HEADER ===\n");
+    report.push_str(&format!(
+        "timestamp_utc={}\n",
+        chrono::Utc::now().to_rfc3339()
+    ));
+    report.push_str(&format!("version={}\n", env!("CARGO_PKG_VERSION")));
+    report.push_str(&format!(
+        "os={} arch={} is_admin={}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        is_elevated_admin()
+    ));
+    report.push_str(&format!(
+        "zapret_dir={} include_global={} pipe={}\n",
+        zapret_dir.display(),
+        include_global,
+        pipe_name.unwrap_or(zerodpi_tray::ipc_client::CONTROL_PIPE_NAME)
+    ));
+    report.push_str(&format!(
+        "log_roots={}\n\n",
+        roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    ));
+
+    // 02 LIVE SERVICE IPC
+    report.push_str("=== 02 LIVE SERVICE IPC ===\n");
+    let snap = query_service_snapshot(pipe_name);
+    report.push_str(&format!(
+        "running={} light={:?} strategy={} hash={} packets_seen={} packets_desynced={} reflex_promoted={} uptime_secs={}\n",
+        snap.running,
+        snap.light,
+        snap.strategy_name.as_deref().unwrap_or("none"),
+        snap.genome_hash.as_deref().unwrap_or("none"),
+        snap.packets_seen,
+        snap.packets_desynced,
+        snap.reflex_promoted_hosts,
+        snap.uptime_secs
+    ));
+    if let Some(ref err) = snap.error {
+        report.push_str(&format!("service_error={}\n", redact_sensitive_text(err)));
+    }
+    let mut ipc_trace_file: Option<String> = None;
+    let mut ipc_trace_tail: Vec<String> = Vec::new();
+    match send_ipc_request(pipe_name, &IpcRequest::DumpTrace, Duration::from_secs(2)) {
+        Ok(IpcResponse::TraceStatus {
+            enabled,
+            remaining_secs,
+            captured,
+            dropped,
+            trace_file,
+            tail,
+        }) => {
+            report.push_str(&format!(
+                "trace_ipc enabled={} remaining_secs={} captured={} dropped={} file={}\n",
+                enabled,
+                remaining_secs,
+                captured,
+                dropped,
+                trace_file.as_deref().unwrap_or("none")
+            ));
+            ipc_trace_file = trace_file;
+            ipc_trace_tail = tail;
+        }
+        Ok(IpcResponse::Error { message }) => {
+            report.push_str(&format!(
+                "trace_ipc_error={}\n",
+                map_ipc_trace_error(&message)
+            ));
+        }
+        Ok(_) => {
+            report.push_str("trace_ipc_error=unexpected IPC response\n");
+        }
+        Err(e) => {
+            let raw = format!("{e:#}");
+            let msg = if is_pipe_offline_error(&e) {
+                format_pipe_error_ru(&e)
+            } else {
+                map_ipc_trace_error(&raw)
+            };
+            report.push_str(&format!("trace_ipc_offline={msg}\n"));
+        }
+    }
+    report.push('\n');
+
+    // 03 ZERODPI DOCTOR
+    report.push_str("=== 03 ZERODPI DOCTOR ===\n");
+    report.push_str(&run_doctor_with_timeout(
+        zapret_dir,
+        Duration::from_secs(10),
+    ));
+    report.push_str("\n\n");
+
+    // 04 CONFIG (REDACTED)
+    report.push_str("=== 04 CONFIG (REDACTED) ===\n");
+    let mut cfg_paths = vec![zapret_dir.join("config.yaml")];
+    if include_global
+        && let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        let pd_cfg = PathBuf::from(pd.trim()).join("ZeroDPI").join("config.yaml");
+        if !cfg_paths.iter().any(|p| p == &pd_cfg) {
+            cfg_paths.push(pd_cfg);
+        }
+    }
+    for path in cfg_paths {
+        report.push_str(&format!("[config] {}\n", path.display()));
+        match read_tail_text(&path, 32 * 1024) {
+            Some(raw) => {
+                report.push_str(&redact_sensitive_text(&raw));
+                if !raw.ends_with('\n') {
+                    report.push('\n');
+                }
+            }
+            None => report.push_str("<не найден или недоступен>\n"),
+        }
+    }
+    report.push('\n');
+
+    // 05 ACTIVE POLICY
+    report.push_str("=== 05 ACTIVE POLICY ===\n");
+    let mut pol_paths = vec![zapret_dir.join("data").join("active_policy.json")];
+    if include_global
+        && let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        let pd_pol = PathBuf::from(pd.trim())
+            .join("ZeroDPI")
+            .join("data")
+            .join("active_policy.json");
+        if !pol_paths.iter().any(|p| p == &pd_pol) {
+            pol_paths.push(pd_pol);
+        }
+    }
+    for path in pol_paths {
+        let meta_note = fs::metadata(&path)
+            .map(|m| format!("{} B", m.len()))
+            .unwrap_or_else(|_| "missing".to_string());
+        report.push_str(&format!(
+            "[active_policy] {} ({meta_note})\n",
+            path.display()
+        ));
+        if let Some(raw) = read_tail_text(&path, 32 * 1024) {
+            report.push_str(&redact_sensitive_text(&raw));
+            if !raw.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+    }
+    report.push('\n');
+
+    // 06 BIN & LISTS INVENTORY
+    report.push_str("=== 06 BIN & LISTS INVENTORY ===\n");
+    let mut bin_dirs = Vec::new();
+    push_unique_diag_dir(&mut bin_dirs, zapret_dir.join("bin"));
+    let mut list_dirs = Vec::new();
+    push_unique_diag_dir(&mut list_dirs, zapret_dir.join("lists"));
+    if include_global
+        && let Ok(pf) = std::env::var("ProgramFiles")
+        && !pf.trim().is_empty()
+    {
+        let pf_root = PathBuf::from(pf.trim()).join("ZeroDPI");
+        push_unique_diag_dir(&mut bin_dirs, pf_root.join("bin"));
+        push_unique_diag_dir(&mut list_dirs, pf_root.join("lists"));
+    }
+    for d in bin_dirs {
+        append_dir_inventory(&mut report, "bin", &d, false);
+    }
+    for d in list_dirs {
+        append_dir_inventory(&mut report, "lists", &d, true);
+    }
+    report.push('\n');
+
+    // 07 TG-WS-PROXY (GUI)
+    report.push_str("=== 07 TG-WS-PROXY (GUI) ===\n");
+    if let Some(summary) = tgws_summary {
+        report.push_str(&redact_sensitive_text(&summary));
+        report.push('\n');
+    } else {
+        report.push_str(&format!(
+            "stopped (tcp 127.0.0.1:{DEFAULT_TG_PROXY_PORT} listening={})\n",
+            probe_tcp_loopback(DEFAULT_TG_PROXY_PORT)
+        ));
+    }
+    report.push('\n');
+
+    // 08 SERVICE LOGS
+    report.push_str("=== 08 SERVICE LOGS ===\n");
+    if include_global
+        && let Ok(pd) = std::env::var("ProgramData")
+        && !pd.trim().is_empty()
+    {
+        let last_err_path = PathBuf::from(pd.trim())
+            .join("ZeroDPI")
+            .join("logs")
+            .join("service_last_error.txt");
+        if let Some(raw) = read_tail_text(&last_err_path, 8 * 1024) {
+            report.push_str(&format!("[file] {}\n", last_err_path.display()));
+            report.push_str(&redact_sensitive_text(&raw));
+            if !raw.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+    }
+    let mut svc_logs = Vec::new();
+    for r in &roots {
+        collect_log_files_recursive(r, 0, &mut svc_logs);
+    }
+    svc_logs.retain(|(_, p)| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("run-policy_"))
+    });
+    svc_logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    svc_logs.truncate(2);
+    if svc_logs.is_empty() {
+        report.push_str("run-policy_*.log не найдены.\n");
+    } else {
+        for (_, p) in svc_logs {
+            report.push_str(&format!("[file] {}\n", p.display()));
+            if let Some(raw) = read_tail_text(&p, 24 * 1024) {
+                report.push_str(&redact_sensitive_text(&raw));
+                if !raw.ends_with('\n') {
+                    report.push('\n');
+                }
+            }
+        }
+    }
+    report.push('\n');
+
+    // 09 LIVE PACKET TRACE
+    report.push_str("=== 09 LIVE PACKET TRACE ===\n");
+    let mut trace_candidates = Vec::new();
+    if let Some(ref f) = ipc_trace_file
+        && !f.trim().is_empty()
+    {
+        trace_candidates.push(PathBuf::from(f.trim()));
+    }
+    for r in &roots {
+        let p = r.join("trace_latest.log");
+        if !trace_candidates.iter().any(|x| x == &p) {
+            trace_candidates.push(p);
+        }
+    }
+    let mut trace_content: Option<(String, String)> = None;
+    for candidate in trace_candidates {
+        if let Some(raw) = read_tail_text(&candidate, 256 * 1024)
+            && !raw.trim().is_empty()
+        {
+            trace_content = Some((candidate.display().to_string(), redact_sensitive_text(&raw)));
+            break;
+        }
+    }
+    let trace_lines = if let Some((path_s, body)) = trace_content {
+        report.push_str(&format!("[trace_file] {path_s}\n"));
+        let count = body
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('#') && !t.starts_with("ZeroDPI Packet Trace |")
+            })
+            .count();
+        report.push_str(&body);
+        if !body.ends_with('\n') {
+            report.push('\n');
+        }
+        count
+    } else if !ipc_trace_tail.is_empty() {
+        report.push_str("[trace_ipc_tail]\n");
+        let joined = redact_sensitive_text(&ipc_trace_tail.join("\n"));
+        let count = joined
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .count();
+        report.push_str(&joined);
+        report.push('\n');
+        count
+    } else {
+        report.push_str(
+            "trace_latest.log отсутствует (запись трафика не включалась или служба устарела)\n",
+        );
+        0
+    };
+    report.push('\n');
+
+    // 10 RECENT CLI & GUI LOGS
+    report.push_str("=== 10 RECENT CLI & GUI LOGS ===\n");
+    let mut other_logs = Vec::new();
+    for r in &roots {
+        collect_log_files_recursive(r, 0, &mut other_logs);
+    }
+    other_logs.retain(|(_, p)| {
+        p.file_name().and_then(|n| n.to_str()).is_none_or(|n| {
+            let low = n.to_ascii_lowercase();
+            !low.starts_with("check-update_")
+                && low != "trace_latest.log"
+                && !low.starts_with("run-policy_")
+        })
+    });
+    other_logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    other_logs.truncate(6);
+    if other_logs.is_empty() {
+        report.push_str("Дополнительные CLI/GUI логи пока отсутствуют.\n");
+    } else {
+        for (_, p) in other_logs {
+            report.push_str(&format!("[file] {}\n", p.display()));
+            if let Some(raw) = read_tail_text(&p, 12 * 1024) {
+                report.push_str(&redact_sensitive_text(&raw));
+                if !raw.ends_with('\n') {
+                    report.push('\n');
+                }
+            }
+        }
+    }
+
+    (report, trace_lines)
 }
 
 #[cfg(test)]
@@ -2610,5 +5377,394 @@ mod tests {
         )
         .expect("gen done progress");
         assert!(p_done >= p_cand && p_done <= 95);
+    }
+
+    #[test]
+    fn selects_best_discovered_strategy_respecting_fitness_ties_and_zero_guard() {
+        assert!(select_best_discovered_strategy(&[]).is_none());
+
+        let zero_only = vec![DiscoveredStrategy {
+            name: "dead-1".to_string(),
+            hash: "000000000000".to_string(),
+            fitness: "0.0000".to_string(),
+            success: "0.0%".to_string(),
+            techniques: "fake".to_string(),
+        }];
+        assert!(select_best_discovered_strategy(&zero_only).is_none());
+
+        let mixed = vec![
+            DiscoveredStrategy {
+                name: "first-tie".to_string(),
+                hash: "111111111111".to_string(),
+                fitness: "0.9510".to_string(),
+                success: "100.0%".to_string(),
+                techniques: "hostfakesplit".to_string(),
+            },
+            DiscoveredStrategy {
+                name: "higher-fit".to_string(),
+                hash: "222222222222".to_string(),
+                fitness: "0.9620".to_string(),
+                success: "100.0%".to_string(),
+                techniques: "fake+multisplit".to_string(),
+            },
+            DiscoveredStrategy {
+                name: "same-fit-lower-rank".to_string(),
+                hash: "333333333333".to_string(),
+                fitness: "0.9620".to_string(),
+                success: "100.0%".to_string(),
+                techniques: "multisplit".to_string(),
+            },
+        ];
+        let winner = select_best_discovered_strategy(&mixed).expect("winner");
+        assert_eq!(winner.hash, "222222222222");
+    }
+
+    #[test]
+    fn loads_cached_discovered_strategies_and_ignores_dryrun() {
+        use zerodpi_core::{EvalSource, ScanReport};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zdpi_gui_cached_strat_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing DB must return empty without creating data/cache.db
+        assert!(load_cached_discovered_strategies(&dir, 5).is_empty());
+        assert!(!dir.join("data").join("cache.db").exists());
+
+        let db_path = dir.join("data").join("cache.db");
+        let store = CacheStore::open(&db_path).expect("open cache db");
+        let seeds = builtin_fallback_seeds(&[]);
+        assert!(seeds.len() >= 3);
+
+        let make_report = |fitness: f64, success_ratio: f64| ScanReport {
+            timestamp: "2026-12-15T12:00:00Z".to_string(),
+            interface_mode: "system".to_string(),
+            direct_if_index: None,
+            fitness,
+            raw_success_ratio: success_ratio,
+            latency_penalty: 0.0,
+            complexity_penalty: 0.0,
+            domains: Vec::new(),
+            needs_tunnel: Vec::new(),
+            invalid_policy: false,
+            network_down: false,
+            avg_throughput_mbps: None,
+            throughput_penalty: 0.0,
+            broken_ipv6_detected: false,
+            whitelist_suspected: false,
+            diagnosis_summary: Vec::new(),
+        };
+
+        store
+            .save_evaluation_with_source(
+                &seeds[0],
+                "dryrun-sim",
+                &make_report(0.9900, 1.0),
+                EvalSource::Sim,
+            )
+            .unwrap();
+        // Also ensure only dryrun does not load
+        assert!(load_cached_discovered_strategies(&dir, 5).is_empty());
+
+        store
+            .save_evaluation_with_source(
+                &seeds[1],
+                "AS12345",
+                &make_report(0.8421, 0.85),
+                EvalSource::Live,
+            )
+            .unwrap();
+        store
+            .save_evaluation_with_source(
+                &seeds[2],
+                "AS12345",
+                &make_report(0.9512, 1.0),
+                EvalSource::Live,
+            )
+            .unwrap();
+        drop(store);
+
+        let loaded = load_cached_discovered_strategies(&dir, 5);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, seeds[2].name);
+        assert_eq!(loaded[0].hash.len(), 12);
+        assert_eq!(loaded[0].fitness, "0.9512");
+        assert_eq!(loaded[0].success, "100.0%");
+        assert!(!loaded[0].techniques.is_empty());
+
+        assert_eq!(loaded[1].name, seeds[1].name);
+        assert_eq!(loaded[1].fitness, "0.8421");
+        assert_eq!(loaded[1].success, "85.0%");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_vpn_keys_subscriptions_tokens_and_relay_secrets() {
+        let sample = concat!(
+            "routing:\n",
+            "  personal_vpn_uri: \"vless://11112222-3333@198.51.100.1:443?security=reality#MyNode\"\n",
+            "  personal_vpn_subscription_url: https://sub.tokervpn.com/MUzMeoqUBhRW_c4Y\n",
+            "  tg_relay_url: wss://worker.dev/my-secret?k=1\n",
+            "  personal_vpn_uri_empty: null\n",
+            "inline vless://uuid@example.org:443?pbk=xyz#Tag ok\n",
+            "tg://proxy?server=127.0.0.1&port=1080&secret=deadbeef01234567\n",
+            "relay_ok=wss://clean.workers.dev\n",
+            "relay_secret=wss://worker.dev/my-secret?k=1\n",
+            "Authorization: Bearer tok123456789\n",
+            "url=http://127.0.0.1:9999/auth?code=abc123def\n",
+            "packets_seen=42 tokens=7 time=12:34:56 personal_vpn_uri: null\n",
+        );
+
+        let redacted = redact_sensitive_text(sample);
+        assert!(!redacted.contains("11112222-3333"), "{redacted}");
+        assert!(!redacted.contains("MUzMeoqUBhRW_c4Y"), "{redacted}");
+        assert!(!redacted.contains("my-secret"), "{redacted}");
+        assert!(!redacted.contains("uuid@example.org"), "{redacted}");
+        assert!(!redacted.contains("deadbeef01234567"), "{redacted}");
+        assert!(!redacted.contains("tok123456789"), "{redacted}");
+        assert!(!redacted.contains("abc123def"), "{redacted}");
+
+        assert!(redacted.contains("wss://clean.workers.dev"), "{redacted}");
+        assert!(
+            redacted.contains("wss://worker.dev/<REDACTED>"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("Authorization: <REDACTED>"), "{redacted}");
+        assert!(redacted.contains("code=<REDACTED>"), "{redacted}");
+        assert!(redacted.contains("secret=<REDACTED>"), "{redacted}");
+        assert!(
+            redacted.contains("packets_seen=42 tokens=7 time=12:34:56"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("personal_vpn_uri: null"), "{redacted}");
+    }
+
+    #[test]
+    fn validate_diag_filename_blocks_traversal_and_accepts_expected_pattern() {
+        assert_eq!(
+            validate_diag_filename("zerodpi-diag-20261215-213000.txt"),
+            Some("zerodpi-diag-20261215-213000.txt")
+        );
+        for bad in [
+            "",
+            "../secret.txt",
+            "zerodpi-diag-20261215-213000.log",
+            "zerodpi-diag-20261215-21300.txt",
+            "a/zerodpi-diag-20261215-213000.txt",
+            "zerodpi-diag-20261215\\213000.txt",
+            "zerodpi-diag-abcdefgh-123456.txt",
+            "zerodpi-diag-20261215-213000.txt ",
+        ] {
+            assert_eq!(validate_diag_filename(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_latest_log_lines_skips_check_update_when_service_log_exists() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "zdpi_gui_log_pick_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let svc_log = dir.join("run-policy_1.log");
+        let upd_log = dir.join("check-update_2.log");
+        {
+            let mut f = fs::File::create(&svc_log).unwrap();
+            use std::io::Write;
+            writeln!(f, "service line 1").unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_100))
+                .unwrap();
+        }
+        {
+            let mut f = fs::File::create(&upd_log).unwrap();
+            use std::io::Write;
+            writeln!(f, "update line 1").unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_200))
+                .unwrap();
+        }
+
+        let (chosen, lines) = read_latest_log_lines_from_roots(std::slice::from_ref(&dir), 50);
+        assert!(
+            chosen
+                .as_deref()
+                .is_some_and(|p| p.ends_with("run-policy_1.log")),
+            "chosen={chosen:?}"
+        );
+        assert_eq!(lines, vec!["service line 1".to_string()]);
+
+        // When only check-update logs exist, fall back to check-update_2.log
+        fs::remove_file(&svc_log).unwrap();
+        let (chosen2, lines2) = read_latest_log_lines_from_roots(std::slice::from_ref(&dir), 50);
+        assert!(
+            chosen2
+                .as_deref()
+                .is_some_and(|p| p.ends_with("check-update_2.log")),
+            "chosen2={chosen2:?}"
+        );
+        assert_eq!(lines2, vec!["update line 1".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_user_tg_proxy_enabled_roundtrips_and_preserves_relay_url() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zdpi_gui_tg_cfg_{}_{}", std::process::id(), nonce));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("config.yaml");
+        fs::write(
+            &cfg_path,
+            "zapret_dir: \"auto\"\nrouting:\n  tg_relay_url: \"wss://worker.dev/relay\"\n",
+        )
+        .unwrap();
+
+        assert!(!load_saved_tg_proxy_enabled(&dir));
+        persist_user_tg_proxy_enabled(&dir, true);
+        assert!(load_saved_tg_proxy_enabled(&dir));
+        assert_eq!(
+            load_saved_tg_relay_url(&dir).as_deref(),
+            Some("wss://worker.dev/relay")
+        );
+
+        persist_user_tg_proxy_enabled(&dir, false);
+        assert!(!load_saved_tg_proxy_enabled(&dir));
+        assert_eq!(
+            load_saved_tg_relay_url(&dir).as_deref(),
+            Some("wss://worker.dev/relay")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auth_url_minter_rotates_one_time_exchange_code_after_redemption() {
+        async fn send_get(addr: SocketAddr, path: &str) -> (u16, String) {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = String::from_utf8_lossy(&buf[..sep]).to_string();
+            let code = hdr
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap();
+            (code, hdr)
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zdpi_gui_minter_{}_{}", std::process::id(), nonce));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = GuiConfig::with_random_token(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            dir.clone(),
+            Some(r"\\.\pipe\zerodpi_gui_minter_nonexistent".to_string()),
+        )
+        .unwrap();
+        let srv = GuiServer::bind(cfg).await.unwrap();
+        let addr = srv.local_addr();
+        let initial_url = srv.auth_url();
+        let initial_path = initial_url
+            .split_once(&addr.to_string())
+            .map(|(_, p)| p.to_string())
+            .unwrap();
+        let minter = srv.auth_url_minter();
+
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = srv.run_until_shutdown(rx).await;
+        });
+
+        let (code1, hdr1) = send_get(addr, &initial_path).await;
+        assert_eq!(code1, 302);
+        assert!(hdr1.to_ascii_lowercase().contains("set-cookie:"), "{hdr1}");
+
+        // Reusing the one-time initial exchange code must fail with 403.
+        let (code_reuse, _) = send_get(addr, &initial_path).await;
+        assert_eq!(code_reuse, 403);
+
+        // Minting a fresh URL enables exactly one more redemption on a clean incognito WebView.
+        let fresh_url = minter.mint_fresh_auth_url().unwrap();
+        assert_ne!(fresh_url, initial_url);
+        let fresh_path = fresh_url
+            .split_once(&addr.to_string())
+            .map(|(_, p)| p.to_string())
+            .unwrap();
+
+        let (code2, hdr2) = send_get(addr, &fresh_path).await;
+        assert_eq!(code2, 302);
+        assert!(hdr2.to_ascii_lowercase().contains("set-cookie:"), "{hdr2}");
+
+        let (code_reuse2, _) = send_get(addr, &fresh_path).await;
+        assert_eq!(code_reuse2, 403);
+
+        let _ = tx.send(());
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_tg_relay_url_accepts_wss_cfproxy_and_bare_domains() {
+        assert_eq!(validate_tg_relay_url("").unwrap(), None);
+        assert!(validate_tg_relay_url("https://bad.example.com").is_err());
+        assert_eq!(
+            validate_tg_relay_url("wss://my-worker.workers.dev/ws").unwrap(),
+            Some("wss://my-worker.workers.dev/ws".to_string())
+        );
+        assert_eq!(
+            validate_tg_relay_url("cfproxy://proxy.example.com").unwrap(),
+            Some("cfproxy://proxy.example.com".to_string())
+        );
+        assert_eq!(
+            validate_tg_relay_url("proxy.example.com").unwrap(),
+            Some("cfproxy://proxy.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn build_explorer_uri_cmdline_validates_and_quotes_tg_uri() {
+        let ok = build_explorer_uri_cmdline(
+            r"C:\Windows\explorer.exe",
+            "tg://proxy?server=127.0.0.1&port=14443&secret=dd7a65726f6470697467777370726f7879",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            r#""C:\Windows\explorer.exe" "tg://proxy?server=127.0.0.1&port=14443&secret=dd7a65726f6470697467777370726f7879""#
+        );
+        assert!(build_explorer_uri_cmdline("explorer.exe", "").is_none());
+        assert!(build_explorer_uri_cmdline("explorer.exe", "tg://bad\"quote").is_none());
+        assert!(build_explorer_uri_cmdline("explorer.exe", "tg://bad\ncrlf").is_none());
     }
 }

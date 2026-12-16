@@ -28,16 +28,6 @@ class ZeroDpiProxyService : Service() {
             return START_NOT_STICKY
         }
 
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val incomingConfig = intent?.getStringExtra(EXTRA_CONFIG_JSON)?.takeIf { it.isNotBlank() }
-        if (incomingConfig != null) {
-            prefs.edit().putString(KEY_LAST_PROXY_CONFIG_JSON, incomingConfig).apply()
-        }
-        val configJson = incomingConfig
-            ?: prefs.getString(KEY_LAST_PROXY_CONFIG_JSON, null)?.takeIf { it.isNotBlank() }
-            ?: NativeBridge.buildConfigJson(mode = "mode_a_standalone_proxy")
-        val alreadyStarted = intent?.getBooleanExtra(EXTRA_ALREADY_STARTED, false) ?: false
-
         ensureNotificationChannel()
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -49,6 +39,22 @@ class ZeroDpiProxyService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+
+        if (intent?.action == ACTION_REFRESH_NOTIFICATION) {
+            return START_STICKY
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val incomingConfig = intent?.getStringExtra(EXTRA_CONFIG_JSON)?.takeIf { it.isNotBlank() }
+        if (incomingConfig != null) {
+            prefs.edit().putString(KEY_LAST_PROXY_CONFIG_JSON, incomingConfig).apply()
+        }
+        val configJson = incomingConfig
+            ?: prefs.getString(KEY_LAST_PROXY_CONFIG_JSON, null)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { NativeBridge.migrateLegacyProxyPort(it) }
+            ?: NativeBridge.buildConfigJson(mode = "mode_a_standalone_proxy")
+        val alreadyStarted = intent?.getBooleanExtra(EXTRA_ALREADY_STARTED, false) ?: false
 
         val gen = sessionGen.incrementAndGet()
         runtimeExecutor.execute {
@@ -94,8 +100,14 @@ class ZeroDpiProxyService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "ZeroDPI Proxy",
-                NotificationManager.IMPORTANCE_LOW,
-            )
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ).apply {
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
             manager?.createNotificationChannel(channel)
         }
     }
@@ -126,11 +138,14 @@ class ZeroDpiProxyService : Service() {
             Notification.Builder(this)
         }
 
-        return builder
+        builder
             .setContentTitle("ZeroDPI активен")
-            .setContentText("Локальный SOCKS5 TLS-split + MTProto WS (127.0.0.1)")
+            .setContentText("SOCKS5 TLS-split + MTProto WS (127.0.0.1:14443)")
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentIntent(pendingOpen)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
             .addAction(
                 Notification.Action.Builder(
                     null,
@@ -139,18 +154,24 @@ class ZeroDpiProxyService : Service() {
                 ).build(),
             )
             .setOngoing(true)
-            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+
+        return builder.build()
     }
 
     companion object {
         const val ACTION_START = "com.zerodpi.mobile.ACTION_PROXY_START"
         const val ACTION_STOP = "com.zerodpi.mobile.ACTION_PROXY_STOP"
+        const val ACTION_REFRESH_NOTIFICATION = "com.zerodpi.mobile.ACTION_REFRESH_NOTIFICATION"
         const val EXTRA_CONFIG_JSON = "extra_config_json"
         const val EXTRA_ALREADY_STARTED = "com.zerodpi.mobile.EXTRA_ALREADY_STARTED"
 
         private const val PREFS_NAME = "zerodpi_mobile"
         private const val KEY_LAST_PROXY_CONFIG_JSON = "last_proxy_config_json"
-        private const val CHANNEL_ID = "zerodpi_proxy_channel"
+        private const val CHANNEL_ID = "zerodpi_proxy_status_v2"
         private const val NOTIFICATION_ID = 8141
     }
 }

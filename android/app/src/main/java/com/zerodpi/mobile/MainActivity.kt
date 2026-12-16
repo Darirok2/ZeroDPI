@@ -1,18 +1,24 @@
 package com.zerodpi.mobile
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.security.MessageDigest
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +37,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,11 +46,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
@@ -91,7 +101,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.HttpsURLConnection
 
 private const val DEFAULT_MTPROTO_LINK =
-    "tg://proxy?server=127.0.0.1&port=1080&secret=dd7a65726f6470697467777370726f7879"
+    "tg://proxy?server=127.0.0.1&port=14443&secret=dd7a65726f6470697467777370726f7879"
 
 private data class SubscriptionNodeItem(
     val name: String,
@@ -150,10 +160,31 @@ private fun decodeProfileTitle(rawHeader: String?): String? {
     return clean
 }
 
-private fun fetchSubscriptionHttpsSsrfSafe(rawUrl: String): Pair<String, String?> {
+private fun computeStableAndroidHwid(context: Context): String {
+    val rawId = runCatching {
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+    }.getOrNull().orEmpty().trim()
+    val seed = if (rawId.isNotEmpty()) {
+        rawId
+    } else {
+        "${Build.BRAND}:${Build.MODEL}:${Build.DEVICE}"
+    }
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("zerodpi-hwid-v1:$seed".toByteArray(Charsets.UTF_8))
+    val sb = StringBuilder(24)
+    for (i in 0 until 12) {
+        sb.append(String.format("%02x", digest[i].toInt() and 0xff))
+    }
+    return sb.toString()
+}
+
+private fun fetchSubscriptionHttpsSsrfSafe(context: Context, rawUrl: String): Pair<String, String?> {
     var currentUrl = rawUrl.trim()
     val maxRedirects = 3
     val maxBodyBytes = 1_048_576
+    val hwid = computeStableAndroidHwid(context)
+    val deviceOsVer = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: "14"
+    val deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Device" }.take(64)
     for (hop in 0..maxRedirects) {
         val parsed = URL(currentUrl)
         if (!parsed.protocol.equals("https", ignoreCase = true)) {
@@ -172,8 +203,12 @@ private fun fetchSubscriptionHttpsSsrfSafe(rawUrl: String): Pair<String, String?
             connectTimeout = 10_000
             readTimeout = 10_000
             requestMethod = "GET"
-            setRequestProperty("User-Agent", "Happ/1.0")
+            setRequestProperty("User-Agent", "Happ/2.4.0")
             setRequestProperty("Accept", "text/plain, application/json, */*")
+            setRequestProperty("x-hwid", hwid)
+            setRequestProperty("x-device-os", "Android")
+            setRequestProperty("x-ver-os", deviceOsVer)
+            setRequestProperty("x-device-model", deviceModel)
         }
         try {
             val code = conn.responseCode
@@ -184,6 +219,10 @@ private fun fetchSubscriptionHttpsSsrfSafe(rawUrl: String): Pair<String, String?
                 }
                 currentUrl = URL(parsed, loc).toString()
                 continue
+            }
+            val hwidLimit = conn.getHeaderField("x-hwid-max-devices-reached")?.trim().orEmpty()
+            if (hwidLimit.isNotEmpty() && !hwidLimit.equals("false", ignoreCase = true) && hwidLimit != "0") {
+                throw IllegalStateException("Достигнут лимит устройств по подписке (HWID)")
             }
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code при загрузке подписки")
@@ -379,9 +418,9 @@ private enum class UiCompatMode(
     ),
     MODE_B(
         wireId = "mode_b_unified_vpn",
-        shortLabel = "Mode B · скоро",
-        title = "Mode B · скоро (TUN)",
-        subtitle = "Системный TUN-движок временно отключён — используйте Mode A или Mode C (Happ)",
+        shortLabel = "Mode B VPN",
+        title = "Mode B · Локальный VPN (TUN)",
+        subtitle = "Системный перехват TCP/QUIC без root: ByeDPI fake-TTL + Telegram WS + обход для всех приложений",
     ),
     MODE_C(
         wireId = "mode_c_happ_chain",
@@ -403,9 +442,167 @@ private data class ImportedSyncSummary(
     val needsTunnelCount: Int = needsTunnel.size,
     val splitChunkLen: Int? = null,
     val fakeTtl: Int? = null,
+    val desyncKind: String? = null,
+    val branchPoliciesJson: String? = null,
+    val branchCount: Int = 0,
     val tgProxyEnabled: Boolean? = null,
     val formatLabel: String = "ZDPI-QR1",
 )
+
+private fun countConfiguredBranches(branchPoliciesJson: String?): Int {
+    if (branchPoliciesJson.isNullOrBlank()) return 0
+    val obj = runCatching { JSONObject(branchPoliciesJson) }.getOrNull() ?: return 0
+    return listOf("google", "discord_cf", "general").count { key ->
+        !obj.isNull(key) && obj.optJSONObject(key) != null
+    }
+}
+
+private fun formatShortRuleTag(rule: JSONObject): String {
+    val kind = rule.optString("desync_kind", "tls_record_split")
+    val shortKind = when (kind) {
+        "tcp_fake_head" -> "fh"
+        "tcp_fake_ttl" -> "ft"
+        "tcp_disorder_head" -> "dh"
+        "tcp_disorder" -> "td"
+        "tlsrec_fake_ttl" -> "tf"
+        "tls_record_disorder" -> "rd"
+        "disoob" -> "do"
+        "oob_split" -> "ob"
+        "tls_record_oob" -> "ro"
+        "tls_record_sni_one" -> "r4"
+        "tls_record_multi" -> "rm"
+        "tls_record_split" -> "rs"
+        "tcp_split" -> "sp"
+        else -> kind
+    }
+    val split = rule.optInt("split_chunk_len", 0)
+    val ttl = if (rule.isNull("fake_ttl")) 0 else rule.optInt("fake_ttl", 0)
+    return buildString {
+        append(shortKind)
+        append(':')
+        append(split)
+        if (ttl > 0) {
+            append("/ttl")
+            append(ttl)
+        }
+    }
+}
+
+private fun formatBranchSummary(branchPoliciesJson: String?): String? {
+    if (branchPoliciesJson.isNullOrBlank()) return null
+    val obj = runCatching { JSONObject(branchPoliciesJson) }.getOrNull() ?: return null
+    val parts = buildList {
+        obj.optJSONObject("google")?.let { add("YT:${formatShortRuleTag(it)}") }
+        obj.optJSONObject("discord_cf")?.let { add("DC:${formatShortRuleTag(it)}") }
+        obj.optJSONObject("general")?.let { add("Общ:${formatShortRuleTag(it)}") }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+private fun saveSelectedCandidate(prefs: SharedPreferences, cand: MobileProbeCandidate?) {
+    val ed = prefs.edit()
+    if (cand == null) {
+        ed.remove("selected_candidate_id").remove("selected_candidate_json")
+    } else {
+        val obj = JSONObject()
+            .put("id", cand.id)
+            .put("name", cand.name)
+            .put("split_chunk_len", cand.splitChunkLen)
+            .put("desync_kind", cand.desyncKind)
+        if (cand.fakeTtl != null && cand.fakeTtl > 0) {
+            obj.put("fake_ttl", cand.fakeTtl)
+        } else {
+            obj.put("fake_ttl", JSONObject.NULL)
+        }
+        val branchObj = cand.branchPoliciesJson?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JSONObject(it) }.getOrNull()
+        }
+        if (branchObj != null) {
+            obj.put("branch_policies", branchObj)
+        } else {
+            obj.put("branch_policies", JSONObject.NULL)
+        }
+        ed.putString("selected_candidate_id", cand.id)
+            .putString("selected_candidate_json", obj.toString())
+    }
+    ed.apply()
+}
+
+private fun loadSelectedCandidate(prefs: SharedPreferences): MobileProbeCandidate? {
+    val raw = prefs.getString("selected_candidate_json", null)?.takeIf { it.isNotBlank() } ?: return null
+    val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+    val id = obj.optString("id", "").takeIf { it.isNotBlank() } ?: return null
+    val name = obj.optString("name", "").takeIf { it.isNotBlank() } ?: return null
+    val ttl = if (obj.isNull("fake_ttl")) null else obj.optInt("fake_ttl", 0).takeIf { it > 0 }
+    val branchesJson = if (obj.isNull("branch_policies")) null else obj.optJSONObject("branch_policies")?.toString()
+    return MobileProbeCandidate(
+        id = id,
+        name = name,
+        splitChunkLen = obj.optInt("split_chunk_len", 2),
+        fakeTtl = ttl,
+        desyncKind = obj.optString("desync_kind", "tls_record_split"),
+        branchPoliciesJson = branchesJson,
+    )
+}
+
+private fun saveProbeCandidates(prefs: SharedPreferences, list: List<MobileProbeCandidate>) {
+    val arr = JSONArray()
+    for (cand in list) {
+        val obj = JSONObject()
+            .put("id", cand.id)
+            .put("name", cand.name)
+            .put("split_chunk_len", cand.splitChunkLen)
+            .put("desync_kind", cand.desyncKind)
+            .put("passed", cand.passed)
+            .put("total", cand.total)
+            .put("success_ratio", cand.successRatio)
+            .put("avg_latency_ms", cand.avgLatencyMs)
+        if (cand.fakeTtl != null && cand.fakeTtl > 0) {
+            obj.put("fake_ttl", cand.fakeTtl)
+        } else {
+            obj.put("fake_ttl", JSONObject.NULL)
+        }
+        val branchObj = cand.branchPoliciesJson?.takeIf { it.isNotBlank() }?.let {
+            runCatching { JSONObject(it) }.getOrNull()
+        }
+        if (branchObj != null) {
+            obj.put("branch_policies", branchObj)
+        } else {
+            obj.put("branch_policies", JSONObject.NULL)
+        }
+        arr.put(obj)
+    }
+    prefs.edit().putString("last_probe_candidates_json", arr.toString()).apply()
+}
+
+private fun loadProbeCandidates(prefs: SharedPreferences): List<MobileProbeCandidate> {
+    val raw = prefs.getString("last_probe_candidates_json", null)?.takeIf { it.isNotBlank() }
+        ?: return emptyList()
+    val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+    return buildList {
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").takeIf { it.isNotBlank() } ?: continue
+            val name = obj.optString("name", "").takeIf { it.isNotBlank() } ?: continue
+            val ttl = if (obj.isNull("fake_ttl")) null else obj.optInt("fake_ttl", 0).takeIf { it > 0 }
+            val branchesJson = if (obj.isNull("branch_policies")) null else obj.optJSONObject("branch_policies")?.toString()
+            add(
+                MobileProbeCandidate(
+                    id = id,
+                    name = name,
+                    splitChunkLen = obj.optInt("split_chunk_len", 2),
+                    fakeTtl = ttl,
+                    desyncKind = obj.optString("desync_kind", "tls_record_split"),
+                    branchPoliciesJson = branchesJson,
+                    passed = obj.optInt("passed", 0),
+                    total = obj.optInt("total", 0),
+                    successRatio = obj.optDouble("success_ratio", 0.0),
+                    avgLatencyMs = obj.optLong("avg_latency_ms", 0L),
+                ),
+            )
+        }
+    }
+}
 
 private fun loadStoredSync(prefs: SharedPreferences): ImportedSyncSummary? {
     val name = prefs.getString("imported_sync_name", null)?.takeIf { it.isNotBlank() } ?: return null
@@ -420,8 +617,15 @@ private fun loadStoredSync(prefs: SharedPreferences): ImportedSyncSummary? {
             }
         }
     }.getOrDefault(emptyList())
-    val splitLen = prefs.getInt("imported_sync_split_len", 0).takeIf { it > 0 }
+    val splitLen = if (prefs.contains("imported_sync_split_len")) {
+        prefs.getInt("imported_sync_split_len", 0).takeIf { it >= 0 }
+    } else {
+        null
+    }
     val fakeTtl = prefs.getInt("imported_sync_fake_ttl", 0).takeIf { it > 0 }
+    val desyncKind = prefs.getString("imported_sync_desync_kind", null)?.takeIf { it.isNotBlank() }
+    val branchPoliciesJson = prefs.getString("imported_sync_branch_policies", null)?.takeIf { it.isNotBlank() }
+    val branchCount = prefs.getInt("imported_sync_branch_count", countConfiguredBranches(branchPoliciesJson))
     val format = prefs.getString("imported_sync_format", "ZDPI-QR1").orEmpty().ifBlank { "ZDPI-QR1" }
     return ImportedSyncSummary(
         strategyName = name,
@@ -430,6 +634,9 @@ private fun loadStoredSync(prefs: SharedPreferences): ImportedSyncSummary? {
         needsTunnelCount = needsTunnel.size,
         splitChunkLen = splitLen,
         fakeTtl = fakeTtl,
+        desyncKind = desyncKind,
+        branchPoliciesJson = branchPoliciesJson,
+        branchCount = branchCount,
         formatLabel = format,
     )
 }
@@ -442,16 +649,229 @@ private fun saveStoredSync(prefs: SharedPreferences, summary: ImportedSyncSummar
             .remove("imported_sync_needs_tunnel")
             .remove("imported_sync_split_len")
             .remove("imported_sync_fake_ttl")
+            .remove("imported_sync_desync_kind")
+            .remove("imported_sync_branch_policies")
+            .remove("imported_sync_branch_count")
             .remove("imported_sync_format")
     } else {
         ed.putString("imported_sync_name", summary.strategyName)
             .putString("imported_sync_code", summary.shareCode ?: "")
             .putString("imported_sync_needs_tunnel", JSONArray(summary.needsTunnel).toString())
-            .putInt("imported_sync_split_len", summary.splitChunkLen ?: 0)
+            .putInt("imported_sync_split_len", summary.splitChunkLen ?: -1)
             .putInt("imported_sync_fake_ttl", summary.fakeTtl ?: 0)
+            .putString("imported_sync_desync_kind", summary.desyncKind ?: "")
+            .putString("imported_sync_branch_policies", summary.branchPoliciesJson ?: "")
+            .putInt("imported_sync_branch_count", summary.branchCount)
             .putString("imported_sync_format", summary.formatLabel)
     }
     ed.apply()
+}
+
+private enum class DomainBucket(val label: String, val hint: String) {
+    BYPASS("В обход", "Домен проверяется и идёт через DPI-обход"),
+    DIRECT("Щит / Прямо", "Домен не режется и всегда идёт напрямую"),
+    VPN("Через VPN", "Маршрут помечается как needs_tunnel (личный VPN)"),
+}
+
+private data class InstalledAppItem(
+    val label: String,
+    val packageName: String,
+)
+
+private fun detectNetworkKey(context: Context): String {
+    return runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching "NET"
+        val net = cm.activeNetwork ?: return@runCatching "NET"
+        val caps = cm.getNetworkCapabilities(net) ?: return@runCatching "NET"
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "MOBILE"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH"
+            else -> "NET"
+        }
+    }.getOrDefault("NET")
+}
+
+private fun normalizeDomainEntry(raw: String): String {
+    return raw.trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .substringBefore('/')
+        .substringBefore('?')
+        .trim()
+        .lowercase()
+}
+
+private fun loadStringListPref(prefs: SharedPreferences, key: String, fallback: List<String> = emptyList()): List<String> {
+    val raw = prefs.getString(key, null) ?: return fallback
+    return runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "").trim()
+                if (item.isNotEmpty()) add(item)
+            }
+        }
+    }.getOrDefault(fallback)
+}
+
+private fun saveStringListPref(prefs: SharedPreferences, key: String, list: List<String>) {
+    prefs.edit().putString(key, JSONArray(list).toString()).apply()
+}
+
+private fun candidateToJson(cand: MobileProbeCandidate): JSONObject {
+    val obj = JSONObject()
+        .put("id", cand.id)
+        .put("name", cand.name)
+        .put("split_chunk_len", cand.splitChunkLen)
+        .put("desync_kind", cand.desyncKind)
+    if (cand.fakeTtl != null && cand.fakeTtl > 0) {
+        obj.put("fake_ttl", cand.fakeTtl)
+    } else {
+        obj.put("fake_ttl", JSONObject.NULL)
+    }
+    val branchObj = cand.branchPoliciesJson?.takeIf { it.isNotBlank() }?.let {
+        runCatching { JSONObject(it) }.getOrNull()
+    }
+    if (branchObj != null) {
+        obj.put("branch_policies", branchObj)
+    } else {
+        obj.put("branch_policies", JSONObject.NULL)
+    }
+    return obj
+}
+
+private fun candidateFromJson(raw: String?): MobileProbeCandidate? {
+    if (raw.isNullOrBlank()) return null
+    val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+    val id = obj.optString("id", "").takeIf { it.isNotBlank() } ?: return null
+    val name = obj.optString("name", "").takeIf { it.isNotBlank() } ?: return null
+    val ttl = if (obj.isNull("fake_ttl")) null else obj.optInt("fake_ttl", 0).takeIf { it > 0 }
+    val branchesJson = if (obj.isNull("branch_policies")) null else obj.optJSONObject("branch_policies")?.toString()
+    return MobileProbeCandidate(
+        id = id,
+        name = name,
+        splitChunkLen = obj.optInt("split_chunk_len", 2),
+        fakeTtl = ttl,
+        desyncKind = obj.optString("desync_kind", "tls_record_split"),
+        branchPoliciesJson = branchesJson,
+    )
+}
+
+private fun saveNetworkProfile(prefs: SharedPreferences, netKey: String, cand: MobileProbeCandidate?) {
+    if (cand == null) return
+    prefs.edit().putString("net_profile_$netKey", candidateToJson(cand).toString()).apply()
+}
+
+private fun loadNetworkProfile(prefs: SharedPreferences, netKey: String): MobileProbeCandidate? {
+    return candidateFromJson(prefs.getString("net_profile_$netKey", null))
+}
+
+private fun saveRollbackSnapshot(
+    prefs: SharedPreferences,
+    cand: MobileProbeCandidate?,
+    sync: ImportedSyncSummary?,
+) {
+    val obj = JSONObject()
+    if (cand != null) {
+        obj.put("cand", candidateToJson(cand))
+    }
+    if (sync != null) {
+        obj.put(
+            "sync",
+            JSONObject()
+                .put("strategyName", sync.strategyName)
+                .put("shareCode", sync.shareCode ?: "")
+                .put("needsTunnel", JSONArray(sync.needsTunnel))
+                .put("splitChunkLen", sync.splitChunkLen ?: -1)
+                .put("fakeTtl", sync.fakeTtl ?: 0)
+                .put("desyncKind", sync.desyncKind ?: "")
+                .put("branchPoliciesJson", sync.branchPoliciesJson ?: "")
+                .put("branchCount", sync.branchCount)
+                .put("formatLabel", sync.formatLabel),
+        )
+    }
+    prefs.edit().putString("rollback_snapshot_json", obj.toString()).apply()
+}
+
+private fun hasRollbackSnapshot(prefs: SharedPreferences): Boolean {
+    return !prefs.getString("rollback_snapshot_json", null).isNullOrBlank()
+}
+
+private fun restoreRollbackSnapshot(prefs: SharedPreferences): Pair<MobileProbeCandidate?, ImportedSyncSummary?>? {
+    val raw = prefs.getString("rollback_snapshot_json", null)?.takeIf { it.isNotBlank() } ?: return null
+    val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+    val cand = if (obj.has("cand") && !obj.isNull("cand")) {
+        candidateFromJson(obj.optJSONObject("cand")?.toString())
+    } else {
+        null
+    }
+    val sync = if (obj.has("sync") && !obj.isNull("sync")) {
+        obj.optJSONObject("sync")?.let { s ->
+            val name = s.optString("strategyName", "").takeIf { it.isNotBlank() } ?: return@let null
+            val tunnelArr = s.optJSONArray("needsTunnel")
+            val needsTunnel = buildList {
+                if (tunnelArr != null) {
+                    for (i in 0 until tunnelArr.length()) {
+                        val h = tunnelArr.optString(i, "").trim()
+                        if (h.isNotEmpty()) add(h)
+                    }
+                }
+            }
+            val splitLen = s.optInt("splitChunkLen", -1).takeIf { it >= 0 }
+            val fakeTtl = s.optInt("fakeTtl", 0).takeIf { it > 0 }
+            val branchJson = s.optString("branchPoliciesJson", "").takeIf { it.isNotBlank() }
+            ImportedSyncSummary(
+                strategyName = name,
+                shareCode = s.optString("shareCode", "").takeIf { it.isNotBlank() },
+                needsTunnel = needsTunnel,
+                needsTunnelCount = needsTunnel.size,
+                splitChunkLen = splitLen,
+                fakeTtl = fakeTtl,
+                desyncKind = s.optString("desyncKind", "").takeIf { it.isNotBlank() },
+                branchPoliciesJson = branchJson,
+                branchCount = s.optInt("branchCount", countConfiguredBranches(branchJson)),
+                tgProxyEnabled = null,
+                formatLabel = s.optString("formatLabel", "ZDPI-QR1").ifBlank { "ZDPI-QR1" },
+            )
+        }
+    } else {
+        null
+    }
+    prefs.edit().remove("rollback_snapshot_json").apply()
+    return cand to sync
+}
+
+private fun diagStatusLabelAndTone(dom: MobileDomainResult): Pair<String, ChipTone> {
+    if (dom.passed) {
+        val tls = dom.tlsVersion?.replace("TLSv", "TLS ")?.let { " · $it" }.orEmpty()
+        return "OK$tls · ${dom.latencyMs ?: 0}ms" to ChipTone.OK
+    }
+    return when (dom.diagStatus) {
+        "freeze_16kb" -> "Зависает 16КБ" to ChipTone.WARN
+        "tls_fail" -> "Сбой TLS" to ChipTone.BAD
+        "http_error" -> "HTTP ошибка" to ChipTone.WARN
+        else -> "Таймаут" to ChipTone.BAD
+    }
+}
+
+private fun loadInstalledApps(context: Context): List<InstalledAppItem> {
+    return runCatching {
+        val pm = context.packageManager
+        val selfPkg = context.packageName
+        @Suppress("DEPRECATION")
+        val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+        apps.mapNotNull { info ->
+            if (info.packageName == selfPkg) return@mapNotNull null
+            val hasLaunch = pm.getLaunchIntentForPackage(info.packageName) != null
+            if (!hasLaunch) return@mapNotNull null
+            val label = runCatching { pm.getApplicationLabel(info).toString().trim() }
+                .getOrDefault(info.packageName)
+                .ifBlank { info.packageName }
+            InstalledAppItem(label = label, packageName = info.packageName)
+        }.sortedBy { it.label.lowercase() }
+    }.getOrDefault(emptyList())
 }
 
 class MainActivity : ComponentActivity() {
@@ -482,15 +902,15 @@ private fun ZeroDpiMobileApp() {
     var selectedMode by remember {
         val raw = prefs.getString("selected_mode", UiCompatMode.MODE_A.wireId)
         val restored = when (raw) {
+            UiCompatMode.MODE_B.wireId -> UiCompatMode.MODE_B
             UiCompatMode.MODE_C.wireId -> UiCompatMode.MODE_C
             else -> UiCompatMode.MODE_A
-        }
-        if (raw == UiCompatMode.MODE_B.wireId) {
-            prefs.edit().putString("selected_mode", UiCompatMode.MODE_A.wireId).apply()
         }
         mutableStateOf(restored)
     }
     var tgProxyEnabled by remember { mutableStateOf(prefs.getBoolean("tg_proxy_enabled", true)) }
+    var tgRelayUrlInput by remember { mutableStateOf(prefs.getString("tg_relay_url", "").orEmpty()) }
+    var savedTgRelayUrl by remember { mutableStateOf(prefs.getString("tg_relay_url", "").orEmpty()) }
 
     var probeDepth by remember { mutableStateOf(ProbeDepth.FAST) }
     var probing by remember { mutableStateOf(false) }
@@ -515,11 +935,51 @@ private fun ZeroDpiMobileApp() {
     var showExclusions by remember { mutableStateOf(false) }
 
     var stats by remember { mutableStateOf(MobileStats()) }
-    var coreVersion by remember { mutableStateOf("1.0.0") }
+    var coreVersion by remember { mutableStateOf("1.0.1") }
     var statusMessage by remember { mutableStateOf("Инициализация ядра...") }
 
-    val disallowedPackages = remember {
-        ZeroDpiVpnService.DEFAULT_DISALLOWED_ANDROID_PACKAGES
+    var enableDoh by remember { mutableStateOf(prefs.getBoolean("enable_doh", true)) }
+    val networkKey = remember { detectNetworkKey(context) }
+    var canRollback by remember { mutableStateOf(hasRollbackSnapshot(prefs)) }
+
+    var customBypassDomains by remember { mutableStateOf(loadStringListPref(prefs, "custom_bypass_domains")) }
+    var directDomains by remember { mutableStateOf(loadStringListPref(prefs, "direct_domains")) }
+    var customVpnDomains by remember { mutableStateOf(loadStringListPref(prefs, "custom_vpn_domains")) }
+
+    var disallowedPackages by remember {
+        mutableStateOf(
+            loadStringListPref(
+                prefs,
+                "disallowed_packages",
+                ZeroDpiVpnService.DEFAULT_DISALLOWED_ANDROID_PACKAGES,
+            ),
+        )
+    }
+    var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
+    var appsLoading by remember { mutableStateOf(false) }
+    var appSearchQuery by remember { mutableStateOf("") }
+
+    var hubTopList by remember { mutableStateOf<List<HubTopStrategy>>(emptyList()) }
+    var hubLoading by remember { mutableStateOf(false) }
+    var hubError by remember { mutableStateOf<String?>(null) }
+
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var diagnostics by remember { mutableStateOf(MobileDiagnostics()) }
+
+    fun snapshotForRollback() {
+        if (selectedCandidate != null || importedSync != null) {
+            saveRollbackSnapshot(prefs, selectedCandidate, importedSync)
+            canRollback = true
+        }
+    }
+
+    fun applyCandidateStrategy(cand: MobileProbeCandidate) {
+        snapshotForRollback()
+        selectedCandidate = cand
+        saveSelectedCandidate(prefs, cand)
+        saveNetworkProfile(prefs, networkKey, cand)
+        importedSync = null
+        saveStoredSync(prefs, null)
     }
 
     fun notify(msg: String) {
@@ -533,8 +993,15 @@ private fun ZeroDpiMobileApp() {
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (!granted) {
-            notify("Уведомление сервиса отключено: Android может остановить прокси в фоне")
+        if (granted) {
+            if (stats.running) {
+                val refreshIntent = Intent(context, ZeroDpiProxyService::class.java).apply {
+                    action = ZeroDpiProxyService.ACTION_REFRESH_NOTIFICATION
+                }
+                runCatching { context.startForegroundService(refreshIntent) }
+            }
+        } else {
+            notify("Уведомление сервиса отключено: Android/HyperOS может остановить прокси в фоне")
         }
     }
 
@@ -568,6 +1035,15 @@ private fun ZeroDpiMobileApp() {
                 } else {
                     null
                 }
+                val desyncKind = bundle?.optString("desync_kind", "")
+                    ?.takeIf { it.isNotBlank() && it != "null" }
+                val branchObj = if (bundle != null && !bundle.isNull("branch_policies")) {
+                    bundle.optJSONObject("branch_policies")
+                } else {
+                    null
+                }
+                val branchPoliciesJson = branchObj?.toString()
+                val branchCount = countConfiguredBranches(branchPoliciesJson)
                 val tunnelArr = bundle?.optJSONArray("needs_tunnel")
                     ?: bundle?.optJSONArray("custom_targets")
                 val needsTunnel = buildList {
@@ -588,6 +1064,14 @@ private fun ZeroDpiMobileApp() {
                     tgProxyEnabled = tgEnabledFromBundle
                     prefs.edit().putBoolean("tg_proxy_enabled", tgEnabledFromBundle).apply()
                 }
+                val relayFromBundle = tgObj?.optString("relay_url", "")
+                    ?.trim()
+                    ?.takeIf { it.startsWith("wss://") }
+                if (relayFromBundle != null) {
+                    savedTgRelayUrl = relayFromBundle
+                    tgRelayUrlInput = relayFromBundle
+                    prefs.edit().putString("tg_relay_url", relayFromBundle).apply()
+                }
                 val fmtLabel = when {
                     trimmed.startsWith("zdpi-qr1:") -> "ZDPI-QR1"
                     trimmed.startsWith("zdpi-sync1:") -> "ZDPI-SYNC1"
@@ -600,9 +1084,13 @@ private fun ZeroDpiMobileApp() {
                     needsTunnelCount = needsTunnel.size,
                     splitChunkLen = splitLen,
                     fakeTtl = fakeTtl,
+                    desyncKind = desyncKind,
+                    branchPoliciesJson = branchPoliciesJson,
+                    branchCount = branchCount,
                     tgProxyEnabled = tgEnabledFromBundle,
                     formatLabel = fmtLabel,
                 )
+                snapshotForRollback()
                 importedSync = summary
                 saveStoredSync(prefs, summary)
                 notify("Профиль проверен и применён: $name")
@@ -634,49 +1122,142 @@ private fun ZeroDpiMobileApp() {
     }
 
     LaunchedEffect(Unit) {
-        val (ver, initialCands, initialStats) = withContext(Dispatchers.IO) {
+        ensureNotificationPermission()
+        val ver = withContext(Dispatchers.IO) { NativeBridge.version() }
+        val (initialCands, allCands, initialStats) = withContext(Dispatchers.IO) {
             Triple(
-                NativeBridge.version(),
                 NativeBridge.probeCandidates(ProbeDepth.FAST.wireId),
+                NativeBridge.probeCandidates(ProbeDepth.FULL.wireId),
                 NativeBridge.stats(),
             )
         }
         coreVersion = ver
-        candidates = initialCands
+        val persistedCands = loadProbeCandidates(prefs)
+        val baseCands = if (persistedCands.isNotEmpty()) persistedCands else initialCands
+        val restoredCand = loadSelectedCandidate(prefs) ?: loadNetworkProfile(prefs, networkKey)
+        candidates = if (restoredCand != null && baseCands.none { it.id == restoredCand.id }) {
+            listOf(restoredCand) + baseCands
+        } else {
+            baseCands
+        }
         val savedCandId = prefs.getString("selected_candidate_id", null)
-        selectedCandidate = initialCands.firstOrNull { it.id == savedCandId } ?: initialCands.firstOrNull()
+        selectedCandidate = restoredCand
+            ?: allCands.firstOrNull { it.id == savedCandId }
+            ?: baseCands.firstOrNull { it.id == savedCandId }
+            ?: baseCands.firstOrNull()
         stats = initialStats
         statusMessage = if (initialStats.running) {
-            "Ядро v$ver активно"
+            "Ядро v$ver активно · $networkKey"
         } else {
-            "Ядро v$ver готово"
+            "Ядро v$ver готово · $networkKey"
         }
         while (true) {
             delay(1000L)
             stats = withContext(Dispatchers.IO) { NativeBridge.stats() }
+            if (showDiagnostics) {
+                diagnostics = withContext(Dispatchers.IO) { NativeBridge.diagnostics() }
+            }
+        }
+    }
+
+    LaunchedEffect(showDiagnostics) {
+        if (showDiagnostics) {
+            diagnostics = withContext(Dispatchers.IO) { NativeBridge.diagnostics() }
         }
     }
 
     fun buildCurrentConfigJson(): String = NativeBridge.buildConfigJson(
         mode = selectedMode.wireId,
         tgProxyEnabled = tgProxyEnabled,
+        tgRelayUrl = savedTgRelayUrl.ifBlank { null },
         strategyShareCode = importedSync?.shareCode,
         splitChunkLen = importedSync?.splitChunkLen ?: selectedCandidate?.splitChunkLen ?: 2,
         fakeTtl = importedSync?.fakeTtl ?: selectedCandidate?.fakeTtl,
-        desyncKind = if (importedSync != null) null else selectedCandidate?.desyncKind,
-        needsTunnel = importedSync?.needsTunnel.orEmpty(),
+        desyncKind = if (importedSync != null) importedSync?.desyncKind else selectedCandidate?.desyncKind,
+        branchPoliciesJson = if (importedSync != null) {
+            importedSync?.branchPoliciesJson
+        } else {
+            selectedCandidate?.branchPoliciesJson
+        },
+        needsTunnel = (importedSync?.needsTunnel.orEmpty() + customVpnDomains).distinct(),
+        directDomains = directDomains,
+        enableDoh = enableDoh,
         personalVpnUri = savedVpnUri.ifBlank { null },
         disallowedPackages = disallowedPackages,
     )
 
-    fun startBypass(onComplete: ((Boolean) -> Unit)? = null) {
-        if (selectedMode == UiCompatMode.MODE_B) {
-            selectedMode = UiCompatMode.MODE_A
-            prefs.edit().putString("selected_mode", UiCompatMode.MODE_A.wireId).apply()
+    var pendingVpnConfig by remember { mutableStateOf<String?>(null) }
+    var pendingVpnCallback by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
+
+    fun launchVpnServiceModeB(cfg: String, onComplete: ((Boolean) -> Unit)? = null) {
+        scope.launch {
+            val wasNonVpn = stats.running && stats.mode != UiCompatMode.MODE_B.wireId
+            if (wasNonVpn) {
+                val stopProxyIntent = Intent(context, ZeroDpiProxyService::class.java).apply {
+                    action = ZeroDpiProxyService.ACTION_STOP
+                }
+                runCatching { context.startService(stopProxyIntent) }
+                withContext(Dispatchers.IO) {
+                    delay(150L)
+                    NativeBridge.stop()
+                }
+            }
+            val vpnIntent = Intent(context, ZeroDpiVpnService::class.java).apply {
+                action = ZeroDpiVpnService.ACTION_START
+                putExtra(ZeroDpiVpnService.EXTRA_CONFIG_JSON, cfg)
+            }
+            context.startForegroundService(vpnIntent)
+            var updated = withContext(Dispatchers.IO) { NativeBridge.stats() }
+            repeat(16) {
+                if (updated.running && updated.mode == UiCompatMode.MODE_B.wireId) return@repeat
+                delay(250L)
+                updated = withContext(Dispatchers.IO) { NativeBridge.stats() }
+            }
+            stats = updated
+            if (updated.running) {
+                notify("Запущено (Mode B VPN · TUN)")
+            } else {
+                notify("Не удалось запустить Mode B VPN")
+            }
+            onComplete?.invoke(updated.running)
         }
+    }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val cfg = pendingVpnConfig
+        val cb = pendingVpnCallback
+        pendingVpnConfig = null
+        pendingVpnCallback = null
+        if (result.resultCode == Activity.RESULT_OK && cfg != null) {
+            launchVpnServiceModeB(cfg, cb)
+        } else {
+            notify("Разрешение VPN отклонено")
+            cb?.invoke(false)
+        }
+    }
+
+    fun startBypass(onComplete: ((Boolean) -> Unit)? = null) {
         ensureNotificationPermission()
         val cfg = buildCurrentConfigJson()
+        if (selectedMode == UiCompatMode.MODE_B) {
+            val prep = runCatching { VpnService.prepare(context) }.getOrNull()
+            if (prep != null) {
+                pendingVpnConfig = cfg
+                pendingVpnCallback = onComplete
+                vpnPermissionLauncher.launch(prep)
+                return
+            }
+            launchVpnServiceModeB(cfg, onComplete)
+            return
+        }
         scope.launch {
+            val stopVpnIntent = Intent(context, ZeroDpiVpnService::class.java).apply {
+                action = ZeroDpiVpnService.ACTION_STOP
+                putExtra(ZeroDpiVpnService.EXTRA_STOP_NATIVE, false)
+            }
+            runCatching { context.startService(stopVpnIntent) }
             val res = withContext(Dispatchers.IO) { NativeBridge.start(cfg) }
             val updatedStats = withContext(Dispatchers.IO) { NativeBridge.stats() }
             stats = updatedStats
@@ -703,6 +1284,7 @@ private fun ZeroDpiMobileApp() {
         runCatching { context.startService(stopProxyIntent) }
         val stopVpnIntent = Intent(context, ZeroDpiVpnService::class.java).apply {
             action = ZeroDpiVpnService.ACTION_STOP
+            putExtra(ZeroDpiVpnService.EXTRA_STOP_NATIVE, false)
         }
         runCatching { context.startService(stopVpnIntent) }
         scope.launch {
@@ -715,21 +1297,30 @@ private fun ZeroDpiMobileApp() {
     fun launchAutoProbe() {
         if (probing) return
         probing = true
-        statusMessage = "Идёт проверка стратегий (${probeDepth.label})..."
+        statusMessage = "Эволюционный подбор стратегий (${probeDepth.label})..."
+        val seedShare = importedSync?.shareCode
+        val seedBranches = importedSync?.branchPoliciesJson
+        val extraBypass = customBypassDomains
         scope.launch {
             val report = withContext(Dispatchers.IO) {
-                NativeBridge.autoProbe(probeDepth.wireId)
+                NativeBridge.autoProbe(
+                    mode = probeDepth.wireId,
+                    seedShareCode = seedShare,
+                    seedBranchesJson = seedBranches,
+                    customBypassDomains = extraBypass,
+                )
             }
             lastProbeReport = report
             candidates = report.candidates
+            saveProbeCandidates(prefs, report.candidates)
             telegramDcs = report.telegramDcs
             val best = report.bestCandidateId?.let { id -> report.candidates.firstOrNull { it.id == id } }
             if (best != null) {
-                selectedCandidate = best
-                prefs.edit().putString("selected_candidate_id", best.id).apply()
-                importedSync = null
-                saveStoredSync(prefs, null)
-                notify("Подобран #1: ${best.name} (${best.passed}/${best.total})")
+                applyCandidateStrategy(best)
+                if (stats.running) {
+                    startBypass()
+                }
+                notify("Подобран #1: ${best.name} (${best.passed}/${best.total} · G${report.generationsRun})")
             } else {
                 notify(report.error ?: "Подбор завершён: домены недоступны")
             }
@@ -739,7 +1330,18 @@ private fun ZeroDpiMobileApp() {
 
     Scaffold(
         containerColor = ZeroDpiColors.Bg,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    shape = RoundedCornerShape(0.dp),
+                    containerColor = ZeroDpiColors.Panel,
+                    contentColor = ZeroDpiColors.Text,
+                    actionColor = ZeroDpiColors.Accent,
+                    modifier = Modifier.border(1.dp, ZeroDpiColors.Accent),
+                )
+            }
+        },
         topBar = {
             Row(
                 modifier = Modifier
@@ -769,9 +1371,10 @@ private fun ZeroDpiMobileApp() {
                         color = ZeroDpiColors.Text,
                     )
                 }
+                val appVer = BuildConfig.VERSION_NAME.ifBlank { coreVersion }
                 StatusChip(
                     text = when (currentTab) {
-                        MainTab.DECK -> if (stats.running) "v$coreVersion · LIVE" else "v$coreVersion"
+                        MainTab.DECK -> if (stats.running) "v$appVer · LIVE" else "v$appVer"
                         MainTab.PROBE -> "БЕЗ ROOT"
                         MainTab.ROUTES -> "4 ПОЛОСЫ"
                         MainTab.SYNC -> importedSync?.formatLabel ?: "ZDPI-QR1"
@@ -841,12 +1444,48 @@ private fun ZeroDpiMobileApp() {
                 MainTab.DECK -> DeckTabContent(
                     stats = stats,
                     selectedMode = selectedMode,
+                    networkKey = networkKey,
                     activeStrategyLabel = importedSync?.strategyName
                         ?: selectedCandidate?.name
-                        ?: "TLS Record Split (SNI-Mid)",
+                        ?: "TLS Record Split + OOB",
+                    canRollback = canRollback,
+                    enableDoh = enableDoh,
                     tgProxyEnabled = tgProxyEnabled,
+                    tgRelayUrlInput = tgRelayUrlInput,
                     statusMessage = statusMessage,
+                    showDiagnostics = showDiagnostics,
+                    diagnostics = diagnostics,
                     onToggleStartStop = { if (stats.running) stopBypass() else startBypass() },
+                    onRollback = {
+                        val restored = restoreRollbackSnapshot(prefs)
+                        canRollback = false
+                        if (restored != null) {
+                            val (oldCand, oldSync) = restored
+                            if (oldCand != null) {
+                                selectedCandidate = oldCand
+                                saveSelectedCandidate(prefs, oldCand)
+                                saveNetworkProfile(prefs, networkKey, oldCand)
+                            }
+                            importedSync = oldSync
+                            saveStoredSync(prefs, oldSync)
+                            if (stats.running) {
+                                startBypass()
+                            }
+                            val restoredLabel = oldSync?.strategyName ?: oldCand?.name ?: "предыдущий"
+                            notify("Профиль откачен: $restoredLabel")
+                        } else {
+                            notify("Снимок отката пуст")
+                        }
+                    },
+                    onToggleDoh = { enabled ->
+                        enableDoh = enabled
+                        prefs.edit().putBoolean("enable_doh", enabled).apply()
+                        if (stats.running && selectedMode == UiCompatMode.MODE_B) {
+                            startBypass()
+                        } else {
+                            notify(if (enabled) "Защищённый DNS (DoH) включён" else "DoH отключён (системный DNS)")
+                        }
+                    },
                     onToggleTgProxy = { enabled ->
                         tgProxyEnabled = enabled
                         prefs.edit().putBoolean("tg_proxy_enabled", enabled).apply()
@@ -854,6 +1493,34 @@ private fun ZeroDpiMobileApp() {
                             startBypass()
                         } else {
                             notify(if (enabled) "TG WS-Proxy включён" else "TG WS-Proxy выключен")
+                        }
+                    },
+                    onTgRelayInputChange = { tgRelayUrlInput = it },
+                    onSaveTgRelay = {
+                        val raw = tgRelayUrlInput.trim()
+                        val bareDomainRegex = Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(:[0-9]{1,5})?$")
+                        val normalized = when {
+                            raw.isEmpty() -> ""
+                            raw.startsWith("wss://") || raw.startsWith("ws://") || raw.startsWith("cfproxy://") -> raw
+                            bareDomainRegex.matches(raw) -> "cfproxy://$raw"
+                            else -> null
+                        }
+                        if (normalized == null) {
+                            notify("Укажите wss://..., ws://..., cfproxy://домен или домен")
+                        } else {
+                            tgRelayUrlInput = normalized
+                            savedTgRelayUrl = normalized
+                            prefs.edit().putString("tg_relay_url", normalized).apply()
+                            notify(
+                                if (normalized.isEmpty()) {
+                                    "WSS-релей очищен (прямой режим DC2/DC4)"
+                                } else {
+                                    "Релей сохранён для DC1/DC3/DC5"
+                                },
+                            )
+                            if (stats.running && tgProxyEnabled) {
+                                startBypass()
+                            }
                         }
                     },
                     onOpenTelegram = {
@@ -881,6 +1548,24 @@ private fun ZeroDpiMobileApp() {
                         notify("MTProto ссылка скопирована в буфер")
                     },
                     onGoToProbe = { currentTabName = MainTab.PROBE.name },
+                    onToggleDiagnostics = { showDiagnostics = !showDiagnostics },
+                    onRefreshDiagnostics = {
+                        scope.launch {
+                            diagnostics = withContext(Dispatchers.IO) { NativeBridge.diagnostics() }
+                        }
+                    },
+                    onCopyDiagnostics = {
+                        val d = diagnostics
+                        val dump = buildString {
+                            appendLine("ZeroDPI Android v${BuildConfig.VERSION_NAME.ifBlank { coreVersion }} ($networkKey)")
+                            appendLine("mode=${d.stats.mode} running=${d.stats.running} split=${d.stats.splitHellosSent} doh=${d.stats.dohQueries} tgWs=${d.stats.tgWsConnections} mt=${d.stats.mtprotoTunneled} conn=${d.stats.connectionsTotal}")
+                            appendLine("dc24Healthy=${d.stats.dc24Healthy} lastErr=${d.stats.lastError ?: "none"}")
+                            appendLine("--- LOGS ---")
+                            d.logs.takeLast(50).forEach { appendLine(it) }
+                        }
+                        copyToClipboard(context, "ZeroDPI Diagnostics", dump)
+                        notify("Диагностика и логи скопированы")
+                    },
                 )
 
                 MainTab.PROBE -> ProbeTabContent(
@@ -890,6 +1575,9 @@ private fun ZeroDpiMobileApp() {
                     selectedCandidateId = selectedCandidate?.id,
                     lastReport = lastProbeReport,
                     telegramDcs = telegramDcs,
+                    hubTopList = hubTopList,
+                    hubLoading = hubLoading,
+                    hubError = hubError,
                     onChangeDepth = { depth ->
                         probeDepth = depth
                         if (!probing) {
@@ -902,14 +1590,48 @@ private fun ZeroDpiMobileApp() {
                     },
                     onRunProbe = { launchAutoProbe() },
                     onSelectCandidate = { cand ->
-                        selectedCandidate = cand
-                        prefs.edit().putString("selected_candidate_id", cand.id).apply()
-                        importedSync = null
-                        saveStoredSync(prefs, null)
+                        applyCandidateStrategy(cand)
                         notify("Выбрана стратегия: ${cand.name}")
                         if (stats.running) {
                             startBypass()
                         }
+                    },
+                    onFetchHubTop = {
+                        if (!hubLoading) {
+                            hubLoading = true
+                            hubError = null
+                            scope.launch {
+                                val (items, err) = withContext(Dispatchers.IO) {
+                                    NativeBridge.fetchHubTop()
+                                }
+                                hubTopList = items
+                                hubError = err
+                                hubLoading = false
+                                if (err != null) {
+                                    notify("Hub: $err")
+                                } else {
+                                    notify("Загружено ${items.size} стратегий с zerodpi.space")
+                                }
+                            }
+                        }
+                    },
+                    onApplyHubStrategy = { item ->
+                        val cand = MobileProbeCandidate(
+                            id = "hub-${item.shortHash.ifBlank { item.rank.toString() }}",
+                            name = "Hub #${item.rank}: ${item.name}",
+                            splitChunkLen = item.splitChunkLen,
+                            fakeTtl = item.fakeTtl,
+                            desyncKind = item.desyncKind,
+                            branchPoliciesJson = item.branchPoliciesJson,
+                        )
+                        applyCandidateStrategy(cand)
+                        if (candidates.none { it.id == cand.id }) {
+                            candidates = listOf(cand) + candidates
+                        }
+                        if (stats.running) {
+                            startBypass()
+                        }
+                        notify("Применён Hub-профиль: ${item.name}")
                     },
                     onOpenHubTop = {
                         val uri = Uri.parse("https://zerodpi.space")
@@ -930,13 +1652,83 @@ private fun ZeroDpiMobileApp() {
                     exclusions = disallowedPackages,
                     showExclusions = showExclusions,
                     happExportPreview = happExportPreview,
-                    onSelectMode = { mode ->
-                        if (mode == UiCompatMode.MODE_B) {
-                            notify("Mode B (TUN) временно недоступен — используйте Mode A или Mode C")
+                    customBypassDomains = customBypassDomains,
+                    directDomains = directDomains,
+                    customVpnDomains = customVpnDomains,
+                    installedApps = installedApps,
+                    appsLoading = appsLoading,
+                    appSearchQuery = appSearchQuery,
+                    onAppSearchQueryChange = { appSearchQuery = it },
+                    onAddCustomDomain = { bucket, raw ->
+                        val norm = normalizeDomainEntry(raw)
+                        if (norm.isEmpty() || norm.contains(' ') || !norm.contains('.')) {
+                            notify("Введите корректный домен, например domain.com")
                         } else {
-                            selectedMode = mode
-                            prefs.edit().putString("selected_mode", mode.wireId).apply()
-                            notify("Режим: ${mode.title}")
+                            when (bucket) {
+                                DomainBucket.BYPASS -> if (!customBypassDomains.contains(norm)) {
+                                    customBypassDomains = customBypassDomains + norm
+                                    saveStringListPref(prefs, "custom_bypass_domains", customBypassDomains)
+                                }
+                                DomainBucket.DIRECT -> if (!directDomains.contains(norm)) {
+                                    directDomains = directDomains + norm
+                                    saveStringListPref(prefs, "direct_domains", directDomains)
+                                    if (stats.running) startBypass()
+                                }
+                                DomainBucket.VPN -> if (!customVpnDomains.contains(norm)) {
+                                    customVpnDomains = customVpnDomains + norm
+                                    saveStringListPref(prefs, "custom_vpn_domains", customVpnDomains)
+                                    if (stats.running) startBypass()
+                                }
+                            }
+                            notify("Добавлен домен ($norm) в «${bucket.label}»")
+                        }
+                    },
+                    onRemoveCustomDomain = { bucket, host ->
+                        when (bucket) {
+                            DomainBucket.BYPASS -> {
+                                customBypassDomains = customBypassDomains.filterNot { it == host }
+                                saveStringListPref(prefs, "custom_bypass_domains", customBypassDomains)
+                            }
+                            DomainBucket.DIRECT -> {
+                                directDomains = directDomains.filterNot { it == host }
+                                saveStringListPref(prefs, "direct_domains", directDomains)
+                                if (stats.running) startBypass()
+                            }
+                            DomainBucket.VPN -> {
+                                customVpnDomains = customVpnDomains.filterNot { it == host }
+                                saveStringListPref(prefs, "custom_vpn_domains", customVpnDomains)
+                                if (stats.running) startBypass()
+                            }
+                        }
+                        notify("Удалён домен: $host")
+                    },
+                    onTogglePackageExclusion = { pkg ->
+                        val updated = if (disallowedPackages.contains(pkg)) {
+                            disallowedPackages.filterNot { it == pkg }
+                        } else {
+                            disallowedPackages + pkg
+                        }
+                        disallowedPackages = updated
+                        saveStringListPref(prefs, "disallowed_packages", updated)
+                        if (stats.running && selectedMode == UiCompatMode.MODE_B) {
+                            startBypass()
+                        }
+                    },
+                    onResetExclusionsToDefault = {
+                        disallowedPackages = ZeroDpiVpnService.DEFAULT_DISALLOWED_ANDROID_PACKAGES
+                        saveStringListPref(prefs, "disallowed_packages", disallowedPackages)
+                        if (stats.running && selectedMode == UiCompatMode.MODE_B) {
+                            startBypass()
+                        }
+                        notify("Восстановлены исключения по умолчанию (${disallowedPackages.size})")
+                    },
+                    onSelectMode = { mode ->
+                        val changed = selectedMode != mode
+                        selectedMode = mode
+                        prefs.edit().putString("selected_mode", mode.wireId).apply()
+                        notify("Режим: ${mode.title}")
+                        if (changed && stats.running) {
+                            startBypass()
                         }
                     },
                     onVpnUriInputChange = { vpnUriInput = it },
@@ -952,7 +1744,7 @@ private fun ZeroDpiMobileApp() {
                                 scope.launch {
                                     try {
                                         val (body, title) = withContext(Dispatchers.IO) {
-                                            fetchSubscriptionHttpsSsrfSafe(trimmed)
+                                            fetchSubscriptionHttpsSsrfSafe(context, trimmed)
                                         }
                                         val parsedJson = withContext(Dispatchers.IO) {
                                             NativeBridge.parseSubscriptionBodyJson(body)
@@ -1045,7 +1837,7 @@ private fun ZeroDpiMobileApp() {
                             scope.launch {
                                 try {
                                     val (body, title) = withContext(Dispatchers.IO) {
-                                        fetchSubscriptionHttpsSsrfSafe(sub)
+                                        fetchSubscriptionHttpsSsrfSafe(context, sub)
                                     }
                                     val parsedJson = withContext(Dispatchers.IO) {
                                         NativeBridge.parseSubscriptionBodyJson(body)
@@ -1157,7 +1949,17 @@ private fun ZeroDpiMobileApp() {
                             }
                         }
                     },
-                    onToggleExclusions = { showExclusions = !showExclusions },
+                    onToggleExclusions = {
+                        val opening = !showExclusions
+                        showExclusions = opening
+                        if (opening && installedApps.isEmpty() && !appsLoading) {
+                            appsLoading = true
+                            scope.launch {
+                                installedApps = withContext(Dispatchers.IO) { loadInstalledApps(context) }
+                                appsLoading = false
+                            }
+                        }
+                    },
                 )
 
                 MainTab.SYNC -> SyncTabContent(
@@ -1195,19 +1997,32 @@ private fun ZeroDpiMobileApp() {
 private fun DeckTabContent(
     stats: MobileStats,
     selectedMode: UiCompatMode,
+    networkKey: String,
     activeStrategyLabel: String,
+    canRollback: Boolean,
+    enableDoh: Boolean,
     tgProxyEnabled: Boolean,
+    tgRelayUrlInput: String,
     statusMessage: String,
+    showDiagnostics: Boolean,
+    diagnostics: MobileDiagnostics,
     onToggleStartStop: () -> Unit,
+    onRollback: () -> Unit,
+    onToggleDoh: (Boolean) -> Unit,
     onToggleTgProxy: (Boolean) -> Unit,
+    onTgRelayInputChange: (String) -> Unit,
+    onSaveTgRelay: () -> Unit,
     onOpenTelegram: () -> Unit,
     onCopyMtproto: () -> Unit,
     onGoToProbe: () -> Unit,
+    onToggleDiagnostics: () -> Unit,
+    onRefreshDiagnostics: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
 ) {
     ZeroDpiBlock(hero = true) {
         SectionHeader(
             title = "01 // СТАТУС",
-            rightText = "${selectedMode.shortLabel} · ${if (stats.running) "LIVE" else "IDLE"}",
+            rightText = "${selectedMode.shortLabel} · $networkKey · ${if (stats.running) "LIVE" else "IDLE"}",
         )
         Text(
             text = if (stats.running) "Обход активен" else "Обход отключён",
@@ -1227,7 +2042,7 @@ private fun DeckTabContent(
         Spacer(modifier = Modifier.height(10.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             MetricTile(
                 "TG WS",
@@ -1236,6 +2051,7 @@ private fun DeckTabContent(
                 Modifier.weight(1f),
             )
             MetricTile("SPLIT", stats.splitHellosSent.toString(), ZeroDpiColors.OkText, Modifier.weight(1f))
+            MetricTile("DoH", stats.dohQueries.toString(), ZeroDpiColors.Accent, Modifier.weight(1f))
             MetricTile("ТРАФИК", formatBytes(stats.bytesTx + stats.bytesRx), ZeroDpiColors.Text, Modifier.weight(1f))
         }
         Spacer(modifier = Modifier.height(10.dp))
@@ -1245,23 +2061,75 @@ private fun DeckTabContent(
             tone = if (stats.running) ButtonTone.STOP else ButtonTone.CTA,
             modifier = Modifier.fillMaxWidth(),
         )
+        if (canRollback) {
+            Spacer(modifier = Modifier.height(7.dp))
+            TacticalButton(
+                text = "Откатить профиль",
+                onClick = onRollback,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 
     if (selectedMode == UiCompatMode.MODE_A) {
         ZeroDpiBlock(borderColor = Color(0x6622D3EE)) {
             SectionHeader(title = "01A // КАК ПОДКЛЮЧИТЬ MODE A", rightText = "SOCKS5 127.0.0.1:10808")
             Text(
-                text = "Mode A запускает локальный SOCKS5 (127.0.0.1:10808) и MTProto для Telegram (127.0.0.1:1080) для приложений с поддержкой прокси. Для обхода во всех приложениях переключитесь на Mode C (Happ / sing-box) во вкладке «Маршруты».",
+                text = "Mode A запускает локальный SOCKS5 (127.0.0.1:10808) и MTProto для Telegram (127.0.0.1:14443) для приложений с поддержкой прокси. Для обхода во всех приложениях (Chrome, YouTube, Discord) переключитесь на Mode B VPN во вкладке «Маршруты».",
                 fontSize = 11.5.sp,
                 color = ZeroDpiColors.Muted,
             )
+        }
+    } else if (selectedMode == UiCompatMode.MODE_B) {
+        ZeroDpiBlock(borderColor = Color(0x6622C55E)) {
+            SectionHeader(
+                title = "01B // MODE B VPN",
+                rightText = if (enableDoh) "TUN + DoH" else "TUN 10.88.0.2/32",
+                rightColor = ZeroDpiColors.OkText,
+            )
+            Text(
+                text = "Локальный TUN 10.88.0.2/32 · Банки РФ и игры исключены (DIRECT) · TCP Fake-TTL + QUIC + TG WS",
+                fontSize = 11.5.sp,
+                color = ZeroDpiColors.Muted,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Защищённый DNS (DoH)",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ZeroDpiColors.Text,
+                    )
+                    Text(
+                        "Шифрование DNS через 1.1.1.1 / 8.8.8.8 против подмены",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = ZeroDpiColors.Muted,
+                    )
+                }
+                Switch(
+                    checked = enableDoh,
+                    onCheckedChange = onToggleDoh,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF06141B),
+                        checkedTrackColor = ZeroDpiColors.Accent,
+                        uncheckedThumbColor = ZeroDpiColors.Muted,
+                        uncheckedTrackColor = ZeroDpiColors.Inset,
+                    ),
+                )
+            }
         }
     }
 
     ZeroDpiBlock {
         SectionHeader(
             title = "02 // TELEGRAM WS",
-            rightText = if (tgProxyEnabled) "MTPROTO 127.0.0.1:1080" else "ВЫКЛ",
+            rightText = if (tgProxyEnabled) "MTPROTO 127.0.0.1:14443" else "ВЫКЛ",
             rightColor = if (tgProxyEnabled) ZeroDpiColors.OkText else ZeroDpiColors.Muted,
         )
         Row(
@@ -1272,7 +2140,7 @@ private fun DeckTabContent(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Встроенный WS-Proxy", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = ZeroDpiColors.Text)
                 Text(
-                    "MTProto + SOCKS5 → wss://kws*.web.telegram.org",
+                    "MTProto + SOCKS5 → DC2/DC4 (149.154.167.220) + WSS",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = ZeroDpiColors.Muted,
@@ -1290,18 +2158,41 @@ private fun DeckTabContent(
             )
         }
         if (!stats.lastError.isNullOrBlank()) {
+            val isPartial = stats.dc24Healthy || stats.mtprotoTunneled > 0L
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Ошибка прокси: ${stats.lastError}",
+                text = if (isPartial) {
+                    "Частично (DC2/DC4 работают): ${stats.lastError}"
+                } else {
+                    "Ошибка прокси: ${stats.lastError}"
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(2.dp))
-                    .background(ZeroDpiColors.BadDim)
-                    .border(1.dp, Color(0x85EF4444), RoundedCornerShape(2.dp))
+                    .background(if (isPartial) Color(0x22F59E0B) else ZeroDpiColors.BadDim)
+                    .border(
+                        1.dp,
+                        if (isPartial) Color(0x85F59E0B) else Color(0x85EF4444),
+                        RoundedCornerShape(2.dp),
+                    )
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.5.sp,
-                color = ZeroDpiColors.BadText,
+                color = if (isPartial) Color(0xFFFCD34D) else ZeroDpiColors.BadText,
+            )
+        } else if (stats.running && tgProxyEnabled && (stats.dc24Healthy || stats.mtprotoTunneled > 0L)) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "DC2/DC4 активны · MTProto + WSS готов",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color(0x1E22C55E))
+                    .border(1.dp, Color(0x6622C55E), RoundedCornerShape(2.dp))
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                color = ZeroDpiColors.OkText,
             )
         }
         Spacer(modifier = Modifier.height(10.dp))
@@ -1316,6 +2207,36 @@ private fun DeckTabContent(
         TacticalButton(
             text = "Копировать MTProto ссылку",
             onClick = onCopyMtproto,
+            enabled = tgProxyEnabled,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(modifier = Modifier.height(9.dp))
+        OutlinedTextField(
+            value = tgRelayUrlInput,
+            onValueChange = onTgRelayInputChange,
+            singleLine = true,
+            placeholder = {
+                Text(
+                    "wss://... или cfproxy://домен (опционально для DC1/3/5)",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    color = ZeroDpiColors.Muted,
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = ZeroDpiColors.Accent,
+                unfocusedBorderColor = ZeroDpiColors.Grid,
+                focusedContainerColor = ZeroDpiColors.Inset,
+                unfocusedContainerColor = ZeroDpiColors.Inset,
+                focusedTextColor = ZeroDpiColors.Accent,
+                unfocusedTextColor = ZeroDpiColors.Accent,
+            ),
+        )
+        Spacer(modifier = Modifier.height(7.dp))
+        TacticalButton(
+            text = "Сохранить WSS-релей",
+            onClick = onSaveTgRelay,
             enabled = tgProxyEnabled,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -1343,6 +2264,75 @@ private fun DeckTabContent(
             Text("→", fontFamily = FontFamily.Monospace, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = ZeroDpiColors.Accent)
         }
     }
+
+    ZeroDpiBlock {
+        SectionHeader(
+            title = "04 // ДИАГНОСТИКА И ЛОГИ",
+            rightText = if (showDiagnostics) "СКРЫТЬ" else "ОТКРЫТЬ",
+            rightColor = ZeroDpiColors.Accent,
+        )
+        TacticalButton(
+            text = if (showDiagnostics) "Скрыть диагностику" else "Открыть диагностику и логи",
+            onClick = onToggleDiagnostics,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (showDiagnostics) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MetricTile("CONN", diagnostics.stats.connectionsTotal.toString(), ZeroDpiColors.Text, Modifier.weight(1f))
+                MetricTile("DoH", diagnostics.stats.dohQueries.toString(), ZeroDpiColors.Accent, Modifier.weight(1f))
+                MetricTile(
+                    "DC2/4",
+                    if (diagnostics.stats.dc24Healthy) "OK" else "WAIT",
+                    if (diagnostics.stats.dc24Healthy) ZeroDpiColors.OkText else ZeroDpiColors.Muted,
+                    Modifier.weight(1f),
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            val logText = if (diagnostics.logs.isEmpty()) {
+                "Логи ядра пока пусты — запустите обход или автоподбор."
+            } else {
+                diagnostics.logs.takeLast(60).joinToString("\n")
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 200.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(ZeroDpiColors.Inset)
+                    .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(2.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(8.dp),
+            ) {
+                Text(
+                    text = logText,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = ZeroDpiColors.Muted,
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TacticalButton(
+                    text = "Обновить",
+                    onClick = onRefreshDiagnostics,
+                    modifier = Modifier.weight(1f),
+                )
+                TacticalButton(
+                    text = "Копировать",
+                    onClick = onCopyDiagnostics,
+                    tone = ButtonTone.ACCENT,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -1353,9 +2343,14 @@ private fun ProbeTabContent(
     selectedCandidateId: String?,
     lastReport: MobileProbeReport?,
     telegramDcs: List<TelegramDcStatus>,
+    hubTopList: List<HubTopStrategy>,
+    hubLoading: Boolean,
+    hubError: String?,
     onChangeDepth: (ProbeDepth) -> Unit,
     onRunProbe: () -> Unit,
     onSelectCandidate: (MobileProbeCandidate) -> Unit,
+    onFetchHubTop: () -> Unit,
+    onApplyHubStrategy: (HubTopStrategy) -> Unit,
     onOpenHubTop: () -> Unit,
 ) {
     ZeroDpiBlock {
@@ -1416,14 +2411,22 @@ private fun ProbeTabContent(
                     color = ZeroDpiColors.BadText,
                 )
             }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                "Поколений: ${lastReport.generationsRun} · Проверено: ${lastReport.totalEvaluated}",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                color = ZeroDpiColors.Muted,
+            )
             if (lastReport.bestDomainResults.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     lastReport.bestDomainResults.forEach { dom ->
+                        val (diagLabel, diagTone) = diagStatusLabelAndTone(dom)
                         TrafficLaneRow(
                             title = dom.host,
-                            tag = if (dom.passed) "OK · ${dom.latencyMs ?: 0}ms" else "FAIL",
-                            tone = if (dom.passed) ChipTone.OK else ChipTone.BAD,
+                            tag = diagLabel,
+                            tone = diagTone,
                         )
                     }
                 }
@@ -1471,6 +2474,17 @@ private fun ProbeTabContent(
                             fontSize = 10.5.sp,
                             color = ZeroDpiColors.Muted,
                         )
+                        val branchSummary = formatBranchSummary(cand.branchPoliciesJson)
+                        if (branchSummary != null) {
+                            Text(
+                                branchSummary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.5.sp,
+                                color = ZeroDpiColors.Accent,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     StatusChip(
@@ -1523,9 +2537,71 @@ private fun ProbeTabContent(
                 }
             }
         }
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+
+    ZeroDpiBlock {
+        SectionHeader(
+            title = "05 // ТОП С ZERODPI.SPACE",
+            rightText = if (hubTopList.isNotEmpty()) "${hubTopList.size} ПРОФ." else "HUB",
+            rightColor = ZeroDpiColors.Accent,
+        )
         TacticalButton(
-            text = "Открыть топ-профили zerodpi.space",
+            text = if (hubLoading) "Загрузка с Hub…" else "Загрузить топ с zerodpi.space",
+            onClick = onFetchHubTop,
+            tone = ButtonTone.ACCENT,
+            enabled = !hubLoading,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (!hubError.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = hubError,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                color = ZeroDpiColors.BadText,
+            )
+        }
+        if (hubTopList.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                hubTopList.forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(ZeroDpiColors.Inset)
+                            .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(2.dp))
+                            .clickable { onApplyHubStrategy(item) }
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "#${item.rank} ${item.name}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ZeroDpiColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${(item.score * 100).toInt()}% · ${item.medianLatencyMs}мс · отчётов: ${item.reportCount}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = ZeroDpiColors.Muted,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        StatusChip(text = "Применить", tone = ChipTone.CTA)
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        TacticalButton(
+            text = "Открыть zerodpi.space в браузере",
             onClick = onOpenHubTop,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -1545,6 +2621,17 @@ private fun RoutesTabContent(
     exclusions: List<String>,
     showExclusions: Boolean,
     happExportPreview: String,
+    customBypassDomains: List<String>,
+    directDomains: List<String>,
+    customVpnDomains: List<String>,
+    installedApps: List<InstalledAppItem>,
+    appsLoading: Boolean,
+    appSearchQuery: String,
+    onAppSearchQueryChange: (String) -> Unit,
+    onAddCustomDomain: (DomainBucket, String) -> Unit,
+    onRemoveCustomDomain: (DomainBucket, String) -> Unit,
+    onTogglePackageExclusion: (String) -> Unit,
+    onResetExclusionsToDefault: () -> Unit,
     onSelectMode: (UiCompatMode) -> Unit,
     onVpnUriInputChange: (String) -> Unit,
     onSaveVpnUri: () -> Unit,
@@ -1562,10 +2649,9 @@ private fun RoutesTabContent(
         selected = selectedMode,
         labelOf = { it.shortLabel },
         onSelect = onSelectMode,
-        enabledOf = { it != UiCompatMode.MODE_B },
     )
     Text(
-        text = "Mode B (VPN TUN) временно отключён — используйте Mode A или Mode C (Happ).",
+        text = selectedMode.subtitle,
         fontFamily = FontFamily.Monospace,
         fontSize = 10.sp,
         color = ZeroDpiColors.Muted,
@@ -1579,7 +2665,7 @@ private fun RoutesTabContent(
                 "YouTube, Discord, web",
                 when (selectedMode) {
                     UiCompatMode.MODE_A -> "SOCKS SPLIT"
-                    UiCompatMode.MODE_B -> "VPN + SPLIT"
+                    UiCompatMode.MODE_B -> "TUN FAKE-TTL"
                     UiCompatMode.MODE_C -> "HAPP CHAIN"
                 },
                 ChipTone.ACCENT,
@@ -1597,13 +2683,12 @@ private fun RoutesTabContent(
                 "IpBlocked (needs_tunnel)",
                 when (selectedMode) {
                     UiCompatMode.MODE_C -> if (hasVpnKey) "VLESS / VPN" else "HAPP VPN"
-                    UiCompatMode.MODE_B -> if (hasVpnKey) "VPN + ROUTE" else "НУЖЕН КЛЮЧ"
+                    UiCompatMode.MODE_B -> if (hasVpnKey) "VPN + ROUTE" else "DIRECT / КЛЮЧ"
                     UiCompatMode.MODE_A -> if (hasVpnKey) "КЛЮЧ ГОТОВ" else "ТОЛЬКО КЛЮЧ"
                 },
                 when {
                     hasVpnKey -> ChipTone.OK
                     selectedMode == UiCompatMode.MODE_C -> ChipTone.WARN
-                    selectedMode == UiCompatMode.MODE_B -> ChipTone.BAD
                     else -> ChipTone.NEUTRAL
                 },
             )
@@ -1738,6 +2823,113 @@ private fun RoutesTabContent(
         }
     }
 
+    var domainInput by remember { mutableStateOf("") }
+    var activeBucketName by rememberSaveable { mutableStateOf(DomainBucket.BYPASS.name) }
+    val activeBucket = DomainBucket.entries.firstOrNull { it.name == activeBucketName } ?: DomainBucket.BYPASS
+    val activeDomains = when (activeBucket) {
+        DomainBucket.BYPASS -> customBypassDomains
+        DomainBucket.DIRECT -> directDomains
+        DomainBucket.VPN -> customVpnDomains
+    }
+
+    ZeroDpiBlock {
+        SectionHeader(
+            title = "03A // СВОИ ДОМЕНЫ",
+            rightText = "${customBypassDomains.size + directDomains.size + customVpnDomains.size} ПРАВ.",
+            rightColor = ZeroDpiColors.Accent,
+        )
+        SegmentedControl(
+            items = DomainBucket.entries,
+            selected = activeBucket,
+            labelOf = { it.label },
+            onSelect = { activeBucketName = it.name },
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = activeBucket.hint,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            color = ZeroDpiColors.Muted,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = domainInput,
+                onValueChange = { domainInput = it },
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        "например, discord.com",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = ZeroDpiColors.Muted,
+                    )
+                },
+                modifier = Modifier.weight(1f),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ZeroDpiColors.Accent,
+                    unfocusedBorderColor = ZeroDpiColors.Grid,
+                    focusedContainerColor = ZeroDpiColors.Inset,
+                    unfocusedContainerColor = ZeroDpiColors.Inset,
+                    focusedTextColor = ZeroDpiColors.Accent,
+                    unfocusedTextColor = ZeroDpiColors.Accent,
+                ),
+            )
+            TacticalButton(
+                text = "Добавить",
+                onClick = {
+                    if (domainInput.isNotBlank()) {
+                        onAddCustomDomain(activeBucket, domainInput)
+                        domainInput = ""
+                    }
+                },
+                tone = ButtonTone.CTA,
+            )
+        }
+        if (activeDomains.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                activeDomains.forEach { host ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(ZeroDpiColors.Inset)
+                            .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(2.dp))
+                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = host,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = ZeroDpiColors.Text,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "✕",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ZeroDpiColors.BadText,
+                            modifier = Modifier
+                                .clickable { onRemoveCustomDomain(activeBucket, host) }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     ZeroDpiBlock {
         SectionHeader(title = "03 // HAPP / SING-BOX", rightText = "READY", rightColor = ZeroDpiColors.OkText)
         Text(
@@ -1757,7 +2949,7 @@ private fun RoutesTabContent(
                 modifier = Modifier.weight(1f),
             )
             TacticalButton(
-                text = "Исключения (${exclusions.size})",
+                text = "Приложения (${exclusions.size})",
                 onClick = onToggleExclusions,
                 modifier = Modifier.weight(1f),
             )
@@ -1765,17 +2957,115 @@ private fun RoutesTabContent(
         if (showExclusions) {
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                exclusions.joinToString("\n"),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(ZeroDpiColors.Inset)
-                    .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(2.dp))
-                    .padding(8.dp),
+                text = "Отмеченные приложения идут напрямую (мимо TUN VPN в Mode B):",
                 fontFamily = FontFamily.Monospace,
-                fontSize = 10.5.sp,
+                fontSize = 10.sp,
                 color = ZeroDpiColors.Muted,
             )
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedTextField(
+                value = appSearchQuery,
+                onValueChange = onAppSearchQueryChange,
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        "Поиск приложения или пакета...",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = ZeroDpiColors.Muted,
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ZeroDpiColors.Accent,
+                    unfocusedBorderColor = ZeroDpiColors.Grid,
+                    focusedContainerColor = ZeroDpiColors.Inset,
+                    unfocusedContainerColor = ZeroDpiColors.Inset,
+                    focusedTextColor = ZeroDpiColors.Accent,
+                    unfocusedTextColor = ZeroDpiColors.Accent,
+                ),
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            if (appsLoading) {
+                Text(
+                    "Загрузка списка установленных приложений…",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    color = ZeroDpiColors.Muted,
+                )
+            } else {
+                val query = appSearchQuery.trim().lowercase()
+                val exclusionSet = exclusions.toSet()
+                val extraUnlisted = exclusions
+                    .filter { pkg -> installedApps.none { it.packageName == pkg } }
+                    .map { InstalledAppItem(label = it, packageName = it) }
+                val combined = (installedApps + extraUnlisted)
+                    .filter {
+                        query.isEmpty() ||
+                            it.label.lowercase().contains(query) ||
+                            it.packageName.lowercase().contains(query)
+                    }
+                    .sortedWith(
+                        compareByDescending<InstalledAppItem> { exclusionSet.contains(it.packageName) }
+                            .thenBy { it.label.lowercase() },
+                    )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(ZeroDpiColors.Inset)
+                        .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(2.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    combined.take(80).forEach { app ->
+                        val checked = exclusionSet.contains(app.packageName)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onTogglePackageExclusion(app.packageName) }
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { onTogglePackageExclusion(app.packageName) },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = ZeroDpiColors.Accent,
+                                    uncheckedColor = ZeroDpiColors.Muted,
+                                    checkmarkColor = Color(0xFF06141B),
+                                ),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = app.label,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = ZeroDpiColors.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = app.packageName,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.5.sp,
+                                    color = ZeroDpiColors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                TacticalButton(
+                    text = "Сбросить исключения по умолчанию",
+                    onClick = onResetExclusionsToDefault,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         if (happExportPreview.isNotBlank()) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -1924,6 +3214,34 @@ private fun SyncTabContent(
             MetricTile("ДОМЕНЫ", "${importedSync?.needsTunnelCount ?: 0} целей", ZeroDpiColors.Text, Modifier.weight(1f))
         }
         Spacer(modifier = Modifier.height(8.dp))
+        val techLabel = if (importedSync != null) {
+            val baseKind = importedSync.desyncKind ?: "tls_record_split"
+            if (importedSync.fakeTtl != null) {
+                "$baseKind · TTL=${importedSync.fakeTtl}"
+            } else {
+                "$baseKind · -s${importedSync.splitChunkLen ?: 2}"
+            }
+        } else {
+            "—"
+        }
+        val branchLabel = if (importedSync != null) {
+            when (importedSync.branchCount) {
+                0 -> "1 общая"
+                1 -> "1 ветка"
+                2, 3 -> "${importedSync.branchCount} ветки"
+                else -> "${importedSync.branchCount} веток"
+            }
+        } else {
+            "—"
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MetricTile("ТЕХНИКА", techLabel, ZeroDpiColors.Accent, Modifier.weight(1f))
+            MetricTile("ВЕТКИ", branchLabel, ZeroDpiColors.Text, Modifier.weight(1f))
+        }
+        Spacer(modifier = Modifier.height(8.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1948,7 +3266,7 @@ private fun MetricTile(label: String, value: String, valueColor: Color, modifier
             .clip(RoundedCornerShape(2.dp))
             .background(ZeroDpiColors.Inset)
             .border(1.dp, ZeroDpiColors.Grid, RoundedCornerShape(2.dp))
-            .padding(horizontal = 9.dp, vertical = 7.dp),
+            .padding(horizontal = 6.dp, vertical = 7.dp),
     ) {
         Text(
             text = label,
@@ -1961,7 +3279,7 @@ private fun MetricTile(label: String, value: String, valueColor: Color, modifier
         Text(
             text = value,
             fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             color = valueColor,
             maxLines = 1,

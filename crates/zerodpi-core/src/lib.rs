@@ -35,6 +35,11 @@ pub use evolve::{
     run_evolution_with_fingerprint, run_evolution_with_progress, run_evolution_with_seeds,
     score_branch_on_report, select_canary_targets, tournament_select,
 };
+pub use https_fetch::{
+    HttpsFetchOptions, HttpsFetchResponse, HttpsStreamProbeOutcome,
+    build_subscription_hwid_headers, fetch_https_text_ssrf_safe, probe_https_get_on_stream,
+    send_doh_query_on_stream,
+};
 pub use isp::{
     NetProfileKind, classify_adapter_profile, compose_isp_profile_key, detect_isp_key,
     detect_isp_key_for_config, invalidate_isp_cache, split_isp_profile_key,
@@ -55,7 +60,7 @@ pub use probe::{
     probe_evaluator_fooling_on_targets, run_scan, run_scan_with_progress,
 };
 pub use qr::{QrEcLevel, QrMatrix, encode_qr, render_qr_svg, render_qr_terminal};
-pub use report::{ReportContext, generate_html_report};
+pub use report::{ReportContext, generate_html_report, summarize_techniques};
 pub use store::{CacheStore, CachedEvaluation, EvalSource, RankedStrategy, WatchSample};
 pub use sync_bundle::{
     COMPACT_QR_PREFIX, CompactQrPayload, SYNC_CODE_PREFIX, SyncBundleV1, SyncRelayEndpoint,

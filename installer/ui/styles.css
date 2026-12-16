@@ -337,7 +337,7 @@ body {
   right: 26px;
   bottom: 64px;
   z-index: 30;
-  max-height: 76px;
+  max-height: 112px;
   overflow-y: auto;
   display: flex;
   align-items: flex-start;
@@ -372,15 +372,15 @@ body {
 }
 
 .error-toast {
-  background: rgba(239, 68, 68, 0.16);
-  border: 1px solid rgba(239, 68, 68, 0.55);
-  color: #FECACA;
+  background: #231018;
+  border: 1px solid #DC2626;
+  color: #FEE2E2;
 }
 
 .info-toast {
-  background: rgba(16, 185, 129, 0.13);
-  border: 1px solid rgba(16, 185, 129, 0.5);
-  color: #6EE7B7;
+  background: #0B221D;
+  border: 1px solid #10B981;
+  color: #A7F3D0;
 }
 
 /* Stage & transitions */

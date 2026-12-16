@@ -27,6 +27,7 @@ pub struct HttpsFetchOptions {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub max_redirects: usize,
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Default for HttpsFetchOptions {
@@ -36,6 +37,7 @@ impl Default for HttpsFetchOptions {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             max_bytes: DEFAULT_MAX_BYTES,
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            extra_headers: Vec::new(),
         }
     }
 }
@@ -49,6 +51,104 @@ pub struct HttpsFetchResponse {
     pub body: String,
     pub profile_title: Option<String>,
     pub subscription_userinfo: Option<String>,
+    pub hwid_limit_reached: bool,
+}
+
+fn read_stable_machine_id() -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                "/v",
+                "MachineGuid",
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(idx) = line.find("REG_SZ") {
+                    let guid = line[idx + 6..].trim();
+                    if !guid.is_empty() {
+                        return guid.to_string();
+                    }
+                }
+            }
+        }
+        let comp = std::env::var("COMPUTERNAME").unwrap_or_default();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        if !comp.is_empty() || !user.is_empty() {
+            return format!("{comp}:{user}");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for p in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(id) = std::fs::read_to_string(p)
+                && !id.trim().is_empty()
+            {
+                return id.trim().to_string();
+            }
+        }
+        if let Ok(host) = std::env::var("HOSTNAME")
+            && !host.trim().is_empty()
+        {
+            return host.trim().to_string();
+        }
+    }
+    "zerodpi-fallback-machine".to_string()
+}
+
+/// Returns Happ/Remnawave-compatible device HWID headers (`x-hwid`, `x-device-os`,
+/// `x-ver-os`, `x-device-model`) built from a privacy-preserving salted SHA-256 hash.
+pub fn build_subscription_hwid_headers() -> Vec<(String, String)> {
+    let raw = format!("zerodpi-hwid-v1:{}", read_stable_machine_id());
+    let digest = crate::sync_bundle::sha256(raw.as_bytes());
+    let mut hwid = String::with_capacity(24);
+    for b in &digest[..12] {
+        use std::fmt::Write;
+        let _ = write!(&mut hwid, "{b:02x}");
+    }
+    let device_os = if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
+    let ver_os = if cfg!(windows) { "11" } else { "1.0" };
+    vec![
+        ("x-hwid".to_string(), hwid),
+        ("x-device-os".to_string(), device_os.to_string()),
+        ("x-ver-os".to_string(), ver_os.to_string()),
+        ("x-device-model".to_string(), "ZeroDPI Desktop".to_string()),
+    ]
+}
+
+fn sanitize_header_value(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn format_extra_headers(headers: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (k, v) in headers {
+        let key = sanitize_header_value(k);
+        let val = sanitize_header_value(v);
+        if key.is_empty()
+            || key.contains(':')
+            || key.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+            || val.is_empty()
+        {
+            continue;
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{key}: {val}\r\n");
+    }
+    out
 }
 
 /// Returns `true` only if `ip` is globally routable on the public internet.
@@ -229,20 +329,31 @@ fn parse_authority_host_port(authority: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
+fn build_tls_connector(alpn_http11: bool) -> Result<TlsConnector, String> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    if alpn_http11 {
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
 fn shared_tls_connector() -> Result<&'static TlsConnector> {
     static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
-    let res = CONNECTOR.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(TlsConnector::from(Arc::new(cfg)))
-    });
+    let res = CONNECTOR.get_or_init(|| build_tls_connector(false));
+    res.as_ref().map_err(|e| anyhow!("TLS setup error: {e}"))
+}
+
+fn shared_http11_tls_connector() -> Result<&'static TlsConnector> {
+    static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    let res = CONNECTOR.get_or_init(|| build_tls_connector(true));
     res.as_ref().map_err(|e| anyhow!("TLS setup error: {e}"))
 }
 
@@ -307,15 +418,13 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
             format!("{host}:{port}")
         };
 
-        let ua = opts
-            .user_agent
-            .replace(['\r', '\n'], " ")
-            .trim()
-            .to_string();
+        let ua = sanitize_header_value(&opts.user_agent);
+        let extra = format_extra_headers(&opts.extra_headers);
         let req = format!(
             "GET {path_and_query} HTTP/1.1\r\n\
              Host: {host_header}\r\n\
              User-Agent: {ua}\r\n\
+             {extra}\
              Accept: */*\r\n\
              Accept-Encoding: identity\r\n\
              Connection: close\r\n\
@@ -371,6 +480,10 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
         let body = String::from_utf8(decoded_body)
             .context("subscription response body is not valid UTF-8")?;
 
+        if parsed.hwid_limit_reached {
+            bail!("Достигнут лимит устройств по вашей VPN-подписке (HWID)");
+        }
+
         if parsed.status < 200 || parsed.status >= 300 {
             bail!("subscription HTTP error status {}", parsed.status);
         }
@@ -382,6 +495,7 @@ async fn fetch_https_inner(url: &str, opts: &HttpsFetchOptions) -> Result<HttpsF
             body,
             profile_title: parsed.profile_title,
             subscription_userinfo: parsed.subscription_userinfo,
+            hwid_limit_reached: parsed.hwid_limit_reached,
         });
     }
 
@@ -392,9 +506,11 @@ struct ParsedHeaders {
     status: u16,
     location: Option<String>,
     content_type: Option<String>,
+    content_length: Option<usize>,
     is_chunked: bool,
     profile_title: Option<String>,
     subscription_userinfo: Option<String>,
+    hwid_limit_reached: bool,
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
@@ -421,9 +537,11 @@ fn parse_http_headers(header_text: &str) -> Result<ParsedHeaders> {
 
     let mut location = None;
     let mut content_type = None;
+    let mut content_length = None;
     let mut is_chunked = false;
     let mut profile_title = None;
     let mut subscription_userinfo = None;
+    let mut hwid_limit_reached = false;
 
     for line in lines {
         let Some((name, val)) = line.split_once(':') else {
@@ -434,6 +552,11 @@ fn parse_http_headers(header_text: &str) -> Result<ParsedHeaders> {
         match key.as_str() {
             "location" if !val.is_empty() => location = Some(val.to_string()),
             "content-type" if !val.is_empty() => content_type = Some(val.to_string()),
+            "content-length" if !val.is_empty() => {
+                if let Ok(len) = val.parse::<usize>() {
+                    content_length = Some(len);
+                }
+            }
             "transfer-encoding" => {
                 if val.to_ascii_lowercase().contains("chunked") {
                     is_chunked = true;
@@ -445,6 +568,9 @@ fn parse_http_headers(header_text: &str) -> Result<ParsedHeaders> {
             "subscription-userinfo" if !val.is_empty() => {
                 subscription_userinfo = Some(val.to_string());
             }
+            "x-hwid-max-devices-reached" if !val.eq_ignore_ascii_case("false") && val != "0" => {
+                hwid_limit_reached = true;
+            }
             _ => {}
         }
     }
@@ -453,9 +579,11 @@ fn parse_http_headers(header_text: &str) -> Result<ParsedHeaders> {
         status,
         location,
         content_type,
+        content_length,
         is_chunked,
         profile_title,
         subscription_userinfo,
+        hwid_limit_reached,
     })
 }
 
@@ -592,6 +720,357 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpsStreamProbeOutcome {
+    pub tls_ok: bool,
+    pub http_ok: bool,
+    pub status: Option<u16>,
+    pub bytes_read: usize,
+    pub tls_version: &'static str,
+    pub freeze_16kb: bool,
+    pub error: Option<String>,
+}
+
+fn chunked_stream_finished(raw_body: &[u8]) -> bool {
+    raw_body.starts_with(b"0\r\n\r\n") || raw_body.windows(7).any(|w| w == b"\r\n0\r\n\r\n")
+}
+
+/// Runs a TLS 1.3/1.2 HTTP/1.1 GET probe over a caller-provided connected stream
+/// (such as a DPI-desynced or `VpnService.protect()` socket) and checks whether
+/// response data flows past the 16KB DPI stall point.
+pub async fn probe_https_get_on_stream<S>(
+    stream: S,
+    sni_host: &str,
+    path: &str,
+    min_bytes: usize,
+    timeout_dur: Duration,
+) -> HttpsStreamProbeOutcome
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let Ok(connector) = shared_http11_tls_connector() else {
+        return HttpsStreamProbeOutcome {
+            tls_ok: false,
+            http_ok: false,
+            status: None,
+            bytes_read: 0,
+            tls_version: "",
+            freeze_16kb: false,
+            error: Some("TLS connector initialization failed".to_string()),
+        };
+    };
+
+    let Ok(server_name) = ServerName::try_from(sni_host.trim().to_string()) else {
+        return HttpsStreamProbeOutcome {
+            tls_ok: false,
+            http_ok: false,
+            status: None,
+            bytes_read: 0,
+            tls_version: "",
+            freeze_16kb: false,
+            error: Some(format!("invalid TLS ServerName '{sni_host}'")),
+        };
+    };
+
+    let hs_res = tokio::time::timeout_at(deadline, connector.connect(server_name, stream)).await;
+    let mut tls = match hs_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            return HttpsStreamProbeOutcome {
+                tls_ok: false,
+                http_ok: false,
+                status: None,
+                bytes_read: 0,
+                tls_version: "",
+                freeze_16kb: false,
+                error: Some(format!("TLS handshake error: {err}")),
+            };
+        }
+        Err(_) => {
+            return HttpsStreamProbeOutcome {
+                tls_ok: false,
+                http_ok: false,
+                status: None,
+                bytes_read: 0,
+                tls_version: "",
+                freeze_16kb: false,
+                error: Some("TLS handshake timed out".to_string()),
+            };
+        }
+    };
+
+    let tls_version = match tls.get_ref().1.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "TLS",
+    };
+
+    let norm_path = if path.trim().is_empty() {
+        "/"
+    } else if path.trim().starts_with('/') {
+        path.trim()
+    } else {
+        "/"
+    };
+    let req = format!(
+        "GET {norm_path} HTTP/1.1\r\n\
+         Host: {sni_host}\r\n\
+         User-Agent: Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36\r\n\
+         Accept: */*\r\n\
+         Accept-Encoding: identity\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+
+    match tokio::time::timeout_at(deadline, tls.write_all(req.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return HttpsStreamProbeOutcome {
+                tls_ok: true,
+                http_ok: false,
+                status: None,
+                bytes_read: 0,
+                tls_version,
+                freeze_16kb: false,
+                error: Some(format!("HTTP request write failed: {err}")),
+            };
+        }
+        Err(_) => {
+            return HttpsStreamProbeOutcome {
+                tls_ok: true,
+                http_ok: false,
+                status: None,
+                bytes_read: 0,
+                tls_version,
+                freeze_16kb: false,
+                error: Some("HTTP request write timed out".to_string()),
+            };
+        }
+    }
+
+    let target_bytes = min_bytes.clamp(512, 64 * 1024);
+    let mut raw = Vec::with_capacity(target_bytes.min(32 * 1024));
+    let mut buf = [0u8; 4096];
+    let mut parsed_headers: Option<(usize, ParsedHeaders)> = None;
+    let mut clean_eof = false;
+    let mut body_complete = false;
+    let mut read_error: Option<String> = None;
+
+    loop {
+        if let Some((hdr_end, ref hdrs)) = parsed_headers {
+            let raw_body = &raw[hdr_end..];
+            if hdrs.content_length.is_some_and(|cl| raw_body.len() >= cl)
+                || (hdrs.is_chunked && chunked_stream_finished(raw_body))
+            {
+                body_complete = true;
+                break;
+            }
+            if raw.len() >= target_bytes {
+                body_complete = true;
+                break;
+            }
+        }
+        if raw.len() >= 96 * 1024 {
+            body_complete = parsed_headers.is_some();
+            break;
+        }
+
+        match tokio::time::timeout_at(deadline, tls.read(&mut buf)).await {
+            Ok(Ok(0)) => {
+                clean_eof = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if parsed_headers.is_none()
+                    && let Some(hdr_end) = find_double_crlf(&raw)
+                {
+                    if hdr_end > MAX_HEADER_BYTES {
+                        read_error = Some("HTTP response headers exceeded 32 KiB".to_string());
+                        break;
+                    }
+                    if let Ok(hdr_str) = std::str::from_utf8(&raw[..hdr_end - 4]) {
+                        match parse_http_headers(hdr_str) {
+                            Ok(h) => parsed_headers = Some((hdr_end, h)),
+                            Err(err) => {
+                                read_error = Some(err.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                read_error = Some(format!("HTTP read error: {err}"));
+                break;
+            }
+            Err(_) => {
+                read_error = Some("HTTP body read timed out".to_string());
+                break;
+            }
+        }
+    }
+
+    let bytes_read = raw.len();
+    let status = parsed_headers.as_ref().map(|(_, h)| h.status);
+    let content_completed = if let Some((hdr_end, ref hdrs)) = parsed_headers {
+        let raw_body = &raw[hdr_end..];
+        let full_by_len = hdrs.content_length.is_some_and(|cl| raw_body.len() >= cl);
+        let full_by_chunk = hdrs.is_chunked && chunked_stream_finished(raw_body);
+        let small_clean_eof = clean_eof && hdrs.content_length.is_none();
+        body_complete
+            || full_by_len
+            || full_by_chunk
+            || small_clean_eof
+            || bytes_read >= target_bytes
+    } else {
+        false
+    };
+
+    let freeze_16kb = !content_completed
+        && bytes_read > 0
+        && bytes_read < target_bytes
+        && (read_error.is_some() || clean_eof)
+        && (parsed_headers.is_some() || bytes_read >= 256);
+
+    let status_ok = status.is_some_and(|s| (200..500).contains(&s));
+    let http_ok = status_ok && content_completed && !freeze_16kb;
+
+    if http_ok {
+        read_error = None;
+    } else if read_error.is_none() {
+        if freeze_16kb {
+            read_error = Some(format!("16KB stream stall at {bytes_read} bytes"));
+        } else if let Some(code) = status {
+            if !status_ok {
+                read_error = Some(format!("HTTP status {code}"));
+            }
+        } else {
+            read_error = Some("incomplete HTTP response".to_string());
+        }
+    }
+
+    HttpsStreamProbeOutcome {
+        tls_ok: true,
+        http_ok,
+        status,
+        bytes_read,
+        tls_version,
+        freeze_16kb,
+        error: read_error,
+    }
+}
+
+/// Sends an RFC 8484 DNS-over-HTTPS (`application/dns-message`) POST request over
+/// an already-connected TCP stream (e.g. an Android `protect()`ed socket).
+pub async fn send_doh_query_on_stream<S>(
+    stream: S,
+    sni_host: &str,
+    doh_path: &str,
+    dns_wire_query: &[u8],
+    timeout_dur: Duration,
+) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    if dns_wire_query.is_empty() || dns_wire_query.len() > 4096 {
+        bail!(
+            "DoH DNS query length {} out of bounds",
+            dns_wire_query.len()
+        );
+    }
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let connector = shared_http11_tls_connector()?;
+    let server_name = ServerName::try_from(sni_host.trim().to_string())
+        .map_err(|_| anyhow!("invalid DoH TLS ServerName '{sni_host}'"))?;
+    let mut tls = tokio::time::timeout_at(deadline, connector.connect(server_name, stream))
+        .await
+        .context("DoH TLS handshake timed out")?
+        .context("DoH TLS handshake failed")?;
+
+    let path = if doh_path.trim().starts_with('/') {
+        doh_path.trim()
+    } else {
+        "/dns-query"
+    };
+    let head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {sni_host}\r\n\
+         User-Agent: ZeroDPI-DoH/1.0\r\n\
+         Content-Type: application/dns-message\r\n\
+         Accept: application/dns-message\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        dns_wire_query.len()
+    );
+    tokio::time::timeout_at(deadline, async {
+        tls.write_all(head.as_bytes()).await?;
+        tls.write_all(dns_wire_query).await?;
+        tls.flush().await
+    })
+    .await
+    .context("DoH request write timed out")?
+    .context("DoH request write failed")?;
+
+    let mut raw = Vec::with_capacity(2048);
+    let mut buf = [0u8; 4096];
+    let mut parsed_hdrs: Option<(usize, ParsedHeaders)> = None;
+    loop {
+        if let Some((hdr_end, ref hdrs)) = parsed_hdrs {
+            let raw_body = &raw[hdr_end..];
+            if hdrs.content_length.is_some_and(|cl| raw_body.len() >= cl)
+                || (hdrs.is_chunked && chunked_stream_finished(raw_body))
+            {
+                break;
+            }
+        }
+        if raw.len() >= 64 * 1024 {
+            bail!("DoH HTTP response exceeded 64 KiB");
+        }
+        let n = tokio::time::timeout_at(deadline, tls.read(&mut buf))
+            .await
+            .context("DoH response read timed out")?
+            .context("DoH response read failed")?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if parsed_hdrs.is_none()
+            && let Some(hdr_end) = find_double_crlf(&raw)
+        {
+            if hdr_end > MAX_HEADER_BYTES {
+                bail!("DoH HTTP headers exceeded 32 KiB");
+            }
+            let hdr_str = std::str::from_utf8(&raw[..hdr_end - 4])
+                .context("DoH HTTP headers not valid UTF-8")?;
+            parsed_hdrs = Some((hdr_end, parse_http_headers(hdr_str)?));
+        }
+    }
+
+    let (hdr_end, hdrs) =
+        parsed_hdrs.ok_or_else(|| anyhow!("malformed DoH HTTP response (no header end)"))?;
+    if hdrs.status != 200 {
+        bail!("DoH HTTP error status {}", hdrs.status);
+    }
+    let raw_body = &raw[hdr_end..];
+    let body = if hdrs.is_chunked {
+        decode_chunked_body(raw_body, 64 * 1024)?
+    } else if let Some(cl) = hdrs.content_length {
+        if raw_body.len() < cl {
+            bail!("truncated DoH response ({} < {cl})", raw_body.len());
+        }
+        raw_body[..cl].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+    if body.len() < 12 {
+        bail!("DoH DNS wire response too short ({} bytes)", body.len());
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,5 +1126,84 @@ mod tests {
         // "TokerVPN" in base64 = "VG9rZXJWUE4="
         assert_eq!(decode_profile_title("base64:VG9rZXJWUE4="), "TokerVPN");
         assert_eq!(decode_profile_title("Plain Name"), "Plain Name");
+    }
+
+    #[test]
+    fn subscription_hwid_headers_are_deterministic_and_sanitized() {
+        let headers = build_subscription_hwid_headers();
+        assert_eq!(headers.len(), 4);
+        let hwid = headers
+            .iter()
+            .find(|(k, _)| k == "x-hwid")
+            .map(|(_, v)| v.as_str())
+            .expect("x-hwid header");
+        assert_eq!(hwid.len(), 24);
+        assert!(hwid.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(headers, build_subscription_hwid_headers());
+
+        let formatted = format_extra_headers(&[
+            ("x-hwid".to_string(), hwid.to_string()),
+            ("bad:name".to_string(), "ignored".to_string()),
+            ("x-custom".to_string(), "val\r\ninjected".to_string()),
+        ]);
+        assert!(formatted.contains(&format!("x-hwid: {hwid}\r\n")));
+        assert!(!formatted.contains("bad:name"));
+        assert!(formatted.contains("x-custom: val  injected\r\n"));
+    }
+
+    #[test]
+    fn parses_content_length_and_chunked_terminator() {
+        let hdrs = parse_http_headers(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 42\r\nConnection: close",
+        )
+        .unwrap();
+        assert_eq!(hdrs.status, 200);
+        assert_eq!(hdrs.content_length, Some(42));
+        assert!(!hdrs.is_chunked);
+
+        assert!(chunked_stream_finished(b"5\r\nhello\r\n0\r\n\r\n"));
+        assert!(chunked_stream_finished(b"0\r\n\r\n"));
+        assert!(!chunked_stream_finished(b"5\r\nhello\r\n"));
+    }
+
+    #[tokio::test]
+    async fn stream_probe_and_doh_reject_invalid_inputs_cleanly() {
+        let (client, _server) = tokio::io::duplex(64);
+        let res = probe_https_get_on_stream(
+            client,
+            "bad host name",
+            "/",
+            1024,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!res.tls_ok);
+        assert!(!res.http_ok);
+        assert!(res.error.as_deref().unwrap_or("").contains("ServerName"));
+
+        let (client2, server2) = tokio::io::duplex(64);
+        drop(server2);
+        let res2 = probe_https_get_on_stream(
+            client2,
+            "example.com",
+            "/",
+            1024,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(!res2.tls_ok);
+        assert!(!res2.http_ok);
+        assert!(!res2.freeze_16kb);
+
+        let (client3, _server3) = tokio::io::duplex(64);
+        let doh_err = send_doh_query_on_stream(
+            client3,
+            "1.1.1.1",
+            "/dns-query",
+            &[],
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(doh_err.is_err());
     }
 }

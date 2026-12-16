@@ -29,8 +29,8 @@ safety:
   game_filter_locked_port: 12
   auto_apply: false
   process_bypass: true
-  # По умолчанию выключено для защиты пинга игр на нестандартных UDP-портах (включайте вручную при проблемах со звонками Discord).
-  discord_any_udp_port: false
+  # Включено по умолчанию для звонков Discord на нестандартных UDP-портах (игры и порты Riot 5000-5500, 7000-8500 исключены; можно отключить в настройках GUI).
+  discord_any_udp_port: true
   live_reflex: true
   blocked_game_processes:
     - "VALORANT-Win64-Shipping.exe"

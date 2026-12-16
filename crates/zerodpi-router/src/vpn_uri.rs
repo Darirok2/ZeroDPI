@@ -14,7 +14,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zerodpi_core::https_fetch::{
-    HttpsFetchOptions, fetch_https_text_ssrf_safe, validate_https_url,
+    HttpsFetchOptions, build_subscription_hwid_headers, fetch_https_text_ssrf_safe,
+    validate_https_url,
 };
 
 use crate::RouterError;
@@ -977,13 +978,23 @@ pub struct ResolvedSubscription {
     pub nodes: Vec<(SubscriptionNode, PersonalVpnProfile)>,
 }
 
-/// Fetches an `https://` VPN subscription URL (SSRF-safe, `User-Agent: Happ/1.0`)
+/// Fetches an `https://` VPN subscription URL (SSRF-safe, `User-Agent: Happ/2.4.0` + HWID headers)
 /// and parses all supported nodes (`vless://`, `trojan://`, `hy2://`, `ss://`, `wg://`, `socks5://`).
 pub async fn resolve_subscription_url(url: &str) -> Result<ResolvedSubscription, RouterError> {
     let sub = VpnSubscriptionConfig::parse(url)?;
-    let resp = fetch_https_text_ssrf_safe(&sub.url, &HttpsFetchOptions::default())
+    let opts = HttpsFetchOptions {
+        user_agent: "Happ/2.4.0".to_string(),
+        extra_headers: build_subscription_hwid_headers(),
+        ..HttpsFetchOptions::default()
+    };
+    let resp = fetch_https_text_ssrf_safe(&sub.url, &opts)
         .await
         .map_err(|e| RouterError::InvalidVpnUri(format!("subscription fetch failed: {e}")))?;
+    if resp.hwid_limit_reached {
+        return Err(RouterError::InvalidVpnUri(
+            "Достигнут лимит устройств по вашей VPN-подписке (HWID)".into(),
+        ));
+    }
     let nodes = parse_subscription_body(&resp.body)?;
     Ok(ResolvedSubscription {
         url: resp.final_url,

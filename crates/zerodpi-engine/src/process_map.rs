@@ -84,7 +84,10 @@ impl Default for ProcessPolicyConfig {
                 "discord.exe".into(),
                 "discordptb.exe".into(),
                 "discordcanary.exe".into(),
+                "discorddevelopment.exe".into(),
                 "vesktop.exe".into(),
+                "legcord.exe".into(),
+                "equibop.exe".into(),
             ],
             bypass_processes: vec![
                 "chrome.exe".into(),
@@ -107,6 +110,11 @@ impl Default for ProcessPolicyConfig {
             discord_wide_udp: false,
         }
     }
+}
+
+#[inline]
+fn is_kernel_pid(pid: u32) -> bool {
+    pid == 0 || pid == 4
 }
 
 /// Normalizes an executable path or filename into a lowercase ASCII basename.
@@ -246,6 +254,32 @@ impl ProcessMapInner {
         }
     }
 
+    fn lookup_best(&self, exact_key: &SocketEndpointKey) -> Option<&StoredSocket> {
+        let exact = self.sockets.get(exact_key);
+        if let Some(found) = exact
+            && !is_kernel_pid(found.entry.pid)
+        {
+            return Some(found);
+        }
+        let wild = if exact_key.local_addr != [0u8; 16] {
+            let wild_key = SocketEndpointKey {
+                proto: exact_key.proto,
+                is_ipv6: exact_key.is_ipv6,
+                local_addr: [0u8; 16],
+                local_port: exact_key.local_port,
+            };
+            self.sockets.get(&wild_key)
+        } else {
+            None
+        };
+        if let Some(found) = wild
+            && !is_kernel_pid(found.entry.pid)
+        {
+            return Some(found);
+        }
+        exact.or(wild)
+    }
+
     fn insert_socket(
         &mut self,
         key: SocketEndpointKey,
@@ -253,6 +287,14 @@ impl ProcessMapInner {
         endpoint_id: Option<u64>,
         seq: u64,
     ) {
+        if is_kernel_pid(entry.pid)
+            && let Some(prev) = self.sockets.get_mut(&key)
+            && !is_kernel_pid(prev.entry.pid)
+        {
+            prev.last_seq = seq;
+            return;
+        }
+
         if let Some(eid) = endpoint_id
             && let Some(old_key) = self.endpoints_by_id.insert(eid, key)
             && old_key != key
@@ -260,6 +302,7 @@ impl ProcessMapInner {
                 .sockets
                 .get(&old_key)
                 .is_some_and(|s| s.endpoint_id == Some(eid))
+            && !(old_key.proto == IPPROTO_UDP && old_key.local_addr == [0u8; 16])
         {
             self.remove_socket_key(&old_key);
         }
@@ -371,9 +414,22 @@ impl ProcessSocketMap {
         match event.event {
             WINDIVERT_EVENT_SOCKET_CLOSE => {
                 let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
-                if event.endpoint_id != 0
-                    && let Some(key) = inner.endpoints_by_id.remove(&event.endpoint_id)
+                if event.proto == IPPROTO_UDP
+                    && event.local_addr == [0u8; 16]
+                    && event.remote_port != 0
                 {
+                    return;
+                }
+                if event.endpoint_id != 0
+                    && let Some(&key) = inner.endpoints_by_id.get(&event.endpoint_id)
+                {
+                    if event.proto == IPPROTO_UDP
+                        && key.local_addr == [0u8; 16]
+                        && event.remote_port != 0
+                    {
+                        return;
+                    }
+                    inner.endpoints_by_id.remove(&event.endpoint_id);
                     let should_remove = inner.sockets.get(&key).is_some_and(|s| {
                         s.endpoint_id == Some(event.endpoint_id) || s.entry.pid == event.pid
                     });
@@ -405,20 +461,67 @@ impl ProcessSocketMap {
                 if event.local_port == 0 {
                     return;
                 }
-                let (exe_name, role) = self.resolve_pid_info(event.pid);
                 let key = SocketEndpointKey {
                     proto: event.proto,
                     is_ipv6: event.is_ipv6,
                     local_addr: event.local_addr,
                     local_port: event.local_port,
                 };
+                let (pid, exe_name, role) = if is_kernel_pid(event.pid) {
+                    let inherited = {
+                        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+                        let from_parent = (event.parent_endpoint_id != 0)
+                            .then(|| {
+                                inner
+                                    .endpoints_by_id
+                                    .get(&event.parent_endpoint_id)
+                                    .and_then(|pk| inner.sockets.get(pk))
+                                    .filter(|s| !is_kernel_pid(s.entry.pid))
+                                    .map(|s| s.entry.clone())
+                            })
+                            .flatten();
+                        let from_exact = from_parent.or_else(|| {
+                            inner
+                                .sockets
+                                .get(&key)
+                                .filter(|s| !is_kernel_pid(s.entry.pid))
+                                .map(|s| s.entry.clone())
+                        });
+                        from_exact.or_else(|| {
+                            (key.local_addr != [0u8; 16])
+                                .then(|| {
+                                    let wild_key = SocketEndpointKey {
+                                        proto: key.proto,
+                                        is_ipv6: key.is_ipv6,
+                                        local_addr: [0u8; 16],
+                                        local_port: key.local_port,
+                                    };
+                                    inner
+                                        .sockets
+                                        .get(&wild_key)
+                                        .filter(|s| !is_kernel_pid(s.entry.pid))
+                                        .map(|s| s.entry.clone())
+                                })
+                                .flatten()
+                        })
+                    };
+                    if let Some(entry) = inherited {
+                        (entry.pid, entry.exe_name, entry.role)
+                    } else {
+                        let (exe, role) = self.resolve_pid_info(event.pid);
+                        (event.pid, exe, role)
+                    }
+                } else {
+                    let (exe, role) = self.resolve_pid_info(event.pid);
+                    (event.pid, exe, role)
+                };
                 let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
                 let seq = inner.next_seq();
-                inner.cache_pid(event.pid, exe_name.clone(), role, seq);
+                inner.cache_pid(pid, exe_name.clone(), role, seq);
                 inner.insert_socket(
                     key,
                     SocketEntry {
-                        pid: event.pid,
+                        pid,
                         exe_name,
                         role,
                     },
@@ -497,21 +600,47 @@ impl ProcessSocketMap {
         }
         let exact_key = SocketEndpointKey::from_slice(proto, is_ipv6, src_addr, src_port)?;
         let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        if let Some(found) = inner.sockets.get(&exact_key) {
-            return Some(found.entry.role);
+        inner.lookup_best(&exact_key).map(|found| found.entry.role)
+    }
+
+    /// Like [`Self::classify_outbound`], also returning the cached executable basename.
+    /// Intended only for diagnostic tracing (allocates a `String` on hit).
+    pub fn classify_outbound_with_exe(
+        &self,
+        proto: u8,
+        is_ipv6: bool,
+        src_addr: &[u8],
+        src_port: u16,
+    ) -> Option<(ProcessRole, String)> {
+        if !self.config.enabled || src_port == 0 {
+            return None;
         }
-        if exact_key.local_addr != [0u8; 16] {
-            let wild_key = SocketEndpointKey {
-                proto,
-                is_ipv6,
-                local_addr: [0u8; 16],
-                local_port: src_port,
-            };
-            if let Some(found) = inner.sockets.get(&wild_key) {
-                return Some(found.entry.role);
-            }
+        let exact_key = SocketEndpointKey::from_slice(proto, is_ipv6, src_addr, src_port)?;
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        inner
+            .lookup_best(&exact_key)
+            .map(|found| (found.entry.role, found.entry.exe_name.clone()))
+    }
+
+    /// Returns `true` if the best matching socket entry belongs to kernel PID 0 or 4 (`idle`/`system`).
+    pub fn is_outbound_kernel_owned(
+        &self,
+        proto: u8,
+        is_ipv6: bool,
+        src_addr: &[u8],
+        src_port: u16,
+    ) -> bool {
+        if !self.config.enabled || src_port == 0 {
+            return false;
         }
-        None
+        let Some(exact_key) = SocketEndpointKey::from_slice(proto, is_ipv6, src_addr, src_port)
+        else {
+            return false;
+        };
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        inner
+            .lookup_best(&exact_key)
+            .is_some_and(|found| is_kernel_pid(found.entry.pid))
     }
 
     /// Inserts a deterministic synthetic socket binding for offline unit/integration tests.
@@ -903,6 +1032,178 @@ mod tests {
         assert_eq!(
             map.classify_outbound(IPPROTO_UDP, false, &[127, 0, 0, 1], local_port),
             Some(ProcessRole::Neutral)
+        );
+    }
+
+    #[test]
+    fn test_kernel_pid4_never_overwrites_or_shadows_real_owner_and_udp_close_preserves_bind() {
+        let map = ProcessSocketMap::new(ProcessPolicyConfig::default());
+        let mut exact_ip = [0u8; 16];
+        exact_ip[..4].copy_from_slice(&[192, 168, 1, 10]);
+
+        // 1. Kernel PID 4 SOCKET_CONNECT on same key must not overwrite discord.exe or valorant.exe
+        map.insert_test_binding(IPPROTO_TCP, false, exact_ip, 51262, 7001, "discord.exe");
+        let pid4_tcp = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CONNECT,
+            endpoint_id: 101,
+            parent_endpoint_id: 0,
+            pid: 4,
+            is_ipv6: false,
+            proto: IPPROTO_TCP,
+            local_addr: exact_ip,
+            remote_addr: [0u8; 16],
+            local_port: 51262,
+            remote_port: 443,
+        };
+        map.upsert_socket(&pid4_tcp);
+        assert_eq!(
+            map.classify_outbound_with_exe(IPPROTO_TCP, false, &exact_ip[..4], 51262),
+            Some((ProcessRole::Discord, "discord.exe".to_string()))
+        );
+        assert!(!map.is_outbound_kernel_owned(IPPROTO_TCP, false, &exact_ip[..4], 51262));
+
+        map.insert_test_binding(
+            IPPROTO_TCP,
+            false,
+            exact_ip,
+            51263,
+            7002,
+            "VALORANT-Win64-Shipping.exe",
+        );
+        map.upsert_socket(&SocketEventData {
+            endpoint_id: 102,
+            local_port: 51263,
+            ..pid4_tcp
+        });
+        assert_eq!(
+            map.classify_outbound_with_exe(IPPROTO_TCP, false, &exact_ip[..4], 51263),
+            Some((
+                ProcessRole::Excluded,
+                "valorant-win64-shipping.exe".to_string()
+            ))
+        );
+
+        // 2. Kernel PID 4 exact-IP entry (even inserted first!) must NOT shadow wildcard discord.exe
+        let mut alt_ip = [0u8; 16];
+        alt_ip[..4].copy_from_slice(&[192, 168, 1, 20]);
+        map.upsert_socket(&SocketEventData {
+            endpoint_id: 201,
+            parent_endpoint_id: 0,
+            pid: 4,
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: alt_ip,
+            remote_addr: [0u8; 16],
+            local_port: 52043,
+            remote_port: 19300,
+            event: WINDIVERT_EVENT_SOCKET_CONNECT,
+        });
+        map.insert_test_binding(IPPROTO_UDP, false, [0u8; 16], 52043, 7001, "discord.exe");
+        assert_eq!(
+            map.classify_outbound_with_exe(IPPROTO_UDP, false, &alt_ip[..4], 52043),
+            Some((ProcessRole::Discord, "discord.exe".to_string()))
+        );
+
+        // 3. PID 4 SOCKET_CONNECT with parent_endpoint_id inherits real owner from parent BIND
+        let ev_bind = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_BIND,
+            endpoint_id: 300,
+            parent_endpoint_id: 0,
+            pid: std::process::id(),
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: [0u8; 16],
+            remote_addr: [0u8; 16],
+            local_port: 52688,
+            remote_port: 0,
+        };
+        map.upsert_socket(&ev_bind);
+        // Replace with Discord owner preserving endpoint_id 300 via wildcard close/re-bind simulation:
+        let ev_bind_discord = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CLOSE,
+            ..ev_bind
+        };
+        map.upsert_socket(&ev_bind_discord);
+        assert_eq!(
+            map.classify_outbound(IPPROTO_UDP, false, &exact_ip[..4], 52688),
+            None
+        );
+
+        // Test parent inheritance using insert_test_binding + bind eid via real upsert_socket flow
+        let mut cfg = ProcessPolicyConfig::default();
+        cfg.discord_processes.push(
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| {
+                    p.file_name()
+                        .map(|n| normalize_exe_name(&n.to_string_lossy()))
+                })
+                .unwrap_or_else(|| "test.exe".to_string()),
+        );
+        let map2 = ProcessSocketMap::new(cfg);
+        let parent_bind = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_BIND,
+            endpoint_id: 400,
+            parent_endpoint_id: 0,
+            pid: std::process::id(),
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: [0u8; 16],
+            remote_addr: [0u8; 16],
+            local_port: 62098,
+            remote_port: 0,
+        };
+        map2.upsert_socket(&parent_bind);
+        let child_conn = SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CONNECT,
+            endpoint_id: 401,
+            parent_endpoint_id: 400,
+            pid: 4,
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: exact_ip,
+            remote_addr: [0u8; 16],
+            local_port: 62099,
+            remote_port: 19300,
+        };
+        map2.upsert_socket(&child_conn);
+        assert_eq!(
+            map2.classify_outbound(IPPROTO_UDP, false, &exact_ip[..4], 62099),
+            Some(ProcessRole::Discord)
+        );
+
+        // 4. UDP SOCKET_CLOSE with remote_port != 0 must preserve wildcard bind; remote_port == 0 removes it
+        map2.upsert_socket(&SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CLOSE,
+            endpoint_id: 400,
+            parent_endpoint_id: 0,
+            pid: std::process::id(),
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: [0u8; 16],
+            remote_addr: [0u8; 16],
+            local_port: 62098,
+            remote_port: 19300,
+        });
+        assert_eq!(
+            map2.classify_outbound(IPPROTO_UDP, false, &exact_ip[..4], 62098),
+            Some(ProcessRole::Discord)
+        );
+        map2.upsert_socket(&SocketEventData {
+            event: WINDIVERT_EVENT_SOCKET_CLOSE,
+            endpoint_id: 400,
+            parent_endpoint_id: 0,
+            pid: std::process::id(),
+            is_ipv6: false,
+            proto: IPPROTO_UDP,
+            local_addr: [0u8; 16],
+            remote_addr: [0u8; 16],
+            local_port: 62098,
+            remote_port: 0,
+        });
+        assert_eq!(
+            map2.classify_outbound(IPPROTO_UDP, false, &exact_ip[..4], 62098),
+            None
         );
     }
 }
